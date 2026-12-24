@@ -1,0 +1,358 @@
+import { LatencyLadder, PageBudgetLab } from './diagrams';
+import { estimateCode, estimateInput, estimateOutput, estimatePython, latencyCode, latencyInput, latencyOutput, latencyPython, sizesCode, sizesInput, sizesOutput, sizesPython } from './code';
+
+## আজকের সমস্যা
+
+তুমি এখন load, latency, availability মাপতে পারো। কিন্তু মাপতে হলে system আগে থেকে চালু থাকতে হয়। নতুন কিছু বানানোর আগে কী করবে?
+
+ধরো marketplace-এ seller-রা নিজেদের product-এর ছবি upload করবে। Meeting-এ প্রশ্ন উঠল:
+
+- দুই বছরে ছবি কত জায়গা নেবে?
+- Product-এর বর্ণনা বাংলায় হলে database কত বড় হবে?
+- Server US-এ রাখলে Dhaka-র customer-এর page কতটা ধীর হবে?
+- Product list-এ প্রতিটা seller-এর নাম আলাদা query-তে আনলে কত সময় যাবে?
+
+কেউ সঠিক উত্তর জানে না, আর জানার জন্য system বানিয়ে দেখার সময়ও নেই। কিন্তু মোটামুটি উত্তর (10 গুণের ভুলের মধ্যে) দিলেই সিদ্ধান্ত নেওয়া যায়।
+
+প্রশ্ন: **মোটামুটি হিসাব করতে কোন কোন সংখ্যা মাথায় থাকা দরকার, আর কোনগুলো নিজে বের করা যায়?**
+
+## এক লাইনে উত্তর
+
+তিন ধরনের সংখ্যা: data-র মাপ (byte থেকে petabyte, আর কোন জিনিস কত byte নেয়), সময়ের মাপ (memory, disk, network-এ একটা কাজ কত সময়), আর রূপান্তর (দিনে কত সেকেন্ড, লাখ-কোটি থেকে million-billion)। সঠিক সংখ্যা না, ঘর (10-এর কোন ঘাত) মনে রাখো। আর যেগুলো bandwidth বা আলোর গতি থেকে আসে, সেগুলো হিসাব করে বের করো।
+
+## সহজ উদাহরণ
+
+রান্না করার সময় তুমি জানো: ভাত হতে 20 মিনিট, ডিম সেদ্ধ 10 মিনিট, মাংস 1 ঘণ্টা, আর বাজার থেকে কিছু আনতে আধা ঘণ্টা। এগুলো নিখুঁত না, কিন্তু এই আন্দাজ দিয়েই ঠিক করো কোনটা আগে চুলায় দেবে, আর কোন জিনিস আগে থেকে ঘরে রাখবে, যাতে রান্নার মাঝে বাজারে দৌড়াতে না হয়।
+
+Computer-এও তাই। RAM হলো হাতের কাছের তাক, SSD হলো রান্নাঘরের আলমারি, অন্য দেশের server হলো অন্য শহরের বাজার। কোন data কোথায় রাখবে, সেটা ঠিক হয় এই দূরত্বের আন্দাজ দিয়ে।
+
+**এই তুলনা কোথায় মেলে না:** রান্নাঘরে তাক আর বাজারের পার্থক্য হয়তো 100 গুণ। Computer-এ RAM আর অন্য মহাদেশের server-এর পার্থক্য প্রায় 10 লাখ গুণ। মানুষের অভিজ্ঞতায় এত বড় পার্থক্যের তুলনা নেই, তাই নিচে একটা "মানুষের মাপ" দিয়ে দেখাব।
+
+## ধাপে ধাপে
+
+### 1. Bit, byte আর 2-এর ঘাত
+
+<Term name="Byte">8টা bit মিলে data-র একক; একটা English অক্ষর সাধারণত 1 byte।</Term> বড় মাপগুলো 2-এর ঘাতে:
+
+| একক | 2-এর ঘাত | ঠিক byte | মোটামুটি | বাংলায় মোটামুটি |
+|---|---|---|---|---|
+| 1 KB | 2¹⁰ | 1,024 | হাজার (10³) | হাজার |
+| 1 MB | 2²⁰ | 10,48,576 | million (10⁶) | 10 লাখ |
+| 1 GB | 2³⁰ | 1,07,37,41,824 | billion (10⁹) | 100 কোটি |
+| 1 TB | 2⁴⁰ | প্রায় 1.1 × 10¹² | trillion (10¹²) | 1 লাখ কোটি |
+| 1 PB | 2⁵⁰ | প্রায় 1.13 × 10¹⁵ | quadrillion (10¹⁵) | 10 কোটি কোটি |
+
+Estimation-এ 1,024-কে 1,000 ধরে নাও। TB-তে গিয়েও ভুল মাত্র প্রায় 10%, যা মোটামুটি হিসাবে কিছুই না।
+
+একটা ছোট বিভ্রান্তি জেনে রাখো: disk কোম্পানি 1 TB বলতে ঠিক 10¹² byte বোঝায়, আর অনেক operating system 2⁴⁰ ধরে হিসাব দেখায়। তাই নতুন 1 TB disk-এ "931 GB" দেখায়। কেউ কিছু চুরি করেনি, শুধু একক আলাদা।
+
+**লাখ-কোটি আর million-billion:** বই আর interview-এ সংখ্যা আসে million আর billion-এ। মনে রাখো:
+
+- 10 লাখ = 1 million
+- 1 কোটি = 10 million
+- 100 কোটি = 1 billion
+
+আর network-এর গতি bit-এ (Mbps, Gbps), file-এর আকার byte-এ। 1 byte = 8 bit, তাই 100 Mbps মানে সেকেন্ডে প্রায় 12.5 MB।
+
+### 2. কোন জিনিস কত byte
+
+কিছু সংখ্যা মনে রাখলে storage-এর হিসাব দ্রুত হয়:
+
+- একটা পূর্ণসংখ্যা: 4 বা 8 byte। সময় (timestamp): 8 byte।
+- MongoDB ObjectId: binary-তে 12 byte, text হিসেবে লিখলে 24 byte।
+- UUID: binary-তে 16 byte, text-এ 36 byte।
+- একটা product, JSON-এ: কয়েকশো byte (নিচের code-এ 253 byte)।
+- একটা order তার item সহ: মোটামুটি 1 KB ধরা যায়।
+- একটা compress করা product ছবি: 100 থেকে 300 KB।
+- এক মিনিটের মাঝারি মানের video: কয়েক MB থেকে কয়েক দশ MB।
+
+শেষ তিনটা অনুমান, তোমার data দেখে বদলাবে। কিন্তু অনুমানটা জোরে বলে নিলে হিসাব যে-কেউ যাচাই করতে পারে।
+
+### 3. বাংলা text তিন গুণ জায়গা নেয়
+
+<Term name="UTF-8">Text-কে byte-এ লেখার প্রচলিত নিয়ম; English অক্ষর 1 byte, বাংলা অক্ষর 3 byte নেয়।</Term>
+
+"Panjabi" 7 byte। "পাঞ্জাবি" দেখতে ছোট, কিন্তু ভেতরে 8টা code point (প, া, ঞ, ্, জ, া, ব, ি), প্রতিটা 3 byte, মোট 24 byte। যুক্তাক্ষর আর কার-চিহ্ন আলাদা code point, তাই বাংলা শব্দে code point-ও বেশি।
+
+তোমার দোকানে product-এর বর্ণনা বাংলায় হলে text-এর জায়গা, database index আর API response মোটামুটি তিন গুণ। আরও একটা ফাঁদ: JSON বানানোর সময় বাংলাকে `\u09aa` ধরনের escape করলে প্রতিটা অক্ষর 6 byte। তাই raw UTF-8 পাঠাও, আর response compress করো।
+
+### 4. সময়ের একক
+
+- 1 ms (millisecond) = সেকেন্ডের হাজার ভাগের এক
+- 1 µs (microsecond) = ms-এর হাজার ভাগের এক
+- 1 ns (nanosecond) = µs-এর হাজার ভাগের এক
+
+আর কয়েকটা রূপান্তর, যেগুলো পরের lesson-এ বারবার লাগবে:
+
+- এক দিনে 86,400 সেকেন্ড, মোটামুটি 10⁵ (1 লাখ)
+- এক মাসে প্রায় 26 লাখ সেকেন্ড (30 দিন)
+- এক বছরে প্রায় 3.15 কোটি সেকেন্ড
+- তাই দিনে 10 লাখ request ≈ সেকেন্ডে প্রায় 12টা
+
+### 5. Latency ladder: কোন কাজে কত সময়
+
+এখানে সংখ্যাগুলো আজকের সাধারণ hardware-এর আনুমানিক ঘর। Machine ভেদে কয়েক গুণ এদিক-ওদিক হয়, আর বছরের পর বছর কিছুটা বদলায়। সঠিক সংখ্যা না, <Term name="Order of Magnitude">কোনো সংখ্যা মোটামুটি 10-এর কোন ঘাতের কাছে; যেমন 300 আর 700 দুটোই শ-এর ঘরে।</Term> মনে রাখো।
+
+| কাজ | আনুমানিক সময় |
+|---|---|
+| CPU-র নিজের cache থেকে পড়া | প্রায় 1 ns |
+| RAM থেকে একটা মান পড়া | প্রায় 100 ns |
+| 1 KB পাঠানো, 1 Gbps network-এ | প্রায় 8 µs (হিসাব করা যায়) |
+| SSD থেকে এলোমেলো জায়গার 4 KB পড়া | প্রায় 100 µs |
+| RAM থেকে পরপর 1 MB পড়া | প্রায় 100 µs |
+| একই data center-এ আরেক machine-এ যাওয়া-আসা | প্রায় 0.5 ms |
+| SSD থেকে পরপর 1 MB পড়া | প্রায় 1 ms |
+| Hard disk-এ এক জায়গা খোঁজা | প্রায় 10 ms |
+| Dhaka থেকে Singapore, যাওয়া-আসা | কমপক্ষে প্রায় 29 ms (হিসাব করা যায়) |
+| Dhaka থেকে US East, যাওয়া-আসা | কমপক্ষে প্রায় 125 ms (হিসাব করা যায়) |
+
+এই ladder থেকে পাঁচটা শিক্ষা:
+
+1. **Memory দ্রুত, disk ধীর।** যে data বারবার লাগে, memory-তে রাখো। এটাই cache-এর মূল যুক্তি (<LessonLink id="m06-l01-why-cache" />)।
+2. **এলোমেলো পড়া এড়াও।** <Term name="Sequential Read">Disk বা memory থেকে পাশাপাশি রাখা data একটানা পড়া; এলোমেলো পড়ার চেয়ে অনেক দ্রুত।</Term> Database-এর index আর storage engine-গুলো অনেকটা এই নীতিতে বানানো।
+3. **একই data center-এর call সস্তা, কিন্তু বিনা খরচে না।** 0.5 ms × 50টা = 25 ms।
+4. **দূরত্ব সবচেয়ে দামি।** অন্য মহাদেশের একটা round trip কয়েকশো database query-র সমান।
+5. **Data পাঠানোর আগে compress করো।** JSON-এর মতো text অনেক ছোট হয়, আর compress করতে CPU-র যে সময় লাগে, network-এ বাঁচে তার চেয়ে অনেক বেশি।
+
+### 6. যে সংখ্যাগুলো হিসাব করে বের করা যায়
+
+সব সংখ্যা মুখস্থ রাখার দরকার নেই। দুটো সূত্র অনেক কিছু দেয়।
+
+**Bandwidth থেকে।** <Term name="Bandwidth">একটা পথ দিয়ে প্রতি সেকেন্ডে সর্বোচ্চ কত data পাঠানো যায়, যেমন 1 Gbps।</Term> সময় = আকার (bit-এ) ÷ bandwidth। 1 KB = 8,000 bit, 1 Gbps-এ 8 µs। 1 MB ছবি 10 Mbps mobile-এ: 8 Mb ÷ 10 = 0.8 সেকেন্ড।
+
+**আলোর গতি থেকে।** <Term name="Round Trip Time">একটা বার্তা যেতে আর তার উত্তর ফিরে আসতে মোট যে সময় লাগে।</Term> Optical fiber-এ আলো সেকেন্ডে প্রায় 2,00,000 km যায় (শূন্যে প্রায় 3,00,000, কাচে ধীর)। মানে প্রতি 100 km দূরত্বে round trip-এ কমপক্ষে 1 ms।
+
+Dhaka থেকে US East-এর সোজা দূরত্ব প্রায় 12,500 km। কমপক্ষে round trip = 2 × 12,500 ÷ 2,00,000 = 0.125 সেকেন্ড। আসল cable সোজা যায় না, router-এ সময় যায়, তাই আসল সংখ্যা এর চেয়ে বেশি। কিন্তু এর কম কখনো না, server যত দ্রুতই হোক।
+
+আর একটা page খুলতে একটা round trip-এ হয় না। নতুন connection (<LessonLink id="m02-l03-tcp-udp" />), তারপর encryption-এর handshake (<LessonLink id="m02-l06-tls-https" />), তারপর আসল request। মোটামুটি তিনটা round trip, মানে US-এ server থাকলে প্রথম byte আসার আগেই কমপক্ষে 375 ms। এজন্যই server বা অন্তত static file (<LessonLink id="m02-l09-cdn" />) customer-এর কাছে রাখা হয়।
+
+### 7. এই সংখ্যাগুলো code-এ কোথায় দেখা দেয়
+
+সবচেয়ে প্রচলিত ভুলের নাম N+1 query। Product list-এ 50টা product, তারপর একটা loop-এ প্রতিটার seller আনতে একটা করে query:
+
+```ts
+const products = await db.products.find({ category }).limit(50).toArray(); // 1 query
+for (const p of products) {
+  p.seller = await db.sellers.findOne({ _id: p.sellerId }); // 50 more queries, one after another
+}
+```
+
+প্রতিটা query হয়তো 2 ms, যার বড় অংশ database পর্যন্ত যাওয়া-আসা। 50টা পরপর = 100 ms। একবারে সব seller আনলে:
+
+```ts
+const sellerIds = [...new Set(products.map((p) => p.sellerId))];
+const sellers = await db.sellers.find({ _id: { $in: sellerIds } }).toArray(); // 1 query
+```
+
+একটা যাওয়া-আসা, প্রায় 2 ms। Latency ladder জানা থাকলে এই ধরনের ভুল code পড়ার সময়ই চোখে পড়ে।
+
+## নিজে চালিয়ে দেখো
+
+আগে ladder-টা দেখো, তারপর "মানুষের মাপে" চালু করো।
+
+<LatencyLadder />
+
+যা দেখার কথা:
+
+- মানুষের মাপে RAM থেকে পড়া প্রায় 1.7 মিনিট, SSD থেকে এলোমেলো পড়া প্রায় 1.2 দিন, hard disk seek প্রায় 3.9 মাস।
+- আর Dhaka থেকে US East-এ একটা round trip প্রায় 4 বছর। এই মাপে ভাবলে বোঝা যায় কেন একটা অপ্রয়োজনীয় দূরের call এত দামি।
+
+এবার একটা page-এর 200 ms budget-এ কী আঁটে।
+
+<PageBudgetLab />
+
+- **শুরুতে:** 2টা Redis, 5টা query: মোট 21 ms। অনেক জায়গা খালি।
+- **Query 50:** 111 ms। একটা loop-এর ভুল, budget-এর অর্ধেক শেষ।
+- **Query 5, অন্য দেশের API 1টা:** 201 ms, budget পার। 2টা: 381 ms।
+- **Parallel:** 190 ms। সবচেয়ে ধীর call-টাই ঠিক করে মোট সময়।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: দুই বছরে দোকানের storage।**
+
+<Calc
+  title="অনুমান বলে নিয়ে, তারপর গুণ"
+  steps={[
+    { label: 'Product: 50,000 × 253 byte', expression: '1,26,50,000 byte', result: 'প্রায় 12 MB' },
+    { label: 'Order: 20 লাখ × 1 KB', expression: '20,00,000 × 1,024 byte', result: 'প্রায় 1.9 GB' },
+    { label: 'Order item: 50 লাখ × 200 byte', expression: '1,00,00,00,000 byte', result: 'প্রায় 954 MB' },
+    { label: 'ছবি: 50,000 product × 5টা × 200 KB', expression: '2,50,000 × 2,04,800 byte', result: 'প্রায় 47.7 GB' },
+    { label: 'মোট', expression: 'যোগ', result: 'প্রায় 50.5 GB' },
+  ]}
+/>
+
+শিক্ষা: database (প্রায় 3 GB) একটা সাধারণ server-এ আরামে আঁটে। জায়গা নেয় ছবি, 94%। তাই ছবি database-এ না, আলাদা object storage-এ রাখা হয় (<LessonLink id="m13-l01-object-storage" />)।
+
+**হিসাব 2: বাংলা বর্ণনার খরচ।** 50,000 product, প্রতিটার বর্ণনা 300 অক্ষর।
+
+<Calc
+  title="English বনাম বাংলা, UTF-8"
+  steps={[
+    { label: 'English: প্রতি অক্ষর 1 byte', expression: '50,000 × 300 × 1', result: '1.5 কোটি byte ≈ 15 MB' },
+    { label: 'বাংলা: প্রতি অক্ষর 3 byte', expression: '50,000 × 300 × 3', result: '4.5 কোটি byte ≈ 45 MB' },
+    { label: 'বাংলা, ASCII escape করা JSON-এ (6 byte)', expression: '50,000 × 300 × 6', result: '9 কোটি byte ≈ 90 MB' },
+  ]}
+/>
+
+45 MB নিজে বড় না। কিন্তু প্রতিটা product page-এর response-এ, প্রতিটা search index-এ এই গুণ ঢোকে। আর ভুল JSON setting-এ আরও দ্বিগুণ।
+
+**হিসাব 3: ছবি নামাতে কত সময়।** Customer-এর mobile-এ 10 Mbps ধরি।
+
+<Calc
+  title="Byte থেকে bit, তারপর bandwidth দিয়ে ভাগ"
+  steps={[
+    { label: '1 MB ছবি bit-এ', expression: '1 MB × 8', result: '8 Mb' },
+    { label: 'নামাতে সময়', expression: '8 Mb ÷ 10 Mbps', result: '0.8 সেকেন্ড' },
+    { label: '200 KB-তে ছোট করলে', expression: '0.2 × 8 Mb ÷ 10 Mbps', result: '0.16 সেকেন্ড' },
+    { label: 'Product list-এ 20টা ছবি, 1 MB করে', expression: '20 × 0.8', result: '16 সেকেন্ড ধরে data আসে' },
+  ]}
+/>
+
+Seller-রা phone থেকে 3-4 MB ছবি upload করে। Server-এ ছোট আকারের copy বানিয়ে রাখাটা তাই বিলাসিতা না, দরকার।
+
+**হিসাব 4: server কোথায় রাখবে।** একটা page খুলতে 3টা round trip ধরি।
+
+<Calc
+  title="আলোর গতির সীমা: প্রতি 100 km-এ round trip-এ কমপক্ষে 1 ms"
+  steps={[
+    { label: 'US East: একটা round trip', expression: '2 × 12,500 km ÷ 2,00,000 km/s', result: 'কমপক্ষে 125 ms' },
+    { label: 'US East: 3টা round trip', expression: '3 × 125 ms', result: 'কমপক্ষে 375 ms' },
+    { label: 'Singapore: একটা round trip', expression: '2 × 2,900 km ÷ 2,00,000 km/s', result: 'কমপক্ষে 29 ms' },
+    { label: 'Singapore: 3টা round trip', expression: '3 × 29 ms', result: 'কমপক্ষে 87 ms' },
+  ]}
+/>
+
+শুধু region বদলে প্রথম byte-এর আগের অপেক্ষা কমপক্ষে 288 ms কমে। এটা কোনো code optimization দিয়ে পাওয়া যায় না।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. জিনিসগুলো আসলে কত byte"
+  code={sizesCode}
+  input={sizesInput}
+  output={sizesOutput}
+  python={sizesPython}
+>
+
+`Buffer.byteLength(s, 'utf8')` দেখায় একটা string UTF-8-এ কত byte নেয়, যা disk আর network-এ আসল খরচ। JavaScript-এর `s.length` অন্য জিনিস গোনে (UTF-16 unit), তাই byte-এর হিসাবে ভুল দেয়।
+
+Output-এ দেখো: "Panjabi" 7 byte, "পাঞ্জাবি" 24 byte। একই product, বাংলা নামে তিন গুণের বেশি।
+
+ID-গুলো text হিসেবে রাখলে binary-র দ্বিগুণের বেশি জায়গা নেয় (UUID 36 বনাম 16)। লাখ লাখ row আর index-এ এই পার্থক্য জমে। MongoDB ObjectId-কে আসল ObjectId হিসেবে রাখলে 12 byte, string হিসেবে রাখলে 24।
+
+</CodeSample>
+
+<CodeSample
+  title="2. নিজের machine-এ কিছু latency মেপে দেখা"
+  code={latencyCode}
+  input={latencyInput}
+  output={latencyOutput}
+  python={latencyPython}
+>
+
+চারটা কাজ অনেকবার করে গড় সময় বের করা হলো: memory থেকে একটা মান, 1 MB JSON parse, 1 MB file পড়া, আর একই machine-এর server-এ HTTP যাওয়া-আসা।
+
+Output একটা laptop-এ একবার চালিয়ে পাওয়া। তোমার machine-এ আলাদা আসবে, আর এটাই শিক্ষা: সংখ্যা বদলায়, ঘর বদলায় না। Map lookup শত ns-এর ঘরে, JSON parse আর file পড়া ms-এর ঘরে, localhost HTTP-ও প্রায় 1 ms।
+
+তিনটা জিনিস খেয়াল করো:
+
+- File এখানে দ্বিতীয়বার থেকে OS-এর memory cache থেকে আসছে, disk থেকে না। প্রথম পড়া আরও ধীর হতে পারে।
+- একই machine-এ HTTP-ই প্রায় 1 ms, network ছাড়াই। HTTP parse, event loop, connection-এর নিজের খরচ আছে।
+- 1 MB JSON parse প্রায় 4-5 ms, পুরো সময় CPU আটকে। Node.js-এ এই সময় অন্য কোনো request চলে না (head-of-line blocking, আগের lesson)।
+
+Server port এখানে নির্দিষ্ট (3001) রাখা হয়েছে। এলোমেলো port দিলে মাঝে মাঝে এমন port আসে যেটা `fetch` নিরাপত্তার কারণে প্রত্যাখ্যান করে ("bad port")। এই lesson লেখার সময় এই ভুলটা সত্যিই ধরা পড়েছিল।
+
+</CodeSample>
+
+<CodeSample
+  title="3. 2-এর ঘাতে storage-এর হিসাব"
+  code={estimateCode}
+  input={estimateInput}
+  output={estimateOutput}
+  python={estimatePython}
+>
+
+`formatBytes` 1,024 দিয়ে ভাগ করতে থাকে যতক্ষণ না সংখ্যা ছোট হয়, তারপর একক বসায়। এভাবে 2,000,000 × 1,024 byte হয়ে যায় "1.91 GB"।
+
+অনুমানগুলো সব উপরে, একটা তালিকায়। কেউ বলল "ছবি গড়ে 200 KB না, 400 KB", তুমি একটা সংখ্যা বদলে আবার চালাবে। হিসাবের এই অভ্যাসটাই পরের lesson-এর মূল কথা।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কোথায় data রাখলে কী"
+  rows={[
+    {
+      option: 'Memory (process-এর ভেতর বা Redis)',
+      benefits: 'ns থেকে কয়েকশো µs। সবচেয়ে দ্রুত।',
+      costs: 'দামি, জায়গা কম। Process বা machine বন্ধ হলে হারাতে পারে।',
+      chooseWhen: 'বারবার পড়া হয় এমন ছোট data: session, জনপ্রিয় product, হিসাব করা ফল।',
+    },
+    {
+      option: 'Local SSD (database-এর disk)',
+      benefits: 'µs থেকে ms। Restart-এ টিকে থাকে, অনেক জায়গা।',
+      costs: 'Memory-র চেয়ে শত-হাজার গুণ ধীর। Machine নষ্ট হলে copy না থাকলে হারায়।',
+      chooseWhen: 'মূল data: order, product, user।',
+    },
+    {
+      option: 'Object storage (ছবি, file)',
+      benefits: 'প্রায় অসীম জায়গা, GB প্রতি সস্তা, নিজে থেকে copy রাখে।',
+      costs: 'প্রতিটা পড়া একটা network call, দশ ms বা বেশি।',
+      chooseWhen: 'বড় file: ছবি, video, backup। সামনে CDN রেখে।',
+    },
+    {
+      option: 'দূরের region-এ',
+      benefits: 'কম দাম বা বেশি service পাওয়া যেতে পারে।',
+      costs: 'প্রতিটা round trip-এ আলোর গতির সীমা: শত ms।',
+      chooseWhen: 'Customer-রাও সেখানে, বা শুধু backup আর batch কাজ।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Region বাছাই:** বাংলাদেশের customer-দের জন্য কাছের region (যেমন Singapore বা Mumbai) সাধারণত US-এর চেয়ে অনেক কম latency দেয়। কোন cloud-এর কোন region-এ কোন service আছে, তা provider-এর বর্তমান তালিকা দেখে ঠিক করো।
+- **ছবি:** Upload-এর পর কয়েকটা আকারে (thumbnail, list, detail) copy বানানো, WebP-এর মতো ছোট format।
+- **API response:** gzip বা brotli compression চালু রাখা। Nginx বা Express-এর `compression` middleware দিয়ে।
+- **Database:** N+1 query খোঁজা। MongoDB-তে `$in` বা `$lookup`, SQL-এ `IN` বা `JOIN`।
+- **ID:** বড় table-এ ID text না রেখে আসল type-এ রাখা।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** দুটো এখনই: product ছবি ছোট করে রাখা, আর N+1 query এড়ানো। দুটোতেই খরচ নেই, লাভ সাথে সাথে। Server-এর region প্রথম দিনেই ঠিক করো, কারণ পরে বদলানো কঠিন।
+
+## সাধারণ ভুল
+
+1. **Bit আর byte গুলিয়ে ফেলা।** 100 Mbps মানে সেকেন্ডে 100 MB না, প্রায় 12.5 MB। 8 দিয়ে ভাগ।
+2. **বাংলা text-কে অক্ষরে গুনে byte ধরা।** UTF-8-এ প্রতিটা বাংলা অক্ষর 3 byte, আর যুক্তাক্ষরে অক্ষরও বেশি।
+3. **Latency-র সংখ্যা দশমিক পর্যন্ত মুখস্থ।** Hardware বদলায়। ঘর আর তুলনা মনে রাখো।
+4. **দূরত্ব ভুলে যাওয়া।** দ্রুত server কিনে দূরের region-এ রাখা। আলোর গতি কোনো upgrade মানে না।
+5. **একই data center-এর call-কে বিনা খরচের ভাবা।** একটা 0.5 ms, কিন্তু loop-এ 100টা 50 ms।
+6. **Database-এ বড় file রাখা।** 50 GB-এর মধ্যে 47 GB ছবি হলে backup, copy, সবই ধীর আর দামি।
+7. **অনুমান না বলে শুধু ফল বলা।** "50 GB লাগবে" না বলে "50,000 product × 5 ছবি × 200 KB ধরে প্রায় 48 GB" বলো, যাতে কেউ অনুমান যাচাই করতে পারে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'KB, MB, GB, TB = 2¹⁰, 2²⁰, 2³⁰, 2⁴⁰ byte; মোটামুটি হাজার, 10 লাখ, 100 কোটি, 1 লাখ কোটি। Network bit-এ, file byte-এ: 8 দিয়ে ভাগ।',
+    'UTF-8-এ English অক্ষর 1 byte, বাংলা অক্ষর 3 byte। বাংলা content-এ text-এর খরচ প্রায় তিন গুণ।',
+    'Latency ladder-এর ঘর মনে রাখো: RAM প্রায় 100 ns, SSD-র এলোমেলো পড়া প্রায় 100 µs, data center-এর ভেতরে প্রায় 0.5 ms, অন্য মহাদেশে শত ms।',
+    'Bandwidth থেকে transfer-এর সময়, আর আলোর গতি থেকে round trip-এর সর্বনিম্ন সীমা (প্রতি 100 km-এ 1 ms) নিজে হিসাব করা যায়।',
+    'ছোট call-ও loop-এ জমে বড় হয় (N+1 query)। দূরের একটা call অনেক কাছের call-এর সমান।',
+    'হিসাবের আগে অনুমান জোরে বলো, যাতে যে-কেউ যাচাই আর বদল করতে পারে।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন তোমার হাতে কাঁচামাল আছে: byte-এর মাপ, সময়ের মাপ, রূপান্তর। কিন্তু interview-এ প্রশ্নটা আসে এভাবে: "একটা URL shortener, দিনে 10 কোটি নতুন link। কত QPS, কত storage, কত server?"
+
+এই সংখ্যাগুলো থেকে ধাপে ধাপে উত্তরে পৌঁছানোর একটা পদ্ধতি আছে: কী অনুমান করবে, কীভাবে গোল করবে, peak কীভাবে ধরবে, আর কোন জায়গায় থামবে। পরের lesson: <LessonLink id="m01-l09-back-of-envelope" />।

@@ -177,7 +177,7 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | Book | Chapter | Concept | Lesson ID | Status |
 |---|---|---|---|---|
 | SDI | 1 Scale from Zero to Millions | Single server setup; request flow; traffic sources | `m01-l01-one-server-app` | done |
-| SDI | 1 Scale from Zero to Millions | Separating web tier and data tier | `m01-l10-separate-database` | planned |
+| SDI | 1 Scale from Zero to Millions | Separating web tier and data tier | `m01-l10-separate-database` | done |
 | SDI | 1 Scale from Zero to Millions | Which database to use (relational vs non-relational) | `m05-l01-sql-vs-nosql` | planned |
 | SDI | 1 Scale from Zero to Millions | Vertical vs horizontal scaling and their limits | `m01-l11-vertical-horizontal-scaling` | done |
 | SDI | 1 Scale from Zero to Millions | Load balancer, private IPs, failover between web servers | `m04-l01-why-load-balancer` | planned |
@@ -185,16 +185,16 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | SDI | 1 Scale from Zero to Millions | Cache tier; read-through; considerations (when, expiration, consistency, SPOF, eviction) | `m06-l04-cache-aside` | planned |
 | SDI | 1 Scale from Zero to Millions | Eviction policies (LRU, LFU, FIFO) | `m06-l06-eviction-lru-lfu` | planned |
 | SDI | 1 Scale from Zero to Millions | CDN; TTL; cost, expiry, fallback, invalidation | `m02-l09-cdn` | planned |
-| SDI | 1 Scale from Zero to Millions | Stateful vs stateless web tier; shared session store | `m01-l12-stateless-stateful` | planned |
+| SDI | 1 Scale from Zero to Millions | Stateful vs stateless web tier; shared session store | `m01-l12-stateless-stateful` | done |
 | SDI | 1 Scale from Zero to Millions | Data centers; geoDNS routing; data sync; multi-DC testing | `m12-l08-multi-region` | planned |
 | SDI | 1 Scale from Zero to Millions | Message queue; decoupling producers and consumers | `m07-l01-why-queue` | planned |
 | SDI | 1 Scale from Zero to Millions | Logging, metrics, automation | `m15-l05-logs-metrics-traces` | planned |
 | SDI | 1 Scale from Zero to Millions | Sharding; sharding key; resharding; celebrity problem; joins and denormalization | `m05-l24-partitioning-sharding` | planned |
 | SDI | 1 Scale from Zero to Millions | Summary path to millions of users | `m09-l12-capstone-architecture` | planned |
-| SDI | 2 Back-of-the-Envelope | Power of two (data volume units) | `m01-l08-estimation-numbers` | planned |
-| SDI | 2 Back-of-the-Envelope | Latency numbers every programmer should know | `m01-l08-estimation-numbers` | planned |
+| SDI | 2 Back-of-the-Envelope | Power of two (data volume units) | `m01-l08-estimation-numbers` | done |
+| SDI | 2 Back-of-the-Envelope | Latency numbers every programmer should know | `m01-l08-estimation-numbers` | done |
 | SDI | 2 Back-of-the-Envelope | Availability numbers (nines, downtime per year) | `m01-l06-availability-nines` | done |
-| SDI | 2 Back-of-the-Envelope | QPS, peak QPS and storage estimate; tips (rounding, write assumptions, label units) | `m01-l09-back-of-envelope` | planned |
+| SDI | 2 Back-of-the-Envelope | QPS, peak QPS and storage estimate; tips (rounding, write assumptions, label units) | `m01-l09-back-of-envelope` | done |
 | SDI | 3 Interview Framework | 4-step process | `m17-l01-interview-framework` | planned |
 | SDI | 3 Interview Framework | Step 1: understand the problem and design scope | `m17-l02-clarifying-questions` | planned |
 | SDI | 3 Interview Framework | Step 2: high-level design and buy-in; Step 3: deep dive; Step 4: wrap up | `m17-l01-interview-framework` | planned |
@@ -277,7 +277,7 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | Windows and event time | M13 (one item) | `m13-l11-windows-event-time` | Video lesson | planned |
 | OWASP Top 10 | M14 | `m14-l09-owasp-part1`, `m14-l10-owasp-part2` | Split to stay within 20 minutes | moved |
 | Privacy and data ethics | not in CLAUDE.md list | `m14-l13-privacy-data-ethics` | Added to cover DDIA chapter 12 ethics sections | planned |
-| Networking basics (IP, port, packet) | not in CLAUDE.md list | `m02-l01-ip-ports-packets` | Needed before DNS and TCP for a beginner | planned |
+| Networking basics (IP, port, packet) | not in CLAUDE.md list | `m02-l01-ip-ports-packets` | Needed before DNS and TCP for a beginner | done |
 | Maintainability, data relationships, graph/query languages, LSM/B-Tree internals, batch processing, end-to-end correctness | partly in CLAUDE.md list | see DDIA table | Added so that every DDIA concept has a lesson | planned |
 
 ## Not in books

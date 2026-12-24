@@ -1,0 +1,380 @@
+import { CapacityLab, EstimationDrill } from './diagrams';
+import { estimateCode, estimateInput, estimateOutput, estimatePython, peakCode, peakInput, peakOutput, peakPython, shortenerCode, shortenerInput, shortenerOutput, shortenerPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ কাঁচামাল জোগাড় হলো: byte-এর মাপ, সময়ের মাপ, দিনে কত সেকেন্ড। কিন্তু কাঁচামাল দিয়ে রান্না করতে একটা রেসিপি লাগে।
+
+ধরো marketplace ভালো চলছে। এখন মাসে প্রায় 2 লাখ user। Marketing team বলছে, এক বছরে 1 কোটিতে নিতে চায়। Meeting-এ প্রশ্ন:
+
+- তখন প্রতি সেকেন্ডে কতগুলো request আসবে?
+- 5 বছরে database কত বড় হবে? একটা database server-এ আঁটবে?
+- কয়টা app server লাগবে? মাসে খরচ মোটামুটি কত?
+- কোন জিনিসটা প্রথমে ভাঙবে?
+
+System এখনো সেই আকারে পৌঁছায়নি, তাই মাপার উপায় নেই। আবার "দেখা যাক কী হয়" বললে, যেদিন traffic আসবে সেদিন site বসে যাবে।
+
+System design interview-এও প্রথম 5 মিনিটের মধ্যে ঠিক এই প্রশ্ন আসে: "দিনে 10 কোটি নতুন link, তাহলে কত QPS, কত storage?"
+
+প্রশ্ন: **কোনো data ছাড়াই, কয়েকটা অনুমান থেকে কীভাবে কাজের মতো সংখ্যায় পৌঁছাবে, আর সেই সংখ্যা দিয়ে কী সিদ্ধান্ত নেবে?**
+
+## এক লাইনে উত্তর
+
+অনুমানগুলো লিখে রাখো, তারপর একটা নির্দিষ্ট ক্রমে গুণ-ভাগ করো: user → দিনে request → গড় QPS → peak QPS → storage → bandwidth → cache → server। প্রতিটা সংখ্যা গোল করো, একক লেখো, আর শেষে বলো কোন সংখ্যা design বদলে দেয়। লক্ষ্য নির্ভুল উত্তর না, সঠিক ঘর।
+
+## সহজ উদাহরণ
+
+একটা বিয়ের অনুষ্ঠানে 500 জন অতিথি। Caterer হিসাব করে: একজন গড়ে 250 g পোলাও খায়, তাহলে 500 × 250 g = 125 kg। বাড়তি অতিথির জন্য 10% যোগ করে প্রায় 140 kg।
+
+কিন্তু caterer আরেকটা প্রশ্ন করে: সবাই কি একসাথে খেতে বসবে? যদি 500 জনের মধ্যে 300 জন রাত 9টা থেকে 9:30-এর মধ্যে বসে, তাহলে মোট খাবার যথেষ্ট থাকলেও পরিবেশনের লোক আর টেবিল কম পড়বে। মোট পরিমাণ আর সবচেয়ে ভিড়ের সময়ের চাপ, দুটো আলাদা হিসাব।
+
+System-এও তাই। দিনে মোট কত request (মোট খাবার) থেকে storage-এর হিসাব আসে, আর সবচেয়ে ব্যস্ত মিনিটে কত (সবচেয়ে ভিড়ের সময়) থেকে server-এর হিসাব।
+
+**এই তুলনা কোথায় মেলে না:** অতিথির সংখ্যা আগে থেকে জানা, দাওয়াতের কার্ড ছাপানো হয়েছে। Online system-এ user-এর সংখ্যা এক বছরে 10 গুণ হতে পারে, আর একটা push notification-এ কয়েক মিনিটের মধ্যে traffic 20 গুণ হতে পারে। তাই system-এর estimation বারবার করতে হয়, আর আসল data এলে অনুমানগুলো বদলাতে হয়।
+
+## ধাপে ধাপে
+
+### 1. Estimation কী, আর কতটা নির্ভুল হলে চলে
+
+<Term name="Back-of-the-envelope Estimation">কয়েকটা যুক্তিসঙ্গত অনুমান থেকে দ্রুত, মোটামুটি হিসাব করে system-এর আকার (QPS, storage, server) বের করা; লক্ষ্য সঠিক ঘর, নিখুঁত সংখ্যা না।</Term> নামটা এসেছে খামের পেছনে কলম দিয়ে হিসাব করার ধারণা থেকে: calculator বা spreadsheet ছাড়া, কয়েক মিনিটে।
+
+কতটা নির্ভুল হলে চলে? আসল উত্তরের 2-3 গুণের মধ্যে থাকলেই যথেষ্ট। মানে আসল 1,400 হলে 700 থেকে 3,000-এর মধ্যে যেকোনো উত্তর কাজের। কারণ সিদ্ধান্তগুলো ঘর বদলালে বদলায়: 1,000 QPS আর 1,400 QPS-এ একই design চলে, কিন্তু 1,000 আর 1,00,000-এ চলে না।
+
+আগের lesson-এ <LessonLink id="m01-l08-estimation-numbers" section="1. Bit, byte আর 2-এর ঘাত" /> দেখেছ কেন 2-এর ঘাতকে 10-এর ঘাতে গোল করা চলে। এখানেও একই নীতি।
+
+**Estimation সবসময় একটা সিদ্ধান্তের জন্য।** শুরুর আগে নিজেকে জিজ্ঞেস করো: এই সংখ্যা দিয়ে কী ঠিক করব? একটা database যথেষ্ট কি না? CDN লাগবে কি না? কয়টা server কিনব? যে সংখ্যা কোনো সিদ্ধান্ত বদলায় না, সেটা হিসাব করে সময় নষ্ট করো না।
+
+### 2. অনুমান লিখে রাখো
+
+হিসাবের আগে, যেসব সংখ্যা তুমি জানো না সেগুলো অনুমান করে একটা তালিকায় লেখো। Marketplace-এর জন্য:
+
+- <Term name="MAU">Monthly Active Users: এক মাসে অন্তত একবার app ব্যবহার করেছে এমন আলাদা user-এর সংখ্যা।</Term> 1 কোটি।
+- <Term name="DAU">Daily Active Users: একটা দিনে অন্তত একবার app ব্যবহার করেছে এমন আলাদা user-এর সংখ্যা।</Term> MAU-এর 30%, মানে 30 লাখ।
+- একজন DAU দিনে 40টা read request পাঠায় (product list, product page, search, cart দেখা)।
+- একজন দিনে 2টা write করে (cart-এ যোগ, order, review)।
+- একটা read-এর response গড়ে 20 KB, একটা write database-এ 1 KB।
+- Data 5 বছর রাখব।
+
+অনুমান কোথা থেকে আসে?
+
+- **নিজের analytics:** এখনকার DAU, প্রতি session-এ কয়টা page। সবচেয়ে ভালো উৎস।
+- **একই রকম product:** e-commerce-এ DAU সাধারণত MAU-এর ছোট একটা ভাগ; chat বা social app-এ অনেক বড় ভাগ। এগুলো নিজের যুক্তি দিয়ে বলো, "সব app-এ 30%" জাতীয় নিয়ম নেই।
+- **Interviewer:** অনেক সময় কিছু সংখ্যা দিয়ে দেন। বাকিগুলো জোরে বলে অনুমান করো: "আমি ধরছি একজন দিনে 40টা page দেখে, ঠিক আছে?"
+
+লিখে রাখার দুটো লাভ। কেউ একটা অনুমানে আপত্তি করলে শুধু সেটা বদলে বাকি হিসাব আবার করা যায়। আর পরে আসল data এলে কোন অনুমান ভুল ছিল সেটা খুঁজে পাওয়া যায়।
+
+### 3. User থেকে QPS
+
+<Term name="QPS">Queries Per Second: প্রতি সেকেন্ডে কতগুলো request আসছে।</Term> বের করার সূত্র:
+
+```text
+দিনে মোট request = DAU × একজনের request
+গড় QPS          = দিনে মোট request ÷ 86,400
+```
+
+এক দিনে 24 × 60 × 60 = 86,400 সেকেন্ড। মাথায় হিসাবের জন্য একে **10⁵ (1 লাখ)** ধরো। এতে প্রায় 16% বেশি ধরা হয়, তাই উত্তর একটু কম আসে, কিন্তু ঘর ঠিক থাকে।
+
+Marketplace-এ:
+
+- Read: 30 লাখ × 40 = 12 কোটি request/দিন। ÷ 10⁵ ≈ **1,200 QPS** (ঠিক হিসাবে 1,389)।
+- Write: 30 লাখ × 2 = 60 লাখ/দিন। ÷ 10⁵ ≈ **60 QPS** (ঠিক হিসাবে 69)।
+
+**Read আর write আলাদা রাখো।** এখানে read:write = 20:1। এই অনুপাত পরে অনেক সিদ্ধান্ত ঠিক করবে: read বেশি হলে cache আর read replica কাজে দেয়, write বেশি হলে database-এর লেখার ক্ষমতা আসল সীমা।
+
+**লাখ-কোটি থেকে million-billion।** Interview English-এ হয়, তাই দুটোই মুখে আনা অভ্যাস করো: 10 লাখ = 1 million, 1 কোটি = 10 million, 100 কোটি = 1 billion।
+
+### 4. Peak: গড় দিয়ে plan করলে কী হয়
+
+User দিনে সমানভাবে আসে না। Marketplace-এ রাত 3টায় হয়তো গড়ের দশ ভাগের এক ভাগ, আর রাত 9টায় গড়ের তিন-চার গুণ। Eid-এর আগে বা sale শুরুর মিনিটে আরও বেশি। <LessonLink id="m01-l04-describing-load" section="3. গড় দিয়ে ভাবলে ঠকবে" /> lesson-এ এটা দেখেছ।
+
+<Term name="Peak Factor">সবচেয়ে ব্যস্ত সময়ের load গড় load-এর কত গুণ, যেমন peak factor 5 মানে ব্যস্ত সময়ে গড়ের 5 গুণ request।</Term>
+
+```text
+Peak QPS = গড় QPS × peak factor
+```
+
+Marketplace-এ peak factor 5 ধরলে: read peak ≈ 1,389 × 5 ≈ **7,000 QPS**, write peak ≈ 69 × 5 ≈ **350 QPS**।
+
+Peak factor কত ধরবে?
+
+- **সাধারণ product, data নেই:** 2 থেকে 5 গুণ ধরে বলো, আর কেন বলছ সেটাও বলো।
+- **Flash sale, ticket booking, খেলার live score:** কয়েক মিনিটে 10 থেকে 100 গুণ হতে পারে। এগুলোর জন্য আলাদা কৌশল লাগে (<LessonLink id="m09-l10-load-shedding-spikes" />)।
+- **চালু system:** access log থেকে মাপো (নিচে code আছে)।
+
+**সময়ের window গুরুত্বপূর্ণ।** একই log থেকে ঘণ্টার গড় ধরলে peak হয়তো 2 গুণ, মিনিট ধরলে 10 গুণ, কারণ একটা 5 মিনিটের spike পুরো ঘণ্টায় মিশে হারিয়ে যায়। Server ভাঙে সেকেন্ড আর মিনিটের চাপে, ঘণ্টার গড়ে না। তাই যত ছোট window-তে মাপা যায় তত ভালো।
+
+### 5. Storage
+
+```text
+দিনে নতুন data = দিনে write × একটা write-এর আকার
+মোট storage   = দিনে নতুন data × 365 × বছর × copy-র সংখ্যা
+```
+
+<Term name="Replication Factor">একই data-র কয়টা copy আলাদা আলাদা machine-এ রাখা হয়; একটা machine নষ্ট হলেও data যাতে না হারায়।</Term> সাধারণত 3। পাশাপাশি copy কেন নষ্ট হওয়ার ঝুঁকি কমায়, তা দেখেছ <LessonLink id="m01-l06-availability-nines" section="5. পাশাপাশি copy: availability বাড়ে" /> lesson-এ। কীভাবে copy রাখা হয়, সেটা পরে আসবে (<LessonLink id="m05-l19-leader-follower-replication" />)।
+
+Marketplace-এ:
+
+- দিনে: 60 লাখ write × 1 KB = 60 লাখ KB = **6 GB**।
+- বছরে: 6 GB × 365 ≈ 2,200 GB ≈ 2.2 TB।
+- 5 বছরে: 2.2 × 5 ≈ 11 TB।
+- 3 copy: ≈ **33 TB**।
+
+এর বাইরে তিনটা জিনিস প্রায়ই বাদ পড়ে, সেগুলোর কথাও বলো:
+
+- **Index:** খোঁজা দ্রুত করার জন্য database যে বাড়তি গোছানো তালিকা রাখে (<LessonLink id="m05-l09-btree-index" />), তা data-র একটা বড় ভাগ জায়গা নিতে পারে।
+- **Backup:** আলাদা জায়গায়, আলাদা খরচে।
+- **ছবি আর video:** Database-এ না, object storage-এ। এদের হিসাব আলাদা করো, কারণ এরাই সাধারণত সবচেয়ে বড় (আগের lesson-এ 50 GB-এর 47 GB ছিল ছবি)।
+
+### 6. Bandwidth
+
+```text
+Peak bandwidth (bit/s) = peak read QPS × response-এর আকার (byte) × 8
+```
+
+8 দিয়ে গুণ, কারণ network bit-এ মাপা হয় আর file byte-এ (<LessonLink id="m01-l08-estimation-numbers" section="6. যে সংখ্যাগুলো হিসাব করে বের করা যায়" />)।
+
+Marketplace-এ: 6,944 × 20 KB = 1,38,880 KB/s ≈ 139 MB/s। × 8 ≈ **1.1 Gbps**।
+
+এটা শুধু API-র JSON। Product-এর ছবি যোগ করলে সংখ্যা অনেক গুণ বাড়ে। Drill-এর একটা প্রশ্নে দেখবে, peak-এ সেকেন্ডে 5,000টা list page আর প্রতিটায় 10টা ছবি হলে 12 Gbps। এজন্য ছবি নিজের server থেকে না পাঠিয়ে CDN থেকে পাঠানো হয় (<LessonLink id="m02-l09-cdn" />)।
+
+### 7. Cache memory
+
+সব data সমান জনপ্রিয় না। কয়েক হাজার product-ই বেশিরভাগ view পায়। এগুলো memory-তে রাখলে database-এর ওপর চাপ কমে (<LessonLink id="m06-l01-why-cache" />)।
+
+```text
+Cache memory = জনপ্রিয় item-এর সংখ্যা × একটা item-এর আকার
+```
+
+অনুমান: 4 লাখ product বারবার দেখা হয়, প্রতিটার cache করা তথ্য 5 KB। 4,00,000 × 5 KB = 20 লাখ KB = **2 GB**। একটা ছোট Redis server-এ আরামে আঁটে।
+
+প্রচলিত একটা অনুমান হলো "20% item 80% traffic পায়"। এটা একটা শুরুর অনুমান মাত্র, প্রকৃতির নিয়ম না। চালু system-এ cache hit rate মেপে দেখো।
+
+### 8. Server-এর সংখ্যা
+
+একটা server কত request সামলাতে পারে, সেটাই তার <Term name="Capacity">একটা machine বা system ঠিকঠাক latency রেখে প্রতি সেকেন্ডে সর্বোচ্চ কতগুলো request সামলাতে পারে।</Term> এই সংখ্যা অনুমান না করে load test করে মাপতে হয় (<LessonLink id="m09-l11-load-testing" />), কারণ এটা তোমার code, query আর response-এর আকারের ওপর নির্ভর করে। Estimation-এ একটা সংখ্যা ধরে নাও, যেমন 500 req/s।
+
+দুটো জিনিস যোগ করতে হয়:
+
+- **Server 100% ব্যস্ত রাখা যায় না।** <LessonLink id="m01-l05-latency-throughput-percentiles" section="Throughput" /> lesson-এ দেখেছ, utilization 100%-এর কাছে গেলে লাইন লম্বা হয় আর latency লাফিয়ে বাড়ে। তাই 60-70%-এ থামো। বাকিটা <Term name="Headroom">Capacity-র যে অংশ ইচ্ছা করে খালি রাখা হয়, হঠাৎ বাড়তি traffic বা failure সামলাতে।</Term>
+- **একটা server নষ্ট হতেই পারে।** তখনো যাতে চলে, তাই যতগুলো দরকার তার চেয়ে একটা বেশি। এর নাম <Term name="N+1 Redundancy">যতগুলো machine দরকার, তার চেয়ে একটা বেশি রাখা, যাতে একটা বন্ধ হলেও চলে।</Term>
+
+```text
+Server = ceil( peak QPS ÷ (capacity × target utilization) ) + 1
+```
+
+Marketplace-এ: peak মোট ≈ 6,944 + 347 = 7,292। একটা server-এর ব্যবহারযোগ্য ক্ষমতা 500 × 0.6 = 300। 7,292 ÷ 300 = 24.3, ওপরে গোল করে 25। একটা বাড়তি: **26টা**।
+
+এগুলো app server। Database-এর হিসাব আলাদা, কারণ সব app server একটা database-এ গেলে সেটাই প্রথমে ভাঙতে পারে। সেটা পরের কয়েক lesson আর M05-এর বিষয়।
+
+### 9. গোল করা আর একক লেখার নিয়ম
+
+হিসাব দ্রুত আর ভুলহীন রাখার কয়েকটা অভ্যাস:
+
+1. **1-2 অঙ্ক রাখো।** 1,388.9 না বলে "প্রায় 1,400" বা "1.5 হাজার"। 32.85 TB না বলে "প্রায় 30 TB"।
+2. **কঠিন ভাগ গোল সংখ্যায় বদলাও।** 99,987 ÷ 9.1 ≈ 1,00,000 ÷ 10 = 10,000। 86,400 ≈ 10⁵।
+3. **10-এর ঘাতে লেখো।** 30 লাখ × 40 = 3 × 10⁶ × 4 × 10 = 12 × 10⁷ = 1.2 × 10⁸। ঘাত যোগ করা গুণের চেয়ে কম ভুল-প্রবণ।
+4. **প্রতিটা সংখ্যার সাথে একক লেখো।** "5" লিখলে পরে বোঝা যায় না সেটা 5 MB না 5 GB। একক লিখে হিসাব করলে ভুল একক নিজেই চোখে পড়ে: KB × সংখ্যা = KB, তারপর রূপান্তর।
+5. **Bit আর byte আলাদা লেখো।** b ছোট হাতের = bit, B বড় হাতের = byte। 1 Gbps ≈ 125 MB/s।
+6. **শেষে একবার যাচাই করো।** উত্তরটা বাস্তব মনে হচ্ছে? 1 কোটি MAU-এর marketplace-এ 26টা app server যুক্তিসঙ্গত। 2,600টা এলে কোথাও একটা শূন্য বেশি পড়েছে।
+
+### 10. সংখ্যা থেকে সিদ্ধান্ত
+
+Estimation-এর আসল ফল সংখ্যা না, সংখ্যা থেকে আসা সিদ্ধান্ত। নিচের সীমাগুলো আজকের সাধারণ cloud machine ধরে মোটামুটি নিয়ম (rule of thumb), নির্দিষ্ট product বা machine-এর সীমা না। নির্দিষ্ট machine-এর সংখ্যা provider-এর বর্তমান তালিকা আর নিজের load test দিয়ে মেলাও।
+
+| সংখ্যা | মোটামুটি কোথায় সতর্ক হবে | কী ভাবতে হবে |
+|---|---|---|
+| Peak QPS | কয়েক হাজার ছাড়ালে | একাধিক app server, load balancer, cache |
+| Database write QPS | হাজারের ঘরে গেলে | Write কমানো, batch করা, শেষে data ভাগ করা |
+| মোট storage | কয়েক দশ TB ছাড়ালে | Data কয়েকটা machine-এ ভাগ করা (<LessonLink id="m05-l24-partitioning-sharding" />), পুরনো data সস্তা জায়গায় |
+| Bandwidth | কয়েক Gbps হলে | Compression, ছোট response, CDN |
+| App server | শতাধিক হলে | Request-এর খরচ কমানো, বেশি cache, খরচ এখন বড় প্রশ্ন |
+
+Marketplace-এর ফল এক লাইনে: "Peak 7,000 QPS, 26টা app server, 33 TB storage 5 বছরে, 1.1 Gbps API traffic। সবচেয়ে বড় প্রশ্ন storage আর database: 33 TB শেষের দিকে একটা database server-এ কষ্টকর হবে, তাই data ভাগ করার plan এখন থেকেই রাখতে হবে। Bandwidth সামলানোর মতো, ছবি CDN-এ।"
+
+## নিজে চালিয়ে দেখো
+
+প্রথম lab-এ marketplace-এর সব অনুমান বদলাতে পারবে, আর প্রতিটা ধাপের হিসাব সাথে সাথে দেখবে। লক্ষ্য করো কোন slider কোন ফলাফল বদলায়: response-এর আকার শুধু bandwidth বদলায়, write-এর সংখ্যা শুধু storage, আর MAU সব কিছু।
+
+<CapacityLab />
+
+দ্বিতীয় lab-এ নিজে হিসাব করার অনুশীলন। প্রতিটা প্রশ্নে খাতা বা মাথায় হিসাব করে উত্তর দাও। আসল উত্তরের 2 গুণের মধ্যে থাকলে ঠিক ঘরে ধরা হবে, আর ধাপগুলো দেখাবে।
+
+<EstimationDrill />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: পুরো marketplace, এক জায়গায়।**
+
+<Calc
+  title="1 কোটি MAU-এর marketplace"
+  steps={[
+    { label: 'DAU = MAU × 30%', expression: '1,00,00,000 × 0.3', result: '30 লাখ' },
+    { label: 'Read QPS (গড়)', expression: '30,00,000 × 40 ÷ 86,400', result: '≈ 1,389' },
+    { label: 'Write QPS (গড়)', expression: '30,00,000 × 2 ÷ 86,400', result: '≈ 69' },
+    { label: 'Peak QPS (× 5)', expression: '(1,389 + 69) × 5', result: '≈ 7,292' },
+    { label: 'Storage/দিন', expression: '30,00,000 × 2 × 1 KB', result: '60 লাখ KB = 6 GB' },
+    { label: 'Storage, 5 বছর, 3 copy', expression: '6 GB × 365 × 5 × 3', result: '32,850 GB ≈ 33 TB' },
+    { label: 'Peak bandwidth', expression: '6,944 × 20 KB × 8', result: '≈ 11,11,000 kbps ≈ 1.1 Gbps' },
+    { label: 'Cache', expression: '4,00,000 × 5 KB', result: '20 লাখ KB = 2 GB' },
+    { label: 'App server', expression: 'ceil(7,292 ÷ (500 × 0.6)) + 1', result: '25 + 1 = 26টা' },
+  ]}
+/>
+
+**হিসাব 2: 10⁵ দিয়ে গোল করলে কত ভুল হয়।**
+
+<Calc
+  title="86,400 বনাম 1,00,000"
+  steps={[
+    { label: 'ঠিক হিসাব', expression: '12 কোটি ÷ 86,400', result: '1,389 QPS' },
+    { label: 'গোল করে', expression: '12 কোটি ÷ 1,00,000', result: '1,200 QPS' },
+    { label: 'পার্থক্য', expression: '(1,389 − 1,200) ÷ 1,389', result: '≈ 14%' },
+  ]}
+/>
+
+14% কম ধরা হলো। Peak factor-এর অনুমানই (5 না 4 না 6?) এর চেয়ে অনেক বেশি অনিশ্চিত। তাই এই গোল করায় কোনো সিদ্ধান্ত বদলায় না। আর মনে রাখো, সবসময় কম দিকে পড়ে, তাই নিরাপদ থাকতে peak factor একটু বেশি ধরো।
+
+**হিসাব 3: URL shortener, দিনে 10 কোটি নতুন link।** অনুমান: একটা link 10 বার খোলা হয়, peak গড়ের 3 গুণ, একটা record 200 byte (লম্বা URL, ছোট code, মালিক, সময়), 5 বছর রাখা, 3 copy।
+
+<Calc
+  title="URL shortener"
+  steps={[
+    { label: 'Write QPS', expression: '10,00,00,000 ÷ 86,400', result: '≈ 1,157 (peak ≈ 3,472)' },
+    { label: 'Read QPS (× 10)', expression: '1,157 × 10', result: '≈ 11,574 (peak ≈ 34,722)' },
+    { label: '5 বছরে link', expression: '10⁸ × 365 × 5', result: '1.825 × 10¹¹ = 18,250 কোটি' },
+    { label: 'Storage, 3 copy', expression: '1.825 × 10¹¹ × 200 B × 3', result: '1.095 × 10¹⁴ B ≈ 110 TB' },
+    { label: '6 অক্ষরের code-এ কয়টা', expression: '62⁶', result: '≈ 5,680 কোটি, কম' },
+    { label: '7 অক্ষরের code-এ কয়টা', expression: '62⁷', result: '≈ 3.5 লাখ কোটি, যথেষ্ট' },
+  ]}
+/>
+
+সিদ্ধান্ত: 110 TB একটা database-এ আঁটবে না, তাই শুরু থেকেই data ভাগ করার design। Read peak প্রায় 35,000, আর একই জনপ্রিয় link বারবার খোলা হয়, তাই cache খুব কাজে দেবে। আর short code 7 অক্ষরের, কারণ 6 অক্ষরে 5 বছরের link আঁটে না। এই design পুরোটা পরে design problem-এর অংশে করবে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. অনুমান বদলে আবার চালানো যায় এমন estimate"
+  code={estimateCode}
+  input={estimateInput}
+  output={estimateOutput}
+  python={estimatePython}
+>
+
+সব অনুমান একটা object-এ, উপরে। নিচের প্রতিটা লাইন lesson-এর একটা সূত্র: DAU, QPS, peak, storage, bandwidth, server।
+
+Interview-এ এটা খাতায় করবে। কাজে, planning meeting-এর আগে এরকম একটা ছোট script বা spreadsheet রাখো। কেউ বলল "DAU 30% না, 15%", তুমি একটা সংখ্যা বদলে 2 সেকেন্ডে নতুন উত্তর দেখাবে।
+
+Output-এ peak QPS 7,291.7, lesson-এ "প্রায় 7,300"। Server 26টা, ঠিক lesson-এর হিসাবের মতো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Access log থেকে আসল peak factor মাপা"
+  code={peakCode}
+  input={peakInput}
+  output={peakOutput}
+  python={peakPython}
+>
+
+`perMinute` প্রতিটা timestamp-এর প্রথম 16 অক্ষর (তারিখ, ঘণ্টা, মিনিট) নিয়ে গোনে, প্রতি মিনিটে কয়টা request। তারপর মিনিটগুলো যোগ করে ঘণ্টার হিসাব।
+
+Demo data-য় দিনে প্রায় 1.3 লাখ request: রাতে কম, সন্ধ্যায় বেশি, আর রাত 9টায় একটা push notification-এর পর 5 মিনিটের spike।
+
+Output দেখো: গড় সেকেন্ডে 1.49টা। সবচেয়ে ব্যস্ত ঘণ্টায় 3.30, মানে peak factor 2.2। কিন্তু সবচেয়ে ব্যস্ত মিনিটে 16, মানে peak factor 10.7। ঘণ্টার গড় দেখে 2.2 গুণের জন্য plan করলে ঠিক ওই 5 মিনিট site বসে যেত।
+
+আসল project-এ Nginx বা তোমার Express/FastAPI-এর access log, অথবা monitoring tool-এর প্রতি মিনিটের request graph থেকে এই সংখ্যা পাবে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. সংখ্যা থেকে design-এর সিদ্ধান্ত: URL shortener"
+  code={shortenerCode}
+  input={shortenerInput}
+  output={shortenerOutput}
+  python={shortenerPython}
+>
+
+প্রথম অংশ হিসাব 3-এর মতোই: QPS, 5 বছরের link, storage।
+
+শেষ অংশটা দেখায় estimation কীভাবে সরাসরি design ঠিক করে। `while` loop সবচেয়ে ছোট দৈর্ঘ্য খোঁজে যাতে 62ᴸ মোট link-এর চেয়ে বেশি হয়। 62 মানে a-z, A-Z আর 0-9। 6 অক্ষরে প্রায় 5,680 কোটি, আমাদের দরকার 18,250 কোটি, তাই 7।
+
+অনুমান বদলে দেখো। `YEARS = 1` করলে মোট link 3,650 কোটি, তখন 6 অক্ষরই যথেষ্ট। একটা অনুমান বদলালে design-এর একটা অংশ বদলায়, তাই অনুমানগুলো সবসময় জোরে বলো।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="সংখ্যা বের করার তিনটা পথ"
+  rows={[
+    {
+      option: 'খাতায় estimation (এই lesson)',
+      benefits: 'কয়েক মিনিটে। কোনো system লাগে না। কোন অংশ কঠিন তা দ্রুত দেখায়।',
+      costs: '2-3 গুণ পর্যন্ত ভুল হতে পারে। অনুমান ভুল হলে ফলও ভুল।',
+      chooseWhen: 'নতুন design, interview, "এটা কি আদৌ সম্ভব" জাতীয় প্রশ্ন, কোন দিকে কাজ করব ঠিক করা।',
+    },
+    {
+      option: 'Spreadsheet বা script-এ capacity model',
+      benefits: 'অনুমান বদলে সাথে সাথে নতুন ফল। Growth-এর কয়েকটা দৃশ্য পাশাপাশি তুলনা। Team-এর সাথে ভাগ করা যায়।',
+      costs: 'বানাতে আর হালনাগাদ রাখতে সময় লাগে। বেশি ঘর থাকলে নিখুঁত মনে হয়, কিন্তু অনুমান তখনো অনুমান।',
+      chooseWhen: 'Budget আর খরচের plan, বছরের capacity planning, investor বা management-এর প্রশ্ন।',
+    },
+    {
+      option: 'Load test আর production-এর মাপ',
+      benefits: 'আসল সংখ্যা: আসল capacity, আসল peak, আসল hit rate।',
+      costs: 'System বানানো থাকতে হয়। Test সাজাতে সময় আর খরচ। আসল traffic-এর ধরন নকল করা কঠিন।',
+      chooseWhen: 'Launch বা বড় sale-এর আগে, আর estimation-এর অনুমানগুলো যাচাই করতে।',
+    },
+  ]}
+/>
+
+তিনটা একে অন্যের বদলি না, পরপর আসে: estimation দিয়ে দিক ঠিক করো, model দিয়ে plan করো, মাপ দিয়ে যাচাই করে model ঠিক করো।
+
+## বাস্তবে কোথায় লাগে
+
+- **System design interview:** প্রায় প্রতিটা problem-এ requirement-এর পরেই আসে। Interviewer দেখতে চান তুমি অনুমান বলো, গোল করো, আর সংখ্যা থেকে সিদ্ধান্তে যাও।
+- **Cloud খরচের plan:** Server, storage আর bandwidth-এর সংখ্যা জানলে provider-এর বর্তমান দামের তালিকা দিয়ে মাসের খরচ বের করা যায়।
+- **বড় sale বা campaign-এর আগে:** Marketing কত user আনতে চায়, তা থেকে peak QPS, তারপর কয়টা server আগে থেকে চালু রাখতে হবে।
+- **Database বাছাই:** 5 বছরে কয়েক GB হলে যেকোনো একটা database চলে। কয়েকশো TB হলে শুরু থেকেই data ভাগ করা যায় এমন design লাগে।
+- **নতুন feature-এর খরচ:** "প্রতিটা product view log করব" শুনে হিসাব: 12 কোটি view/দিন × 200 byte = 24 GB/দিন। শুনতে ছোট feature, কিন্তু বছরে প্রায় 9 TB।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, এবং খরচ শূন্য। 2 লাখ MAU-তে একই হিসাব করো: DAU 60,000, read প্রায় 28 QPS, peak প্রায় 140। একটা server-ই যথেষ্ট, আর সংখ্যাটা জানা থাকায় অকারণে microservice বা দশটা server বানানোর ভুল এড়াবে। বছরে একবার, বা বড় campaign-এর আগে, আবার হিসাব করো।
+
+## সাধারণ ভুল
+
+1. **অনুমান না বলে সরাসরি সংখ্যা।** "26টা server লাগবে" শুনে কেউ যাচাই করতে পারে না। "Peak 7,000, একটা server 500 পারে, 60%-এ চালাব, তাই 26" শুনলে পারে।
+2. **গড় দিয়ে server গোনা।** গড় 1,400 QPS-এ 6টা server যথেষ্ট মনে হয়, কিন্তু রাত 9টায় 7,000-এ সব বসে যায়।
+3. **Bit আর byte গুলিয়ে ফেলা।** Bandwidth-এ 8 গুণের ভুল। 139 MB/s মানে 1.1 Gbps, 139 Mbps না।
+4. **Copy, index আর backup ভুলে যাওয়া।** 11 TB data মানে disk-এ 11 TB না। 3 copy আর index মিলে প্রায়ই 3-4 গুণ।
+5. **নিখুঁত হিসাবে সময় নষ্ট।** Interview-এর 45 মিনিটের 10 মিনিট দশমিক মেলাতে গেলে design-এর সময় থাকে না। ঘর ঠিক হলেই এগিয়ে যাও।
+6. **একক ছাড়া সংখ্যা লেখা।** "6 × 365 = 2,190" লিখে পরে ভুলে যাওয়া সেটা GB না MB। প্রতিটা লাইনে একক।
+7. **হিসাব করে থেমে যাওয়া।** সংখ্যা বলে চুপ করলে অর্ধেক কাজ হলো। সবসময় শেষ করো "তাই design-এ এটা লাগবে" দিয়ে।
+8. **Estimation-কে চিরকালের সত্য ভাবা।** System চালু হলে আসল DAU, peak আর capacity মাপো, আর model-এ অনুমানের জায়গায় মাপা সংখ্যা বসাও।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Estimation একটা সিদ্ধান্তের জন্য: একটা database যথেষ্ট কি না, CDN লাগবে কি না, কয়টা server। সঠিক ঘর (2-3 গুণের মধ্যে) হলেই যথেষ্ট।',
+    'ক্রম: অনুমান লেখো → DAU → দিনে request → ÷ 86,400 (≈ 10⁵) → গড় QPS → × peak factor → peak QPS। Read আর write আলাদা।',
+    'Storage = দিনে write × আকার × 365 × বছর × copy। Bandwidth = peak read QPS × response-এর আকার × 8। Cache = জনপ্রিয় item × আকার।',
+    'Server = ceil(peak ÷ (capacity × 60-70%)) + 1। Capacity load test করে মাপো।',
+    'গোল করো (1-2 অঙ্ক), প্রতিটা সংখ্যায় একক লেখো, bit-byte আলাদা রাখো, শেষে যাচাই করো সংখ্যাটা বাস্তব কি না।',
+    'শেষ বাক্য সবসময় সিদ্ধান্ত: কোন সংখ্যা design বদলে দেয়, আর তাই কী লাগবে।',
+  ]}
+/>
+
+## এরপর কী
+
+হিসাব বলছে marketplace একদিন 26টা app server আর কয়েক দশ TB-এর database চাইবে। কিন্তু আজকের system-টা এখনো একটা machine: একই server-এ Node.js app আর database দুটোই চলছে।
+
+এই অবস্থায় সমস্যা হলো, app আর database একই CPU, RAM আর disk নিয়ে টানাটানি করে। Product search-এর একটা ভারী query চললে checkout-ও ধীর হয়। আর app server বাড়াতে চাইলে database-ও সাথে সাথে কপি হয়ে যায়, যা চলে না।
+
+বড় হওয়ার প্রথম ধাপ তাই database-কে নিজের machine-এ সরানো। পরের lesson: <LessonLink id="m01-l10-separate-database" />।

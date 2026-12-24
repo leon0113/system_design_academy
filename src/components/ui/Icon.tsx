@@ -39,6 +39,7 @@ const paths = {
   queue: 'M3 8h4v8H3zM9 8h4v8H9zM15 8h4v8h-4zM20 12h2M21 11l1 1-1 1',
   loadBalancer: 'M12 3v6M12 9l-7 6M12 9v6M12 9l7 6M3 15h4v5H3zM10 15h4v5h-4zM17 15h4v5h-4z',
   globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z',
+  router: 'M3 13h18v7H3zM7 16.5h.01M10.5 16.5h.01M14 16.5h4M8 13L6 6M16 13l2-7',
   signpost: 'M12 2v20M5 5h11l3 3-3 3H5zM19 13H8l-3 3 3 3h11z',
   disk: 'M3 13l3-8h12l3 8v6H3zM3 13h18M16.5 16h.01',
   bucket: 'M4 6h16l-2 14H6zM4 6c0-1.5 3.6-2.5 8-2.5s8 1 8 2.5',

@@ -13,6 +13,12 @@ const pages = [
   { path: '/lessons/m01-l05-latency-throughput-percentiles', heading: 'Latency, Throughput আর p95/p99' },
   { path: '/lessons/m01-l06-availability-nines', heading: 'Availability আর Nines-এর হিসাব' },
   { path: '/lessons/m01-l07-maintainability', heading: 'Maintainability: Operability, Simplicity, Evolvability' },
+  { path: '/lessons/m01-l08-estimation-numbers', heading: 'Estimation-এর আগে যে সংখ্যাগুলো জানতে হয়' },
+  { path: '/lessons/m01-l09-back-of-envelope', heading: 'Back-of-the-envelope Estimation' },
+  { path: '/lessons/m01-l10-separate-database', heading: 'Database-কে আলাদা Server-এ নেওয়া' },
+  { path: '/lessons/m01-l12-stateless-stateful', heading: 'Stateless আর Stateful Service' },
+  { path: '/lessons/m01-l13-single-point-of-failure', heading: 'Single Point of Failure' },
+  { path: '/lessons/m02-l01-ip-ports-packets', heading: 'IP Address, Port আর Packet' },
 ];
 
 for (const { path, heading } of pages) {
@@ -49,12 +55,11 @@ test('lesson text is searchable in Bangla and English', async ({ page }) => {
   }
 });
 
-test('lesson header lists the topics to recall, without links to unwritten lessons', async ({ page }) => {
+test('lesson header links each recall topic once the lesson is written', async ({ page }) => {
   await page.goto('/lessons/m01-l11-vertical-horizontal-scaling');
   const list = page.getByText('আগে জানা থাকলে ভালো').locator('..');
   for (const label of ['Latency', 'Throughput', 'p95/p99', 'Database-কে আলাদা server-এ নেওয়া']) {
-    await expect(list.getByText(label, { exact: true })).toBeVisible();
+    await expect(list.getByRole('link', { name: label, exact: true })).toBeVisible();
   }
-  await expect(list.getByRole('link')).toHaveCount(0);
   await expect(page.getByRole('button', { name: /ফিরে যাও/ })).toHaveCount(0);
 });

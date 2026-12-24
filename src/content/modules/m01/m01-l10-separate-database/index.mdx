@@ -1,0 +1,329 @@
+import { MoveDatabaseDiagram, SeparateDbLab } from './diagrams';
+import { configCode, configInput, configOutput, configPython, reachCode, reachInput, reachOutput, reachPython, reuseCode, reuseInput, reuseOutput, reusePython } from './code';
+
+## আজকের সমস্যা
+
+প্রথম lesson-এ (<LessonLink id="m01-l01-one-server-app" />) দোকান চালু হয়েছিল একটা machine-এ: Node.js app, database, ছবি আর log, সব একসাথে। আর সেখানেই দেখেছিলে এই ব্যবস্থা কোথায় ভাঙে।
+
+এখন customer বেড়েছে, আর সমস্যাগুলো চোখে পড়ছে:
+
+- মাসের শেষ দিন accountant sales report চালায়। Report-টা ভারী query, database-কে কয়েক মিনিট ব্যস্ত রাখে। ঠিক সেই সময় customer-দের checkout ঘুরতে থাকে।
+- Database বড় হচ্ছে। সবচেয়ে বেশি পড়া data আর RAM-এ আঁটে না, তাই query disk-এ যায়, ধীর হয়। RAM বাড়াতে চাইলে পুরো machine বদলাতে হবে, যদিও app-এর বেশি RAM লাগে না।
+- আগের lesson-এর হিসাব বলছে, একদিন অনেকগুলো app server লাগবে। কিন্তু প্রতিটা app server-এর সাথে database-ও কপি হলে প্রত্যেকের data আলাদা হয়ে যাবে।
+
+প্রশ্ন: **App আর database যাতে একে অন্যের পথে না আসে, আর আলাদা আলাদা বড় করা যায়, তার প্রথম ধাপ কী?**
+
+## এক লাইনে উত্তর
+
+Database-কে নিজের machine-এ সরিয়ে নাও। App server request সামলায়, database server data রাখে; দুটো private network দিয়ে কথা বলে। বদলে প্রতিটা query-তে একটা network round trip যোগ হয়, আর একটা বাড়তি machine সামলাতে হয়।
+
+## সহজ উদাহরণ
+
+একটা ছোট মুদি দোকান। দোকানদার একই ঘরে বিক্রিও করেন, আর পেছনে বস্তা-বস্তা মাল রাখেন। মাল বাড়তে থাকলে ক্রেতার দাঁড়ানোর জায়গা কমে। নতুন মাল নামানোর সময় বিক্রি থেমে যায়।
+
+সমাধান: পাশের গলিতে একটা গুদাম ভাড়া নেওয়া। দোকান ছোট আর পরিষ্কার থাকে, শুধু বিক্রির জন্য। গুদাম বড় হয়, মাল রাখার জন্য। দুটোর আকার আলাদা আলাদা ঠিক করা যায়।
+
+কিন্তু দাম আছে: এখন প্রতিটা জিনিস আনতে কাউকে গুদামে যেতে হয়। একটা ক্রেতার জন্য দশবার গুদামে দৌড়ালে ক্রেতা অপেক্ষা করবে। তাই একবারে যা যা লাগবে একসাথে আনাই বুদ্ধির কাজ।
+
+**এই তুলনা কোথায় মেলে না:** গুদামে যেতে মিনিট লাগে, database-এ যেতে একই data center-এ প্রায় আধা millisecond। একটা যাওয়া-আসা প্রায় টেরই পাওয়া যায় না। সমস্যা হয় যখন একটা page বানাতে শত শত বার যেতে হয়। আর গুদামের চাবি হারালে চোর ঢোকে; database-এর "চাবি" হলো network আর password, যা নিচে দেখবে।
+
+## ধাপে ধাপে
+
+### 1. এক machine-এ কী নিয়ে টানাটানি
+
+একটা machine-এর তিনটা জিনিস app আর database ভাগ করে নেয়:
+
+- **CPU:** Node.js request-এর JSON বানায়, database query চালায়। ভারী query চললে Node.js কম CPU পায়।
+- **RAM:** Database চায় যত বেশি সম্ভব data memory-তে রাখতে। Node.js process আর OS-এরও memory লাগে। দুজনেই একই RAM থেকে নেয়।
+- **Disk:** Database লেখে, log লেখা হয়, ছবি জমে। Disk ভরে গেলে database-ও আর লিখতে পারে না।
+
+Database-এর জন্য RAM বিশেষ জরুরি। <Term name="Working Set">যে data সবচেয়ে বেশি পড়া হয়; এটা RAM-এ আঁটলে database বেশিরভাগ query disk-এ না গিয়েই উত্তর দেয়।</Term> আগের lesson-গুলোর latency ladder মনে করো: RAM থেকে পড়া disk থেকে পড়ার চেয়ে শত-হাজার গুণ দ্রুত। PostgreSQL আর MongoDB দুটোই এজন্য RAM-এ data-র একটা অংশ ধরে রাখে।
+
+### 2. দুটো tier: request আর data
+
+System-কে দুটো ভাগে দেখো:
+
+- <Term name="Web Tier">System-এর যে অংশ user-এর request নেয় আর business logic চালায়, যেমন Node.js app server-গুলো।</Term>
+- <Term name="Data Tier">System-এর যে অংশ data রাখে আর query-র উত্তর দেয়, যেমন database server।</Term>
+
+এদের চাহিদা আলাদা। App server-এর দরকার CPU, আর এর ভেতরে জরুরি কিছু জমা থাকে না; নষ্ট হলে নতুন একটা চালালেই হয়। Database server-এর দরকার অনেক RAM, দ্রুত disk, আর যত্ন, কারণ আসল data এখানেই।
+
+আলাদা machine-এ রাখলে প্রত্যেককে তার মতো করে বাছা যায়: app-এর জন্য ছোট CPU-ভারী machine, database-এর জন্য বড় RAM আর দ্রুত SSD-র machine।
+
+### 3. কীভাবে সরাবে
+
+ধাপগুলো মোটামুটি এরকম:
+
+1. নতুন একটা machine নাও, একই data center বা cloud region-এ। দূরে নিলে প্রতিটা query-তে দূরত্বের সময় যোগ হবে।
+2. সেখানে একই database software, একই version।
+3. পুরনো database-এর data নতুনটায় নাও: ছোট database-এ backup নিয়ে restore। বড় হলে কম downtime-এর কৌশল আছে, replication শেখার পর বুঝবে।
+4. App-কে নতুন ঠিকানা দাও, restart করো।
+5. কাজ করছে নিশ্চিত হলে পুরনো machine থেকে database বন্ধ করো।
+
+ধাপ 4-এ code বদলানোর কথা নেই। কারণ ভালো app database-এর ঠিকানা code-এ লেখে না, পায় একটা <Term name="Environment Variable">Program চালু হওয়ার সময় বাইরে থেকে দেওয়া একটা নাম-মান জোড়া, যেমন DATABASE_URL; code না বদলে setting বদলানো যায়।</Term> থেকে:
+
+```text
+আগে:  DATABASE_URL=postgres://shop:****@localhost:5432/shop
+পরে:  DATABASE_URL=postgres://shop:****@10.0.1.25:5432/shop
+```
+
+### 4. নিরাপত্তা: database internet-এ খোলা না
+
+App আর database এখন network দিয়ে কথা বলে। সেই network কোনটা, সেটা গুরুত্বপূর্ণ।
+
+<Term name="Private Network">একটা data center বা cloud account-এর ভেতরের network, যেখানে machine-গুলো নিজেদের মধ্যে কথা বলে কিন্তু internet থেকে সরাসরি পৌঁছানো যায় না।</Term> Database server-কে শুধু private address দাও (যেমন 10.0.1.25), public address দিও না।
+
+তার ওপর একটা <Term name="Firewall">যে নিয়মের তালিকা ঠিক করে কোন ঠিকানা থেকে কোন port-এ connection ঢুকতে পারবে।</Term> নিয়ম: "শুধু app server-এর private IP থেকে port 5432-এ (PostgreSQL) বা 27017-এ (MongoDB) ঢুকতে দাও, আর সব বন্ধ।" Cloud-এ এর নাম প্রায়ই security group বা firewall rule।
+
+আরও তিনটা অভ্যাস:
+
+- **Password code-এ না।** Environment variable বা secrets manager-এ (<LessonLink id="m14-l08-secrets-management" />)।
+- **App-এর database user-এর কম অধিকার।** Table পড়া-লেখা পারবে, কিন্তু database মুছে ফেলা বা নতুন user বানানো না।
+- **দরকারে connection encrypt করো।** Traffic পুরোপুরি বিশ্বস্ত network-এর বাইরে গেলে TLS চালু করো (<LessonLink id="m02-l06-tls-https" />)।
+
+Internet-এ খোলা database-এ প্রতিনিয়ত স্বয়ংক্রিয় স্ক্যান আর password অনুমানের চেষ্টা চলে। সেখানে শুধু password-এর ওপর ভরসা করা ঝুঁকির।
+
+### 5. নতুন খরচ 1: প্রতিটা query-তে network
+
+আগে app database-কে localhost দিয়ে ডাকত; একই machine-এর ভেতরে যাওয়া-আসা প্রায় 0.05 ms। এখন একই data center-এর অন্য machine-এ, প্রায় 0.5 ms। প্রায় 10 গুণ, যদিও দুটোই ছোট সংখ্যা।
+
+একটা query-তে এটা কিছুই না। কিন্তু একটা page বানাতে কয়টা query লাগে?
+
+- 20টা product আনো, তারপর প্রতিটার seller আলাদা query-তে: 1 + 20 = 21টা query। এটাকে বলে N+1 query।
+- 21 × 0.5 ms = 10.5 ms শুধু যাওয়া-আসায়।
+- সব seller একসাথে আনলে (`WHERE id IN (...)` বা MongoDB-তে `$in`): 2টা query, 1 ms।
+
+আলাদা database-এর যুগে নিয়ম: **একবারে যা যা লাগবে একসাথে আনো।** Query-কে আরও দ্রুত করার পুরো আলোচনা পরে (<LessonLink id="m05-l11-query-optimization" />)।
+
+### 6. নতুন খরচ 2: connection
+
+App আর database-এর কথা হয় একটা TCP connection দিয়ে (<LessonLink id="m02-l03-tcp-udp" />)। নতুন connection খোলা মানে কয়েকটা round trip: TCP-র handshake, database-এর login যাচাই, আর encryption চালু থাকলে TLS-এর handshake।
+
+প্রতিটা query-তে নতুন connection খুললে এই খরচ প্রতিবার। নিচের code-এ দেখবে, একই machine-এও নতুন connection প্রায় 10 গুণ ধীর। আলাদা machine-এ প্রতিটা round trip 0.5 ms হলে পার্থক্য আরও বড়।
+
+সমাধান: কয়েকটা connection খুলে রাখা আর বারবার ব্যবহার করা। একে বলে connection pool; `pg`, `mongoose`, `asyncpg` সবাই এটা করে। কয়টা connection রাখবে, আর অনেক app server হলে database-এর সীমা কীভাবে সামলাবে, সেটা পুরো একটা lesson: <LessonLink id="m05-l18-connection-pooling" />।
+
+### 7. নতুন খরচ 3: আরেকটা machine সামলানো
+
+- **খরচ:** দুটো machine-এর ভাড়া।
+- **দেখাশোনা:** দুটোর update, disk, monitoring।
+- **Backup:** Database-এর backup এখন database server থেকে, আর অন্য কোথাও রাখা (<LessonLink id="m12-l07-backup-disaster-recovery" />)।
+
+অনেক team এই ঝামেলা কমাতে <Term name="Managed Database">Cloud provider যে database চালায়, backup নেয় আর update দেয়; তুমি শুধু ব্যবহার করো।</Term> নেয়। প্রায় সব বড় cloud provider-এর managed PostgreSQL বা MySQL আছে, আর MongoDB-রও managed service আছে। তুমি একটা connection string পাও; machine-এর ভেতরে কী চলছে তা তাদের দায়িত্ব। দাম সাধারণত নিজে চালানোর চেয়ে বেশি, আর কিছু setting বদলানো যায় না। কোন provider কী দেয় আর কত দাম, সেটা তাদের বর্তমান documentation দেখে ঠিক করো।
+
+### 8. কী সমাধান হলো না
+
+আলাদা করা অনেক কিছু দেয়, কিন্তু সব না:
+
+- **Database এখনো একটা।** সেটা বন্ধ হলে দোকান বন্ধ। এটা এখনো <Term name="Single Point of Failure">যে একটা অংশ বন্ধ হলে পুরো system বন্ধ হয়ে যায়</Term>। আসলে এখন দুটো machine, যেকোনো একটা বন্ধ হলেই সমস্যা। <LessonLink id="m01-l06-availability-nines" section="4. পরপর থাকা অংশ: availability গুণ হয়" /> lesson-এর হিসাবে, পরপর থাকা অংশের availability গুণ হয়।
+- **Report এখনো customer-এর database-এ।** App server রক্ষা পেয়েছে, কিন্তু database ব্যস্ত হলে query ধীর। পুরো সমাধান পরে: report-কে database-এর আলাদা copy-তে চালানো (<LessonLink id="m05-l19-leader-follower-replication" />)।
+- **App server এখনো একটা।** কিন্তু এখন এটা বাড়ানোর পথ খোলা, কারণ data আর app server-এর ভেতরে নেই। পরের lesson ঠিক এটাই।
+
+## নিজে চালিয়ে দেখো
+
+প্রথমে diagram-এ আগে আর পরের অবস্থা দেখো। Play চাপো, অথবা প্রতিটা অংশে click করে দেখো সেটা কী করে আর বন্ধ হলে কী হয়।
+
+<MoveDatabaseDiagram />
+
+এবার lab-এ সংখ্যা দিয়ে দেখো। একই machine-এ report চালু করো, তারপর আলাদা machine বেছে আবার। শেষে query-র সংখ্যা বাড়িয়ে network-এর খরচ দেখো।
+
+<SeparateDbLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Report চললে কী হয়।** Lab-এর অনুমান: 3,000 জন online, প্রতিজন 10 সেকেন্ডে একটা request, মানে 300 req/s। একটা request-এ app-এর 2 ms CPU আর 5টা query, প্রতিটা 0.2 ms database CPU। Report নেয় 800 ms CPU প্রতি সেকেন্ডে।
+
+<Calc
+  title="একই machine (2 vCPU = প্রতি সেকেন্ডে 2,000 ms CPU)"
+  steps={[
+    { label: 'App-এর CPU', expression: '300 × 2 ms', result: '600 ms/সেকেন্ড' },
+    { label: 'Database-এর CPU', expression: '300 × 5 × 0.2 ms', result: '300 ms/সেকেন্ড' },
+    { label: 'Report ছাড়া machine কত ভরা', expression: '(600 + 300) ÷ 2,000', result: '45%' },
+    { label: 'Report সহ', expression: '(600 + 300 + 800) ÷ 2,000', result: '85%' },
+    { label: 'Report সহ সর্বোচ্চ req/s', expression: '(2,000 − 800) ÷ (2 + 1) ms', result: '400 req/s = 4,000 জন' },
+  ]}
+/>
+
+Report চালু হলে machine 45% থেকে 85% ভরা। Lab-এর response time 7.1 থেকে 20.3 ms, প্রায় তিন গুণ।
+
+<Calc
+  title="আলাদা machine (app 2 vCPU, database 2 vCPU)"
+  steps={[
+    { label: 'App machine-এ Node.js-এর core', expression: '600 ÷ 1,000', result: '60%, report-এ বদলায় না' },
+    { label: 'Database machine, report ছাড়া', expression: '300 ÷ 2,000', result: '15%' },
+    { label: 'Database machine, report সহ', expression: '(300 + 800) ÷ 2,000', result: '55%' },
+    { label: 'Report সহ response time (lab)', expression: '8.7 → 9.7 ms', result: 'প্রায় একই' },
+  ]}
+/>
+
+খেয়াল করো, report ছাড়া আলাদা machine একটু ধীর (7.1 বনাম 8.7 ms)। কারণ 5টা query × (0.5 − 0.05) ms = 2.25 ms বাড়তি network; database machine কম ভরা থাকায় তার কিছুটা পুষিয়ে যায়। বদলে report আর customer-কে ধীর করে না।
+
+**হিসাব 2: Query-র সংখ্যা আর network।**
+
+<Calc
+  title="একটা page-এ network-এ কত সময় যায়"
+  steps={[
+    { label: '8টা query, একই machine', expression: '8 × 0.05 ms', result: '0.4 ms' },
+    { label: '8টা query, আলাদা machine', expression: '8 × 0.5 ms', result: '4 ms' },
+    { label: '41টা query (N+1), আলাদা machine', expression: '41 × 0.5 ms', result: '20.5 ms' },
+    { label: 'একই data 2টা query-তে (IN / $in)', expression: '2 × 0.5 ms', result: '1 ms' },
+  ]}
+/>
+
+**হিসাব 3: Database-এর RAM।** অনুমান: 50,000 product, প্রতিটা প্রায় 253 byte (<LessonLink id="m01-l08-estimation-numbers" /> lesson-এর মাপ)। গত 3 মাসের order বারবার পড়া হয়: 20 লাখ order × 1 KB। Index ধরি data-র 30%।
+
+<Calc
+  title="Working set কি RAM-এ আঁটবে"
+  steps={[
+    { label: 'Product', expression: '50,000 × 253 byte', result: '≈ 12.7 MB' },
+    { label: 'গত 3 মাসের order', expression: '20,00,000 × 1 KB', result: '≈ 2 GB' },
+    { label: 'Index (30%)', expression: '2.01 GB × 0.3', result: '≈ 0.6 GB' },
+    { label: 'মোট working set', expression: '2.01 + 0.6', result: '≈ 2.6 GB' },
+  ]}
+/>
+
+পুরনো 4 GB machine-এ Node.js আর OS মিলে হয়তো 1.5 GB নেয়, database পায় প্রায় 2.5 GB। 2.6 GB আঁটে না, তাই কিছু query disk-এ যায়। আলাদা 16 GB database machine-এ আরামে আঁটে, আর বাড়ার জায়গাও থাকে।
+
+**হিসাব 4: দুটো machine-এর availability।** প্রতিটা 99.9% চালু থাকলে:
+
+<Calc
+  title="পরপর দুটো অংশ"
+  steps={[
+    { label: 'দুটোই চালু থাকার সম্ভাবনা', expression: '0.999 × 0.999', result: '0.998 = 99.8%' },
+    { label: 'বছরে বন্ধ, একটা machine', expression: '0.1% × 5,25,600 মিনিট', result: '≈ 526 মিনিট ≈ 8.8 ঘণ্টা' },
+    { label: 'বছরে বন্ধ, দুটো machine', expression: '0.2% × 5,25,600 মিনিট', result: '≈ 1,051 মিনিট ≈ 17.5 ঘণ্টা' },
+  ]}
+/>
+
+আলাদা করায় availability প্রায় অর্ধেক খারাপ হলো, যদি না প্রতিটার copy রাখো। সেই কাজ আসছে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Database-এর ঠিকানা environment থেকে, code থেকে না"
+  code={configCode}
+  input={configInput}
+  output={configOutput}
+  python={configPython}
+>
+
+`databaseConfig` DATABASE_URL পড়ে ভাগ করে: host, port, database-এর নাম, user। `new URL()` (Python-এ `urlparse`) এই ভাগ করার কাজটা করে।
+
+একটা পাহারাও আছে: production-এ ঠিকানা localhost হলে app চালুই হবে না। কেউ ভুল করে পুরনো setting নিয়ে deploy করলে, চুপচাপ ভুল database-এ লেখার চেয়ে শুরুতেই থেমে যাওয়া ভালো।
+
+Output-এ তিনটা ঘটনা: development-এ localhost চলে, production-এ private IP চলে, production-এ localhost বাতিল। Database সরানোর দিন শুধু production-এর DATABASE_URL বদলাবে, code না।
+
+আসল project-এ এই config থেকে `pg`-এর `Pool` বা `mongoose.connect()` বানাবে, আর password থাকবে secrets-এ, এখানকার মতো লেখা থাকবে না।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Database-এ পৌঁছানো যাচ্ছে না: কোন ধরনের সমস্যা"
+  code={reachCode}
+  input={reachInput}
+  output={reachOutput}
+  python={reachPython}
+>
+
+`checkTcp` একটা host আর port-এ TCP connection খোলার চেষ্টা করে, আর বলে কী হলো, কত সময়ে। Demo-তে নিজেই একটা ছোট server চালু করে "database চালু" অবস্থা বানানো হয়েছে।
+
+Output-এ তিনটা অবস্থা:
+
+- **OK, কয়েক ms-এ:** Database চালু, port খোলা।
+- **ECONNREFUSED, কয়েক ms-এ:** Machine উত্তর দিয়েছে, কিন্তু ওই port-এ কেউ শুনছে না। মানে database process বন্ধ, বা ভুল port।
+- **TIMEOUT, পুরো 3 সেকেন্ড পর:** কেউ উত্তরই দেয়নি। Firewall packet ফেলে দিচ্ছে, IP ভুল, বা machine পুরো বন্ধ। (10.255.255.1 এমন একটা private ঠিকানা যেখানে সাধারণত কোনো machine নেই।)
+
+শিক্ষা: timeout সবচেয়ে বিপজ্জনক, কারণ প্রতিটা request পুরো সময় আটকে থাকে। Connect timeout ছোট রাখো (কয়েক সেকেন্ড), যাতে database না পেলে app দ্রুত error দেয় আর সব request লাইনে না জমে। <LessonLink id="m01-l06-availability-nines" /> lesson-এর readiness check-ও এই কারণেই database-এ পৌঁছানো যায় কি না দেখে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. প্রতিবার নতুন connection বনাম একটা connection বারবার"
+  code={reuseCode}
+  input={reuseInput}
+  output={reuseOutput}
+  python={reusePython}
+>
+
+একটা ছোট নকল "database" প্রতিটা লাইনের উত্তরে "ok" পাঠায়। প্রথম loop প্রতিটা query-র জন্য নতুন TCP connection খোলে আর বন্ধ করে। দ্বিতীয় loop একটা connection খুলে 1,000 বার ব্যবহার করে।
+
+এই laptop-এ একই machine-এর ভেতরেই নতুন connection প্রায় 10 গুণ ধীর। আর এখানে শুধু TCP; আসল database-এ এর সাথে login যাচাই আর অনেক সময় TLS যোগ হয়, প্রতিটা আরও কয়েকটা round trip। আলাদা machine-এ প্রতিটা round trip 0.5 ms হলে নতুন connection-এর খরচ কয়েক ms।
+
+তাই app চালুর সময় একটা pool বানাও, প্রতিটা request-এ নতুন connection না।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Database কোথায় চালাবে"
+  rows={[
+    {
+      option: 'App-এর সাথে একই machine',
+      benefits: 'সবচেয়ে কম খরচ আর ঝামেলা। Query-তে network-এর সময় প্রায় শূন্য। Setup সবচেয়ে ছোট।',
+      costs: 'CPU, RAM, disk নিয়ে টানাটানি। আলাদা করে বড় করা যায় না। একাধিক app server-এর পথ বন্ধ।',
+      chooseWhen: 'নতুন product, অল্প user, কয়েক GB data; বা development আর পরীক্ষার machine।',
+    },
+    {
+      option: 'নিজের চালানো আলাদা database server',
+      benefits: 'App আর database আলাদা। প্রত্যেককে মতো করে বড় করা যায়। সব setting আর version-এর পুরো নিয়ন্ত্রণ।',
+      costs: 'প্রতিটা query-তে network। Backup, update, monitoring, নিরাপত্তা সব নিজের দায়িত্ব। দুটো machine-এর খরচ।',
+      chooseWhen: 'Team-এ database চালানোর অভিজ্ঞতা আছে, বিশেষ setting লাগে, বা বড় আকারে খরচ কমাতে চাও।',
+    },
+    {
+      option: 'Managed database',
+      benefits: 'Backup, update, অনেক সময় failover আর monitoring provider সামলায়। Team-এর সময় বাঁচে।',
+      costs: 'একই hardware-এর জন্য সাধারণত বেশি দাম। কিছু setting আর version-এ হাত নেই। Provider-এর ওপর নির্ভরতা।',
+      chooseWhen: 'ছোট team, database চালানোর আলাদা লোক নেই, দ্রুত নিরাপদ setup দরকার।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **প্রায় প্রতিটা production web app:** App server আর database আলাদা, এটাই সাধারণ শুরুর setup।
+- **Cloud-এ:** App চলে virtual machine বা container-এ, database চলে managed service-এ, দুটো একই private network-এ (<LessonLink id="m15-l07-aws-basics" />)।
+- **Docker Compose দিয়ে development:** নিজের laptop-এও প্রায়ই app আর database আলাদা container-এ চলে, একই DATABASE_URL-এর নিয়মে (<LessonLink id="m15-l01-docker" />)।
+- **Node.js-এ:** `pg`-এর `Pool`, `mongoose.connect()`-এর pool, আর `process.env.DATABASE_URL`। Python-এ `asyncpg` বা `motor`, আর pydantic-settings।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** প্রথম দিন থেকেই দুটো অভ্যাস রাখো: database-এর ঠিকানা environment variable-এ, আর N+1 query এড়ানো। তাহলে সরানোর দিন শুধু একটা লাইন বদলাবে। আসলে সরানো দরকার যখন resource-এর টানাটানি চোখে পড়ে (ভারী query-তে API ধীর, database-এর RAM কম), অথবা একাধিক app server চালানোর সময় আসে। অনেক team শুরু থেকেই একটা ছোট managed database নেয়, যাতে backup নিয়ে চিন্তা না থাকে।
+
+## সাধারণ ভুল
+
+1. **Database-কে public IP দিয়ে internet-এ খোলা রাখা।** শুধু password-এর ভরসায়। Private network আর firewall আগে।
+2. **Database অন্য region-এ রাখা।** App Singapore-এ, database US-এ হলে প্রতিটা query-তে শত ms। একই region, একই data center।
+3. **ঠিকানা code-এ hard-code করা।** তখন সরাতে code বদলে deploy করতে হয়, আর password Git-এ চলে যায়।
+4. **প্রতিটা request-এ নতুন connection।** Pool ব্যবহার না করলে latency বাড়ে আর database connection-এর সীমায় পৌঁছায়।
+5. **N+1 query রেখে দেওয়া।** একই machine-এ 41টা query টের পাওয়া যায়নি, আলাদা machine-এ 20 ms।
+6. **লম্বা connect timeout।** Database না পেলে প্রতিটা request 30 সেকেন্ড আটকে থাকে, app-এর সব worker লাইনে জমে। Timeout ছোট রাখো।
+7. **ভাবা যে আলাদা করলেই availability বাড়ে।** বরং একটা বাড়তি অংশ যোগ হলো। Copy না রাখা পর্যন্ত বাড়ে না।
+8. **App server-এ জরুরি data রেখে দেওয়া।** Upload করা ছবি বা session app server-এর disk বা memory-তে থাকলে, database সরিয়েও app server আর বদলানো যায় না। এটা পরের দুই lesson-এর বিষয়।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'এক machine-এ app আর database CPU, RAM, disk নিয়ে টানাটানি করে। আলাদা করলে web tier আর data tier আলাদা করে বড় করা যায়।',
+    'App server-এর দরকার CPU, আর এর ভেতরে জরুরি data থাকে না। Database server-এর দরকার RAM (working set আঁটার মতো) আর দ্রুত disk।',
+    'Database private network-এ, firewall শুধু app server-কে ঢুকতে দেয়। ঠিকানা আর password environment-এ, code-এ না।',
+    'দাম: প্রতিটা query-তে network round trip (একই data center-এ প্রায় 0.5 ms)। তাই N+1 এড়াও আর connection pool ব্যবহার করো।',
+    'আলাদা করা availability বাড়ায় না; এখন দুটো single point of failure। বাড়াতে copy লাগবে।',
+    'সবচেয়ে বড় লাভ: data আর app server-এর ভেতরে নেই, তাই app server বাড়ানোর পথ খুলে গেল।',
+  ]}
+/>
+
+## এরপর কী
+
+Database এখন নিজের machine-এ। App server-এর পুরো CPU এখন শুধু request-এর জন্য।
+
+কিন্তু marketing team জানাল, Eid sale-এ traffic 6-7 গুণ হবে, প্রায় 2,000 req/s। App server পারে প্রায় 500। আলাদা database এই সমস্যা মেটায় না; app server নিজেই এখন সীমা।
+
+দুটো পথ: app server-কে বড় machine বানানো, অথবা আরও app server যোগ করা। দুটোর সুবিধা, সীমা আর খরচ আলাদা। পরের lesson: <LessonLink id="m01-l11-vertical-horizontal-scaling" />।

@@ -24,6 +24,7 @@ export const COMPONENT_TYPES = {
   loadBalancer: { label: 'Load Balancer', icon: 'loadBalancer', color: 'var(--c-lb)', soft: 'var(--c-lb-soft)' },
   gateway: { label: 'API Gateway', icon: 'gateway', color: 'var(--c-lb)', soft: 'var(--c-lb-soft)' },
   cdn: { label: 'CDN', icon: 'globe', color: 'var(--c-network)', soft: 'var(--c-network-soft)' },
+  router: { label: 'Router', icon: 'router', color: 'var(--c-network)', soft: 'var(--c-network-soft)' },
   dns: { label: 'DNS', icon: 'signpost', color: 'var(--c-network)', soft: 'var(--c-network-soft)' },
   disk: { label: 'Local Disk', icon: 'disk', color: 'var(--c-storage)', soft: 'var(--c-storage-soft)' },
   storage: { label: 'Object Storage', icon: 'bucket', color: 'var(--c-storage)', soft: 'var(--c-storage-soft)' },

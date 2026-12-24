@@ -1,0 +1,307 @@
+import { AddressLab, PacketJourneyDiagram, PacketLab } from './diagrams';
+import { addressesCode, addressesInput, addressesOutput, addressesPython, packetsCode, packetsInput, packetsOutput, packetsPython, portsCode, portsInput, portsOutput, portsPython } from './code';
+
+## আজকের সমস্যা
+
+M01-এ আমরা অনেকগুলো diagram এঁকেছি: browser থেকে load balancer, সেখান থেকে app server, তারপর database। প্রতিটার মাঝে একটা তীর।
+
+কিন্তু তীরটা আসলে কী? Dhaka-র একটা বাসার laptop কীভাবে জানে Singapore-এর কোন machine-এ request পাঠাতে হবে? আর সেই machine-এ একসাথে Node.js, PostgreSQL আর Redis চললে request কীভাবে ঠিক Node.js-এর কাছেই যায়?
+
+Production-এ এই প্রশ্নগুলো প্রতিদিন আসে, শুধু অন্য রূপে:
+
+- "Container-এ app চালু, কিন্তু বাইরে থেকে connection refused।"
+- "Firewall-এ কোন range খুলব? 10.0.1.0/24 মানে কী?"
+- "Mobile network-এ বড় ছবি মাঝে মাঝে আটকে যায় কেন?"
+
+প্রশ্ন: **একটা request network-এ ঠিক কীভাবে ঠিকানা খুঁজে, কোন রূপে, কোন পথে যায়?**
+
+## এক লাইনে উত্তর
+
+Data ছোট ছোট packet-এ ভাঙা হয়। প্রতিটা packet-এর গায়ে লেখা থাকে কোন IP address থেকে কোন IP address-এ (কোন machine), আর কোন port থেকে কোন port-এ (machine-এর কোন program)। Router-রা শুধু গন্তব্য IP দেখে packet পরের ধাপে দেয়। পথে packet হারাতে বা ক্রম বদলাতে পারে; সেটা ঠিক করা ওপরের layer-এর (TCP) কাজ।
+
+## সহজ উদাহরণ
+
+তুমি Dhaka থেকে Chattogram-এ একটা বড় বই পাঠাবে, কিন্তু courier একবারে শুধু ছোট খাম নেয়। তুমি বইটা 100 পাতায় ভাগ করে 100টা খামে ভরলে। প্রতিটা খামে লিখলে:
+
+- প্রাপকের ঠিকানা: বাড়ি নম্বর, রাস্তা (IP address)।
+- ফ্ল্যাট নম্বর, কারণ বাড়িতে অনেক পরিবার (port)।
+- খাম নম্বর, যাতে ওপাশে সাজানো যায়।
+
+Courier-এর প্রতিটা অফিস শুধু ঠিকানা দেখে পরের অফিসে পাঠায়। কেউ পুরো পথ জানে না। কিছু খাম অন্য পথে যায়, কিছু আগে পৌঁছায়, দু-একটা হারায়।
+
+**এই তুলনা কোথায় মেলে না:** Courier হারানো খামের খোঁজ নেয় না, network-ও নেয় না; কিন্তু network-এ ওপাশের কম্পিউটার (TCP) নিজে থেকে হারানো খাম আবার চেয়ে নেয়, মিলি-সেকেন্ডে। আর internet-এ একটা "খাম" Dhaka থেকে Singapore যেতে লাগে প্রায় 30-40 ms, courier-এর মতো দিন না।
+
+## ধাপে ধাপে
+
+### 1. IP address: machine-এর ঠিকানা
+
+<Term name="IP Address">Internet-এ একটা machine-এর সংখ্যা দিয়ে লেখা ঠিকানা, যেমন 203.0.113.10।</Term>
+
+এখনকার সবচেয়ে প্রচলিত রূপ IPv4: চারটা সংখ্যা, প্রতিটা 0 থেকে 255, যেমন `203.0.113.10`। প্রতিটা সংখ্যা 8 bit, মোট 32 bit। তাই সর্বোচ্চ 2³² ≈ 430 কোটি ঠিকানা। পৃথিবীর device তার চেয়ে অনেক বেশি, তাই ঠিকানা কম পড়ে।
+
+সমাধান দুটো। একটা হলো <Term name="IPv6">IP address-এর নতুন রূপ, 128 bit লম্বা, যাতে ঠিকানা প্রায় ফুরায় না; লেখা হয় hex-এ, যেমন 2001:db8::1।</Term> অনেক mobile network আর cloud এটা দেয়, কিন্তু IPv4 এখনো সবখানে। অন্যটা নিচে, private ঠিকানা আর NAT।
+
+### 2. Private আর public ঠিকানা
+
+কিছু range "private" হিসেবে রাখা, এগুলো internet-এর router সামনে পাঠায় না:
+
+- `10.0.0.0` থেকে `10.255.255.255`
+- `172.16.0.0` থেকে `172.31.255.255`
+- `192.168.0.0` থেকে `192.168.255.255`
+
+এগুলো বাসা, অফিস আর cloud-এর ভেতরের network-এ ব্যবহার হয়। M01-এ database server-এর ঠিকানা 10.0.1.25 ছিল এই কারণেই: internet থেকে সরাসরি পৌঁছানো যায় না (<LessonLink id="m01-l10-separate-database" />)।
+
+আর একটা বিশেষ ঠিকানা: <Term name="Loopback">একটা machine-এর নিজের সাথে কথা বলার ঠিকানা, 127.0.0.1 বা localhost; বাইরে থেকে পৌঁছানো যায় না।</Term> Development-এ `localhost:3000` এটাই।
+
+### 3. বাসার router কীভাবে সবাইকে internet দেয়: NAT
+
+তোমার বাসার phone, laptop, TV সবাই router থেকে private ঠিকানা পায়, যেমন 192.168.0.105। ISP router-কে দেয় একটাই public ঠিকানা।
+
+<Term name="NAT">Network Address Translation: router অনেক private device-এর packet একটা public IP দিয়ে বাইরে পাঠায়, আর উত্তর ঠিক device-এ ফেরায়।</Term>
+
+বাইরে যাওয়া প্রতিটা packet-এ router নিজের public IP আর একটা port বসায়, আর একটা তালিকায় লিখে রাখে "এই port মানে laptop-এর অমুক connection"। উত্তর এলে তালিকা দেখে laptop-এ পাঠায়।
+
+একটা গুরুত্বপূর্ণ ফল: NAT-এর পেছনের device বাইরে connection খুলতে পারে, কিন্তু বাইরের কেউ নিজে থেকে তার কাছে connection খুলতে পারে না। এজন্যই browser আর mobile app সবসময় server-এর কাছে যায়, উল্টোটা না। Server থেকে user-কে সাথে সাথে খবর পাঠাতে আলাদা কৌশল লাগে, M08-এ শিখবে।
+
+### 4. Port: machine-এর ভেতরে কোন program
+
+একটা machine-এ অনেক program একসাথে network ব্যবহার করে। <Term name="Port">একটা machine-এর ভেতরে কোন program data পাবে তা বোঝানোর সংখ্যা, 0 থেকে 65535, যেমন HTTPS-এর 443।</Term>
+
+পরিচিত কয়েকটা:
+
+| Port | সাধারণত কে শোনে |
+|---|---|
+| 80 | HTTP |
+| 443 | HTTPS |
+| 22 | SSH (server-এ login) |
+| 5432 | PostgreSQL |
+| 27017 | MongoDB |
+| 6379 | Redis |
+| 3000, 8000 | Development-এ Node.js, FastAPI (প্রচলিত অভ্যাস, নিয়ম না) |
+
+Server-এর দিকে port স্থির, যাতে সবাই জানে কোথায় যেতে হবে। Client-এর দিকে OS প্রতিটা connection-এর জন্য একটা অস্থায়ী port বেছে নেয়, যেমন 52814।
+
+তাই একটা connection চেনা যায় চারটা সংখ্যা দিয়ে: client IP, client port, server IP, server port। হাজার জন একই server-এর port 443-এ এলেও প্রত্যেকের চার-সংখ্যার জোড়া আলাদা।
+
+একটা port-এ এক সময়ে একটাই program শুনতে পারে। দ্বিতীয়টা চেষ্টা করলে error: `EADDRINUSE`। Development-এ এটা প্রায়ই দেখবে, যখন আগের server বন্ধ না করে নতুনটা চালাও।
+
+**কোন ঠিকানায় শুনছ, সেটাও জরুরি।** `app.listen(3000, '127.0.0.1')` মানে শুধু loopback-এ শোনো; বাইরে থেকে আসা request পৌঁছাবে না। `0.0.0.0` মানে machine-এর সব ঠিকানায় শোনো। Docker container-এ app চালিয়ে বাইরে থেকে "connection refused" পাওয়ার সবচেয়ে সাধারণ কারণ এটা।
+
+### 5. Packet: data-র টুকরা
+
+<Term name="Packet">Network-এ পাঠানোর জন্য data-র ছোট একটা টুকরা, গায়ে কোথা থেকে কোথায় যাবে লেখা header সহ।</Term>
+
+একটা packet কত বড় হতে পারে, তার সীমা আছে। <Term name="MTU">Maximum Transmission Unit: একটা link একবারে সবচেয়ে বড় কত byte-এর packet নিতে পারে; সাধারণ Ethernet-এ 1,500।</Term> এর মধ্যে IP-র header কমপক্ষে 20 byte আর TCP-র header কমপক্ষে 20 byte। বাকি প্রায় 1,460 byte আসল data।
+
+তাই:
+
+- 300 byte-এর JSON: 1টা packet।
+- 20 KB-এর product list: 14টা।
+- 200 KB-এর ছবি: 137টা।
+
+প্রতিটা packet আলাদাভাবে পথ চলে।
+
+### 6. Router: ধাপে ধাপে পাঠানো
+
+<Term name="Router">যে device packet-এর গন্তব্য ঠিকানা দেখে তাকে পরের ধাপের দিকে পাঠায়।</Term> বাসার router, ISP-এর router, সমুদ্রের নিচের cable-এর দুই মাথার router, cloud-এর router। কেউ পুরো পথ জানে না। প্রত্যেকের কাছে একটা তালিকা: "এই range-এর ঠিকানার জন্য ওই দিকে পাঠাও"।
+
+এর একটা দারুণ ফল আছে: একটা router বা cable নষ্ট হলে বাকিরা অন্য পথ খুঁজে নেয়। Internet কোনো কেন্দ্র ছাড়াই চলে।
+
+আর একটা কঠিন ফল: **IP কোনো কথা দেয় না।** Router ব্যস্ত হলে packet ফেলে দেয়, কাউকে জানায় না। আলাদা packet আলাদা পথে গিয়ে ক্রম বদলে পৌঁছাতে পারে। কখনো একটা packet দুবারও আসে। একে "best effort" বলে: চেষ্টা করব, কথা দিচ্ছি না।
+
+এই অনিশ্চয়তা থেকে নির্ভরযোগ্য একটা লাইন বানানো TCP-র কাজ (<LessonLink id="m02-l03-tcp-udp" />)।
+
+### 7. খামের ভেতরে খাম: layer
+
+পুরো ব্যাপারটা খামের ভেতরে খামের মতো সাজানো। ওপর থেকে নিচে:
+
+1. **Application:** তোমার আসল কথা, যেমন HTTP request: `GET /api/products` (<LessonLink id="m02-l04-http-basics" />)।
+2. **Transport (TCP বা UDP):** port, ক্রমিক নম্বর, হারানো packet আবার পাঠানোর ব্যবস্থা।
+3. **Network (IP):** কোন IP থেকে কোন IP-তে।
+4. **Link:** Wi-Fi বা তারের ভেতর দিয়ে পাশের device পর্যন্ত।
+
+প্রতিটা layer নিচের layer-কে খাম হিসেবে ব্যবহার করে, ভেতরে কী আছে তা নিয়ে মাথা ঘামায় না। Router শুধু IP-র খাম খোলে; HTTP-র কথা পড়ে না। Load balancer কোন layer পর্যন্ত খোলে, তার ওপর তার ক্ষমতা নির্ভর করে (<LessonLink id="m04-l02-l4-vs-l7" />)।
+
+### 8. একটা range লেখার নিয়ম: /24
+
+Firewall আর cloud network-এ ঠিকানার range লেখা হয় <Term name="CIDR">IP-র একটা range লেখার নিয়ম, যেমন 10.0.1.0/24: প্রথম 24 bit স্থির, তাই 256টা ঠিকানা।</Term> দিয়ে।
+
+- `/32` = একটা ঠিকানা।
+- `/24` = শেষ সংখ্যাটা 0 থেকে 255: 256টা।
+- `/16` = শেষ দুটো সংখ্যা বদলায়: 65,536টা।
+- `/0` = সব ঠিকানা, মানে "পুরো internet"।
+
+Database-এর firewall-এ "10.0.1.0/24 থেকে port 5432" মানে শুধু app server-দের subnet ঢুকতে পারবে। আর "0.0.0.0/0 থেকে port 5432" মানে পুরো পৃথিবী, যা প্রায় কখনোই চাও না।
+
+## নিজে চালিয়ে দেখো
+
+প্রথমে একটা packet-এর পুরো যাত্রা। প্রতিটা ধাপে header-এর ঠিকানা কীভাবে বদলায় দেখো, আর প্রতিটা অংশে click করো।
+
+<PacketJourneyDiagram />
+
+এবার ঠিকানা নিয়ে খেলো: কোনটা private, কোনটা public, আর একটা /n কতগুলো ঠিকানা ধরে।
+
+<AddressLab />
+
+শেষে network-এর অনিশ্চয়তা নিজে দেখো। Packet হারানো আর ক্রম বদলানো চালু রেখে কয়েকবার পাঠাও।
+
+<PacketLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: IPv4-এ কত ঠিকানা।**
+
+<Calc
+  title="32 bit-এ কয়টা সংখ্যা"
+  steps={[
+    { label: 'প্রতিটা অংশ 8 bit', expression: '2⁸', result: '256টা মান (0-255)' },
+    { label: 'চারটা অংশ', expression: '256⁴ = 2³²', result: '4,29,49,67,296 ≈ 430 কোটি' },
+    { label: 'IPv6, 128 bit', expression: '2¹²⁸', result: '≈ 3.4 × 10³⁸' },
+  ]}
+/>
+
+পৃথিবীতে মানুষ প্রায় 800 কোটি, আর প্রত্যেকের একাধিক device। তাই IPv4 একা যথেষ্ট না; NAT আর private ঠিকানা দিয়ে চালানো হচ্ছে।
+
+**হিসাব 2: একটা page-এ কতগুলো packet।** একটা product page: HTML 30 KB, JavaScript 300 KB, product list JSON 20 KB, 10টা ছবি প্রতিটা 60 KB।
+
+<Calc
+  title="প্রায় 1,460 byte data প্রতি packet"
+  steps={[
+    { label: 'মোট data', expression: '30 + 300 + 20 + 10 × 60', result: '950 KB' },
+    { label: 'Packet', expression: '9,50,000 ÷ 1,460', result: '≈ 651টা' },
+    { label: 'Header-এর খরচ', expression: '651 × 40 byte', result: '≈ 26 KB (প্রায় 2.7%)' },
+  ]}
+/>
+
+651টা packet, প্রতিটা আলাদা পথে। 1% হারালে প্রায় 6-7টা আবার পাঠাতে হবে, আর প্রতিবার আবার পাঠাতে অন্তত একটা round trip সময়। দুর্বল mobile network-এ বড় page ধীর হওয়ার একটা কারণ এটা।
+
+**হিসাব 3: Subnet কত বড়।** তোমার cloud network `10.0.0.0/16`। তুমি সেটাকে `/24`-এর subnet-এ ভাগ করবে: একটা app server-দের, একটা database-এর, একটা Redis-এর।
+
+<Calc
+  title="/16-কে /24-এ ভাগ"
+  steps={[
+    { label: '/16-এ মোট ঠিকানা', expression: '2³²⁻¹⁶ = 2¹⁶', result: '65,536' },
+    { label: 'একটা /24-এ', expression: '2³²⁻²⁴ = 2⁸', result: '256' },
+    { label: 'কয়টা /24 subnet হয়', expression: '65,536 ÷ 256', result: '256টা' },
+  ]}
+/>
+
+প্রতিটা subnet-এ প্রায় 250টা machine (cloud কয়েকটা ঠিকানা নিজের জন্য রাখে)। তিনটা কাজে আলাদা subnet রাখলে firewall-এর নিয়ম পরিষ্কার: "app subnet থেকে database subnet-এর 5432"।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. কোন ঠিকানা private, আর firewall-এর নিয়ম কাকে ধরে"
+  code={addressesCode}
+  input={addressesInput}
+  output={addressesOutput}
+  python={addressesPython}
+>
+
+Node-এর built-in `net.BlockList`-এ তিনটা private range আর app subnet (`10.0.1.0/24`) যোগ করা হলো। Python-এ `ipaddress` module একই কাজ করে: `ip in network` লিখলেই হয়।
+
+Output দেখো: 10.0.1.25 private আর নিয়মের ভেতরে, কিন্তু 10.0.2.7 private হলেও নিয়মের বাইরে (অন্য subnet)। 300.1.2.3 valid না, কারণ 300 > 255।
+
+কোথায় লাগে: admin route শুধু অফিসের network থেকে খুলতে দেওয়া, webhook শুধু একটা provider-এর জানানো range থেকে নেওয়া, বা log-এ ঠিকানা দেখে বোঝা request ভেতর থেকে এসেছে না বাইরে থেকে। (203.0.113.x range উদাহরণ লেখার জন্য সংরক্ষিত; আসল কোনো machine নেই।)
+
+</CodeSample>
+
+<CodeSample
+  title="2. একটা port, অনেক connection"
+  code={portsCode}
+  input={portsInput}
+  output={portsOutput}
+  python={portsPython}
+>
+
+Server port 3301-এ শোনে। তিনটা client connection খোলে। Server প্রতিটা connection-এর দুই মাথা print করে।
+
+Output-এ server-এর দিক তিনবারই `127.0.0.1:3301`, কিন্তু client-এর port আলাদা (তোমার machine-এ অন্য সংখ্যা আসবে)। এভাবেই চার-সংখ্যার জোড়া আলাদা থাকে।
+
+শেষে আরেকটা server একই port-এ শোনার চেষ্টা করে: `EADDRINUSE`। Node.js-এ "port already in use" দেখলে মানে আগের কোনো process এখনো port ধরে আছে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. একটা response কতগুলো packet"
+  code={packetsCode}
+  input={packetsInput}
+  output={packetsOutput}
+  python={packetsPython}
+>
+
+MTU 1,500 থেকে 40 byte header বাদ দিয়ে প্রতি packet-এ 1,460 byte data। `Math.ceil` (Python-এ `math.ceil`) ওপরে গোল করে, কারণ অর্ধেক packet হয় না।
+
+Output-এ দুটো শিক্ষা। বড় data-য় header-এর খরচ মাত্র 2.7%। কিন্তু ছোট reply-তে (300 byte) প্রায় 12%, কারণ header একই থাকে। তাই হাজারটা খুব ছোট request পাঠানো একটা মাঝারি request-এর চেয়ে খরচে; এর আরও বড় কারণ প্রতিটা request-এর round trip, যা পরের lesson-গুলোতে দেখবে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="একটা server-কে কোন ঠিকানায় রাখবে"
+  rows={[
+    {
+      option: 'শুধু private IP (load balancer-এর পেছনে)',
+      benefits: 'Internet থেকে সরাসরি পৌঁছানো যায় না। Public ঠিকানা বাঁচে। Firewall-এর নিয়ম পরিষ্কার।',
+      costs: 'Debug বা update-এর জন্য বাইরে থেকে ঢুকতে আলাদা পথ লাগে (bastion, VPN, NAT gateway)।',
+      chooseWhen: 'App server, database, Redis, worker: প্রায় সব backend machine।',
+    },
+    {
+      option: 'Public IP',
+      benefits: 'যেকোনো জায়গা থেকে সরাসরি পৌঁছানো যায়। Setup ছোট।',
+      costs: 'সারাক্ষণ স্বয়ংক্রিয় স্ক্যান আর আক্রমণের চেষ্টা। প্রতিটা খোলা port ঝুঁকি।',
+      chooseWhen: 'Load balancer, প্রথম দিনের একটা ছোট server (কড়া firewall সহ)।',
+    },
+    {
+      option: 'Loopback-এ শোনা (127.0.0.1)',
+      benefits: 'একই machine-এর বাইরে কেউ পৌঁছাতে পারে না।',
+      costs: 'Container বা অন্য machine থেকেও পৌঁছানো যায় না।',
+      chooseWhen: 'একই machine-এর ভেতরের helper service, development-এর database।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cloud network সাজানো:** একটা private network (যেমন 10.0.0.0/16), তার ভেতরে কাজ অনুযায়ী subnet, আর firewall-এ subnet ধরে নিয়ম।
+- **Node.js আর FastAPI deploy:** Container-এ `0.0.0.0`-তে শোনা, port environment variable থেকে নেওয়া (`process.env.PORT`)।
+- **Debug:** `ping` (machine সাড়া দেয়?), `traceroute` বা Windows-এ `tracert` (packet কোন পথে যায়), `nc -zv host port` বা `Test-NetConnection` (port খোলা?)।
+- **Client-এর ঠিকানা জানা:** Load balancer-এর পেছনে app সরাসরি client-এর IP দেখে না, দেখে load balancer-এর IP। আসল ঠিকানা আসে একটা header-এ (`X-Forwarded-For`), proxy-র lesson-এ দেখবে (<LessonLink id="m02-l07-forward-reverse-proxy" />)।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** তিনটা জিনিস এখনই কাজে লাগবে: deploy-এ app-কে 0.0.0.0-তে শোনানো, database-এর port internet-এ না খোলা, আর connection-এর সমস্যায় refused আর timeout আলাদা করে চেনা। CIDR আর subnet লাগবে প্রথমবার cloud network সাজানোর দিন।
+
+## সাধারণ ভুল
+
+1. **127.0.0.1-এ শুনে বাইরে থেকে আশা করা।** Container-এ সবচেয়ে সাধারণ deploy-এর সমস্যা।
+2. **Database-এর port 0.0.0.0/0-তে খোলা।** মানে পুরো internet। নিয়ম subnet ধরে লেখো।
+3. **ভাবা যে IP packet পৌঁছানোর কথা দেয়।** দেয় না। নির্ভরযোগ্যতা TCP-র, আর application-এর নিজেরও timeout আর retry লাগে।
+4. **Load balancer-এর পেছনে request-এর IP-কে customer-এর IP ভাবা।** সেটা load balancer-এর। Rate limit বা log-এ ভুল হয়।
+5. **প্রতিটা ছোট জিনিসের জন্য আলাদা request।** Header আর round trip-এর খরচ প্রতিবার।
+6. **ধরে নেওয়া user-এর IP স্থির।** Mobile network আর NAT-এ একই user-এর IP বদলায়, আর এক IP-র পেছনে হাজার user থাকতে পারে। শুধু IP দিয়ে user চেনা যায় না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'IP address machine খোঁজে, port machine-এর ভেতরের program। একটা connection চেনা যায় চারটা সংখ্যায়: দুই দিকের IP আর port।',
+    'IPv4-এ প্রায় 430 কোটি ঠিকানা। Private range (10.x, 172.16-31.x, 192.168.x) internet-এ যায় না; NAT অনেক device-কে একটা public IP দিয়ে চালায়।',
+    'Data ভাঙা হয় packet-এ, প্রতিটায় প্রায় 1,460 byte data (MTU 1,500)। Router শুধু গন্তব্য দেখে পরের ধাপে দেয়।',
+    'IP কোনো কথা দেয় না: packet হারাতে, ক্রম বদলাতে, দুবার আসতে পারে। নির্ভরযোগ্যতা TCP-র কাজ।',
+    '127.0.0.1-এ শোনা মানে শুধু নিজের machine; বাইরে থেকে নিতে 0.0.0.0। /24 মানে 256টা ঠিকানা; firewall-এর নিয়ম subnet ধরে লেখো।',
+  ]}
+/>
+
+## এরপর কী
+
+Packet কীভাবে 203.0.113.10-এ পৌঁছায়, এখন জানো। কিন্তু customer browser-এ টাইপ করে `shop.example.com`, কোনো সংখ্যা না। আর যদি দোকানের server বদলায়, নতুন IP হয়, তবু customer-কে কিছু জানাতে হয় না।
+
+নাম থেকে সংখ্যা কে বের করে দেয়, কত দ্রুত, আর ভুল হলে কী হয়? পরের lesson: <LessonLink id="m02-l02-dns" />।

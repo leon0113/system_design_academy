@@ -1,0 +1,325 @@
+import { SessionFlowDiagram, SessionLab } from './diagrams';
+import { cronCode, cronInput, cronOutput, cronPython, sessionsCode, sessionsInput, sessionsOutput, sessionsPython, tokenCode, tokenInput, tokenOutput, tokenPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ (<LessonLink id="m01-l11-vertical-horizontal-scaling" />) Eid sale সামলাতে তুমি 7টা app server চালু করেছ, সামনে একটা load balancer। Sale শুরু হলো, আর কয়েক মিনিটের মধ্যে support-এ অভিযোগ:
+
+- "Cart-এ জিনিস রাখলাম, page reload করলাম, cart খালি!"
+- "একটু পরপর আবার login করতে বলছে।"
+- Seller: "Product-এর ছবি upload করলাম, কখনো দেখায়, কখনো দেখায় না।"
+- আর রাত 12টার পর: "আজকের sales report email 7 বার এসেছে!"
+
+একটা server-এ এর কোনোটাই হয়নি। Code-এও কেউ হাত দেয়নি। শুধু server-এর সংখ্যা বেড়েছে।
+
+প্রশ্ন: **কয়েকটা server হলে কেন এমন হয়, আর কোন data কোথায় রাখলে যেকোনো server যেকোনো request নিতে পারে?**
+
+## এক লাইনে উত্তর
+
+যে data এক request থেকে পরের request পর্যন্ত মনে রাখতে হয় (session, cart, upload করা file, counter), সেটা app server-এর memory বা disk-এ না রেখে সবার ভাগের জায়গায় রাখো: Redis, database বা object storage। তখন app server stateless: নিজের কাছে কিছু মনে রাখে না, তাই যেকোনো copy যেকোনো request নিতে পারে, আর server যোগ, বাদ বা বন্ধ হলে কিছু হারায় না।
+
+## সহজ উদাহরণ
+
+একটা ব্যাংকের শাখায় 7টা counter। ধরো প্রতিটা teller নিজের ড্রয়ারে নিজের customer-দের file রাখেন। তাহলে তোমাকে সবসময় একই teller-এর কাছে যেতে হবে। সেই counter-এ লম্বা লাইন হলেও অন্য খালি counter কাজে আসবে না। আর যেদিন সেই teller ছুটিতে, তোমার কাজ বন্ধ।
+
+এখন ধরো সব file থাকে একটা কেন্দ্রীয় file room-এ। যেকোনো খালি counter-এ যাও, teller তোমার account number দিয়ে file আনিয়ে নেন। নতুন counter খুললে সেও সাথে সাথে কাজ করতে পারে।
+
+App server হলো counter, session আর cart হলো file, আর কেন্দ্রীয় file room হলো Redis বা database।
+
+**এই তুলনা কোথায় মেলে না:** ব্যাংকে file আনতে কয়েক মিনিট লাগে। Redis থেকে session আনতে একই data center-এ এক millisecond-এরও কম। আর file room যদি পুড়ে যায় সব শেষ; তেমনি shared store-ও এখন খুব জরুরি অংশ, তার copy রাখতে হবে।
+
+## ধাপে ধাপে
+
+### 1. State কী
+
+<Term name="State">যে data এক request থেকে পরের request পর্যন্ত মনে রাখতে হয়, যেমন login অবস্থা বা cart।</Term>
+
+দুই ধরনের data আলাদা করো:
+
+- **Request-এর ভেতরের data:** একটা request-এর জন্য বানানো variable, database থেকে আনা product-এর তালিকা। Response পাঠানোর পর দরকার নেই। এটা state না।
+- **Request-এর পরেও থাকা data:** কে login করেছে, cart-এ কী আছে, seller কোন ছবি upload করল, এই user এই মিনিটে কয়টা request করেছে। পরের request-এ এটা লাগবে। এটাই state।
+
+<Term name="Stateful">যে server user-এর data নিজের memory বা disk-এ রাখে, তাই সেই user-এর request ওই server-এই যেতে হয়।</Term> আর তার উল্টো, <Term name="Stateless">যে server নিজের কাছে user-এর কোনো data রাখে না, তাই যেকোনো copy যেকোনো request নিতে পারে</Term>।
+
+খেয়াল করো: stateless মানে system-এ কোনো state নেই, এমন না। State থাকবেই, cart তো রাখতেই হবে। প্রশ্ন শুধু কোথায়।
+
+### 2. Session আর cookie কীভাবে কাজ করে
+
+HTTP নিজে কিছু মনে রাখে না। প্রতিটা request আলাদা। তাহলে server কীভাবে জানে এই request সেই একই user-এর, যে একটু আগে login করেছিল?
+
+<Term name="Session">Login-এর পর server যে তথ্য মনে রাখে (কে login করেছে, cart), যাতে প্রতিটা request-এ আবার password চাইতে না হয়।</Term>
+
+1. User login করল। Server password মিলিয়ে দেখল।
+2. Server একটা লম্বা এলোমেলো id বানাল, যেমন `7f3a9c…`। এই id-র নিচে লিখে রাখল: "user u42, cart খালি"।
+3. Server browser-কে id-টা পাঠাল একটা <Term name="Cookie">Server-এর পাঠানো ছোট একটা লেখা, যা browser রেখে দেয় আর একই site-এ প্রতিটা request-এর সাথে ফেরত পাঠায়।</Term> হিসেবে।
+4. পরের প্রতিটা request-এ browser cookie-টা ফেরত পাঠায়। Server id দেখে খুঁজে বের করে: "ও, এটা u42"।
+
+প্রশ্ন হলো ধাপ 2-এ server "লিখে রাখল" কোথায়। সবচেয়ে সোজা পথ: Node.js process-এর memory-তে, একটা `Map`-এ। একটা server থাকলে এটা দিব্যি চলে।
+
+### 3. কয়েকটা server হলে কেন ভাঙে
+
+Load balancer সাধারণভাবে জানে না কোন user আগে কোন server-এ গিয়েছিল। ধরো পালা করে পাঠায় (round robin)।
+
+- Login গেল server 1-এ। Session server 1-এর memory-তে।
+- পরের request গেল server 4-এ। Server 4-এর memory-তে এই id নেই। উত্তর: "আবার login করুন"।
+
+7টা server হলে পরের request আগের server-এ যাওয়ার সম্ভাবনা মোটামুটি 7 ভাগের 1 ভাগ, প্রায় 14%। একটা ছোট কেনাকাটায় 5টা request হলে সবগুলো একই server-এ যাওয়ার সম্ভাবনা প্রায় 2,400 ভাগের 1 ভাগ। মানে প্রায় সবার সাথেই কিছু না কিছু ভাঙবে।
+
+আর শুধু load balancer না, আরও তিনভাবে memory-র session হারায়:
+
+- **Server crash করলে:** memory-র সব কিছু শেষ।
+- **নতুন version deploy করলে:** প্রতিটা server restart হয়, memory খালি। প্রতিটা deploy-এ সবাই logout।
+- **Server কমালে:** রাতে traffic কমলে server বন্ধ করলে, তার user-রা logout।
+
+### 4. প্রথম পথ: sticky session
+
+<Term name="Sticky Session">Load balancer একজন user-এর সব request একই server-এ পাঠায়, যাতে সেই server-এর memory-র session কাজে লাগে।</Term> সাধারণত load balancer নিজে একটা cookie দেয়, যাতে লেখা থাকে কোন server। কীভাবে করে, তা পরে (<LessonLink id="m04-l05-sticky-sessions" />)।
+
+Code বদলাতে হয় না, তাই দ্রুত সমাধান। কিন্তু server এখনো stateful, তাই:
+
+- **Server বন্ধ হলে** তার সব user-এর session যায়। Deploy-ও এর মধ্যে পড়ে।
+- **Load অসমান হয়।** কয়েকজন খুব ব্যস্ত user একই server-এ আটকে গেলে সেটা ভারী, বাকিরা হালকা।
+- **নতুন server যোগ করলে** পুরনো user-রা সেখানে যায় না। Sale-এর মাঝে server যোগ করলেও ভারী server হালকা হয় না।
+
+তাই sticky session-কে অর্ধেক সমাধান ধরো। অস্থায়ীভাবে, বা যেখানে connection নিজেই stateful (যেমন WebSocket, <LessonLink id="m08-l04-scaling-websockets" />), সেখানে কাজে লাগে।
+
+### 5. আসল পথ: সবার ভাগের session store
+
+Session server-এর memory থেকে বের করে এমন জায়গায় রাখো যেখানে সব server পৌঁছাতে পারে। এর নাম <Term name="Session Store">সব app server-এর ভাগের একটা জায়গা (যেমন Redis), যেখানে session রাখা হয়, যাতে যেকোনো server যেকোনো user-কে চিনতে পারে।</Term>
+
+Flow প্রায় আগের মতোই, শুধু ধাপ 2-এর "লিখে রাখা" এখন Redis-এ:
+
+```text
+Login:     server যেকোনো একটা → Redis.set("sess:7f3a…", { user: "u42", cart: [] }, TTL 2 ঘণ্টা)
+পরের request: server যেকোনো একটা → Redis.get("sess:7f3a…") → u42
+```
+
+কোথায় রাখবে?
+
+- **Redis:** Memory-তে, খুব দ্রুত, আর প্রতিটা key-র মেয়াদ দেওয়া যায়। Session-এর জন্য সবচেয়ে প্রচলিত। Redis পুরোটা শিখবে <LessonLink id="m06-l03-redis-basics" /> lesson-এ।
+- **Database:** নতুন কিছু চালাতে হয় না, data স্থায়ী। কিন্তু প্রতিটা request-এ database-এ একটা বাড়তি query।
+
+<Term name="TTL">Time To Live: একটা data কতক্ষণ রাখা হবে; সময় শেষে নিজে থেকে মুছে যায়।</Term> Session-এ TTL দাও, যেমন 2 ঘণ্টা, user সক্রিয় থাকলে বাড়াও। তাহলে ফেলে যাওয়া session জমে memory ভরায় না।
+
+দাম: প্রতিটা request-এ Redis-এ একটা lookup। একই data center-এ এক millisecond-এর কম। আর একটা নতুন জরুরি অংশ: Redis বন্ধ হলে সবাই logout, তাই এরও copy রাখতে হয়।
+
+### 6. আরেক পথ: state client-এর কাছে
+
+আরেকটা উপায় হলো state কোথাও না রেখে user-এর হাতেই দিয়ে দেওয়া, এমনভাবে যাতে বদলানো না যায়। <Term name="JWT">JSON Web Token: server-এর sign করা একটা token, যার ভেতরে user-এর তথ্য থাকে; যেকোনো server secret দিয়ে যাচাই করতে পারে, কোথাও খুঁজতে হয় না।</Term>
+
+Token-এ লেখা থাকে "user u42, মেয়াদ 15 মিনিট", সাথে একটা signature। কেউ user id বদলালে signature আর মেলে না। সব server-এর কাছে একই secret থাকলে যেকোনো server যাচাই করতে পারে, Redis-এ যেতে হয় না।
+
+কিন্তু:
+
+- **বাতিল করা কঠিন।** Token চুরি হলে বা user-এর অধিকার বদলালে, মেয়াদ শেষ না হওয়া পর্যন্ত token চলে। বাতিলের তালিকা রাখলে সেটা আবার shared state।
+- **গোপন কিছু রাখা যায় না।** Sign মানে বদলানো যায় না, লুকানো না; ভেতরের লেখা যে-কেউ পড়তে পারে।
+- **Cart-এর মতো বড় আর ঘনঘন বদলানো data এখানে রাখা ঠিক না।**
+
+পুরো আলোচনা নিরাপত্তার module-এ: <LessonLink id="m14-l01-authn-authz-sessions" />। এখানে মূল কথা: state server থেকে সরানোর দুটো দিক আছে, shared store আর client।
+
+### 7. লুকানো state: session-এর বাইরে
+
+Session সরানোর পরও server stateful থেকে যেতে পারে, যদি এগুলো ভুলে যাও:
+
+- **Upload করা file:** Server-এর disk-এ save করলে শুধু সেই server-এ থাকে। Seller-এর ছবি "কখনো দেখায়, কখনো না" এর কারণ এটাই। সমাধান: object storage (<LessonLink id="m13-l01-object-storage" />)।
+- **Memory-তে counter:** "প্রতি মিনিটে 100টার বেশি request না" নিয়ম প্রতিটা server আলাদা গুনলে 7টা server-এ আসলে 700। Counter Redis-এ রাখো।
+- **App-এর ভেতরের scheduled job:** রাত 12টার report job প্রতিটা server-এ চলে, তাই 7টা email। সমাধান: একটা আলাদা worker-এ চালানো, বা shared store-এ lock নিয়ে একটা server-কে দিয়ে চালানো (নিচে code আছে)।
+- **Memory-র cache:** জনপ্রিয় product-এর তালিকা প্রতিটা server-এর memory-তে রাখা চলে, যদি এটা শুধু cache হয় আর অল্প সময় পর বদলায়। প্রতিটা server-এর copy একটু আলাদা হতে পারে, এটা মেনে নিতে হবে। আসল data হলে চলবে না।
+- **WebSocket connection:** Live chat-এর connection একটা নির্দিষ্ট server-এর সাথে খোলা থাকে, স্বভাবতই stateful। এর জন্য আলাদা কৌশল M08-এ।
+
+### 8. Stateless হলে কী পাও
+
+- **যেকোনো server যেকোনো request:** Load balancer নিজের মতো ভাগ করে।
+- **Server যোগ-বাদ বিনা ঝামেলায়:** Sale-এ 7 থেকে 15, রাতে 3। কেউ logout হয় না। এটাই traffic দেখে নিজে থেকে server বাড়ানো-কমানোর ভিত্তি (<LessonLink id="m09-l09-auto-scaling" />)।
+- **Crash-এ কিছু হারায় না:** একটা server বন্ধ হলে শুধু তার চলমান request-গুলো ব্যর্থ হয়, user-এর data না।
+- **Deploy-এ ঝুঁকি কম:** একটা একটা করে server বদলানো যায়, user টেরও পায় না (<LessonLink id="m15-l04-deployment-strategies" />)।
+
+আর state গেল কোথায়? Data tier-এ: database, Redis, object storage। কঠিন কাজটা এখন সেখানে। সেগুলোকে কীভাবে বড় আর নির্ভরযোগ্য করা যায়, পরের module-গুলোর বড় অংশ সেটাই।
+
+## নিজে চালিয়ে দেখো
+
+Diagram-এ Play চাপো: memory-তে session, তারপর sticky, তারপর shared store। প্রতিটা অংশে click করে দেখো বন্ধ হলে কী হয়।
+
+<SessionFlowDiagram />
+
+এবার lab-এ নিজে ভাঙো। তিনজন user-এর বোতাম চাপো, server বন্ধ করো, deploy করো। তিনটা ব্যবস্থায় একই কাজ করে "cart হারানো request" তুলনা করো।
+
+<SessionLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Round robin-এ একই server পাওয়ার সম্ভাবনা।** প্রতিটা request কোন server-এ যাবে তা আগে থেকে জানা নেই, আর অন্য user-দের request মাঝে ঢুকে পড়ে; তাই প্রতিটা request কার্যত এলোমেলো একটা server পায় ধরো।
+
+<Calc
+  title="7টা server, session memory-তে"
+  steps={[
+    { label: 'দ্বিতীয় request আগের server-এ', expression: '1 ÷ 7', result: '≈ 14%' },
+    { label: 'দ্বিতীয় request অন্য server-এ', expression: '1 − 1/7', result: '≈ 86%' },
+    { label: '5টা request সবগুলো একই server-এ', expression: '(1/7)⁴ = 1 ÷ 2,401', result: '≈ 0.04%' },
+  ]}
+/>
+
+**হিসাব 2: Deploy-এ কতজন logout।** 7টা server, sale-এর সময় একসাথে 14,000 জন login অবস্থায়, sticky session।
+
+<Calc
+  title="Sticky session আর deploy"
+  steps={[
+    { label: 'প্রতিটা server-এ গড়ে', expression: '14,000 ÷ 7', result: '2,000 জন' },
+    { label: 'একটা server restart', expression: '2,000 জনের session শেষ', result: '2,000 জন logout' },
+    { label: 'পুরো deploy (7টাই restart)', expression: '7 × 2,000', result: '14,000 জন, মানে সবাই' },
+    { label: 'Session store থাকলে', expression: 'session Redis-এ', result: '0 জন' },
+  ]}
+/>
+
+**হিসাব 3: Session store কত বড়।** একটা session-এ user id, কয়েকটা ছোট তথ্য আর cart-এর id-গুলো, ধরো 1 KB।
+
+<Calc
+  title="Redis-এ session-এর জায়গা"
+  steps={[
+    { label: 'একসাথে সক্রিয় session (peak)', expression: 'ধরা', result: '1,00,000' },
+    { label: 'Memory', expression: '1,00,000 × 1 KB', result: '1 লাখ KB ≈ 100 MB' },
+    { label: 'Redis-এর নিজের বাড়তি খরচ ধরে দ্বিগুণ', expression: '100 MB × 2', result: '≈ 200 MB' },
+  ]}
+/>
+
+1 লাখ সক্রিয় user-এর session একটা ছোট Redis-এ আরামে আঁটে। TTL না দিলে ফেলে যাওয়া session জমতে থাকত; 2 ঘণ্টার TTL-এ পুরনোগুলো নিজে থেকে মুছে যায়।
+
+**হিসাব 4: প্রতি request-এ বাড়তি সময়।** Redis lookup একই data center-এ ধরো 0.5 ms। একটা page 300 ms-এ তৈরি হলে বাড়তি খরচ 0.5 ÷ 300 ≈ 0.17%। এর বদলে পাওয়া যায় server যোগ-বাদ, crash আর deploy-এ কিছু না হারানো।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. একই code, store কোথায় তাতেই stateful বা stateless"
+  code={sessionsCode}
+  input={sessionsInput}
+  output={sessionsOutput}
+  python={sessionsPython}
+>
+
+`createApp` একটা ছোট shop: `/login` session বানায় আর cookie দেয়, `/cart` cookie দেখে session খোঁজে আর cart-এ জিনিস যোগ করে। দুটো "server" চালানো হয়েছে, আর ধরে নেওয়া হয়েছে load balancer login পাঠাল server-1-এ, cart server-2-এ।
+
+প্রথমবার প্রতিটা server-এর নিজের store (নিজের memory)। Server-2 session চেনে না: 401, "please log in again"। ঠিক support-এর অভিযোগ।
+
+দ্বিতীয়বার দুটো server একই store ব্যবহার করে। Server-2 session পায়, cart-এ পাঞ্জাবি যোগ হয়। Code-এর একটা লাইনও বদলায়নি, বদলেছে শুধু store কোথায়।
+
+এখানে shared store একটা `Map`, যাতে Redis ছাড়াই চালানো যায়। আসল project-এ এর জায়গায় Redis client, একই `get`/`set` আকারে, সাথে TTL। Express-এ `express-session` আর একটা Redis store package এই কাজটা গুছিয়ে করে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. State client-এর কাছে: sign করা token"
+  code={tokenCode}
+  input={tokenInput}
+  output={tokenOutput}
+  python={tokenPython}
+>
+
+`issue` user id আর মেয়াদ নিয়ে একটা ছোট JSON বানায়, base64url-এ লেখে, আর secret দিয়ে HMAC signature যোগ করে। `verify` একই secret দিয়ে আবার signature বানিয়ে মেলায়, তারপর মেয়াদ দেখে।
+
+Output-এ তিনটা ঘটনা: অন্য একটা server (server-3) কোথাও না খুঁজেই token মেনে নিল; কেউ user id বদলে "admin" করলে signature মেলে না; 16 মিনিট পর (মেয়াদ 15) বাতিল।
+
+এটা JWT-এর মূল ধারণা। আসল project-এ নিজে না লিখে প্রতিষ্ঠিত library ব্যবহার করো (Node-এ `jose` বা `jsonwebtoken`, Python-এ PyJWT), আর secret environment থেকে নাও। Token-এর ভেতরের লেখা base64, encryption না: যে-কেউ পড়তে পারে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. লুকানো state: প্রতিটা server-এ চলা scheduled job"
+  code={cronCode}
+  input={cronInput}
+  output={cronOutput}
+  python={cronPython}
+>
+
+`nightlyJob` রাত 12টায় report email পাঠায়। Lock ছাড়া তিনটা server তিনবার পাঠায়: 3টা email।
+
+Lock সহ: প্রতিটা server আগে shared store-এ একটা key বসানোর চেষ্টা করে, "যদি আগে থেকে না থাকে"। প্রথম জন পারে আর email পাঠায়। বাকিরা দেখে key আছে, তাই বাদ দেয়। Key-র মেয়াদ 10 মিনিট, যাতে কোনো server মাঝপথে crash করলেও পরদিন আবার চলে।
+
+Redis-এ এটা একটা command: `SET key value NX EX 600`। NX মানে "না থাকলে বসাও", EX মানে মেয়াদ সেকেন্ডে। এই lock-এর সীমা আর আরও নিরাপদ রূপ পরে শিখবে, যখন distributed lock আসবে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Session কোথায় রাখবে"
+  rows={[
+    {
+      option: 'Server-এর memory',
+      benefits: 'কোনো বাড়তি অংশ নেই। সবচেয়ে দ্রুত। একটা server-এ দিব্যি চলে।',
+      costs: 'একাধিক server-এ ভাঙে। Crash, restart, deploy-এ সবাই logout।',
+      chooseWhen: 'একটাই server, বা development। Production-এ কয়েকটা server হলে না।',
+    },
+    {
+      option: 'Memory + sticky session',
+      benefits: 'Code বদলাতে হয় না। দ্রুত চালু করা যায়।',
+      costs: 'Server বন্ধ হলে তার user-দের session যায়। Load অসমান। নতুন server-এ পুরনো user যায় না।',
+      chooseWhen: 'অস্থায়ী সমাধান, বা WebSocket-এর মতো স্বভাবতই stateful connection।',
+    },
+    {
+      option: 'Shared session store (Redis বা database)',
+      benefits: 'যেকোনো server যেকোনো request নেয়। Crash, deploy, server যোগ-বাদে কিছু হারায় না। Logout সাথে সাথে কাজ করে।',
+      costs: 'প্রতি request-এ একটা lookup। Store নিজে জরুরি অংশ, তার copy আর দেখাশোনা লাগে।',
+      chooseWhen: 'একাধিক app server-এর প্রায় সব web app। সাধারণ পছন্দ।',
+    },
+    {
+      option: 'Signed token (JWT)',
+      benefits: 'কোনো lookup নেই। অনেক service একই token যাচাই করতে পারে।',
+      costs: 'মেয়াদের আগে বাতিল করা কঠিন। ভেতরের লেখা পড়া যায়। বড় data রাখা যায় না।',
+      chooseWhen: 'অনেক service-এ user যাচাই, mobile API; সাধারণত অল্প মেয়াদ আর refresh token সহ।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Express:** `express-session` সাথে একটা Redis store। Cookie-তে `httpOnly`, `secure`, আর `sameSite` দাও।
+- **FastAPI:** নিজের session middleware Redis দিয়ে (`redis.asyncio`), অথবা token-ভিত্তিক auth।
+- **Upload:** Browser থেকে সরাসরি object storage-এ, app server-এর disk ছাড়াই (<LessonLink id="m13-l02-presigned-urls" />)।
+- **Rate limit-এর counter:** Redis-এ, সব server-এর জন্য একটা।
+- **Scheduled job:** আলাদা worker process বা queue (M07), অথবা Redis lock।
+- **Container আর Kubernetes:** Container যেকোনো সময় বন্ধ হয়ে নতুন জায়গায় চালু হয়, তাই সেখানে stateless app প্রায় বাধ্যতামূলক।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** একটা server থাকলে memory-র session চলে, কিন্তু প্রতিটা deploy-এ সবাই logout হয়ে যায়। তাই প্রথম দিন থেকেই দুটো অভ্যাস লাভজনক: session database বা একটা ছোট Redis-এ রাখো, আর upload করা file app-এর disk-এ না রেখে object storage-এ। তাহলে দ্বিতীয় server যোগ করার দিন কিছুই বদলাতে হবে না।
+
+## সাধারণ ভুল
+
+1. **"Stateless মানে state নেই" ভাবা।** State থাকবেই; শুধু app server থেকে সরে data tier-এ যায়।
+2. **Session memory-তে রেখে horizontal scaling।** প্রথম বড় sale-এ cart খালি আর বারবার login।
+3. **Sticky session-কে স্থায়ী সমাধান ধরা।** প্রতিটা deploy-এ সবাই logout, load অসমান।
+4. **Upload app server-এর disk-এ।** কোন server-এ পড়ল তার ওপর ছবি দেখা নির্ভর করে।
+5. **প্রতিটা server-এ scheduled job।** Duplicate email, duplicate charge।
+6. **Memory-তে rate limit counter।** Server বাড়লে সীমাও আপনা থেকে বেড়ে যায়।
+7. **Session-এ TTL না দেওয়া।** ফেলে যাওয়া session জমে Redis-এর memory ভরে।
+8. **JWT-তে গোপন তথ্য রাখা।** Sign করা মানে লুকানো না; token-এর ভেতর যে-কেউ পড়তে পারে।
+9. **Shared store-কে ভুলে যাওয়া।** সব session এক Redis-এ, আর সেটা বন্ধ হলে সবাই logout। এটাও এখন একটা single point of failure।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'State হলো যে data এক request থেকে পরের request পর্যন্ত মনে রাখতে হয়: session, cart, upload করা file, counter।',
+    'Stateful server-এ user-কে একই server-এ যেতে হয়। কয়েকটা server আর load balancer হলে, আর crash বা deploy-এ, এটা ভাঙে।',
+    'Sticky session দ্রুত কিন্তু অর্ধেক সমাধান: server বন্ধ হলে session যায়, load অসমান।',
+    'আসল সমাধান: state সবার ভাগের জায়গায়। Session Redis-এ TTL সহ, file object storage-এ, counter Redis-এ, job একটা জায়গায় বা lock দিয়ে।',
+    'JWT-তে state client-এর কাছে: lookup নেই, কিন্তু বাতিল করা কঠিন আর ভেতরের লেখা পড়া যায়।',
+    'Stateless app server যেকোনো request নেয়, যোগ-বাদ-বন্ধে কিছু হারায় না। কঠিন কাজটা চলে যায় data tier-এ।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন app server যতগুলো খুশি, যেকোনোটা বন্ধ হলেও দোকান চলে। কিন্তু একটু পেছনে তাকাও:
+
+- সামনে একটাই load balancer।
+- পেছনে একটাই database।
+- আর এখন একটাই Redis, যেখানে সবার session।
+
+এর যেকোনো একটা বন্ধ হলে, 15টা app server চালু থাকলেও দোকান বন্ধ। এমন অংশ কীভাবে খুঁজে বের করবে, আর প্রত্যেকটার জন্য কী করবে? পরের lesson: <LessonLink id="m01-l13-single-point-of-failure" />।

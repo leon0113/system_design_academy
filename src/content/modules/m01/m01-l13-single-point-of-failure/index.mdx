@@ -1,0 +1,343 @@
+import { SpofLab, SpofMapDiagram } from './diagrams';
+import { auditCode, auditInput, auditOutput, auditPython, detectCode, detectInput, detectOutput, detectPython, failoverCode, failoverInput, failoverOutput, failoverPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ (<LessonLink id="m01-l12-stateless-stateful" />) app server-গুলো stateless হয়েছে। এখন যতগুলো খুশি চালানো যায়, একটা বন্ধ হলে কেউ টের পায় না।
+
+তারপর এক শুক্রবার রাতে load balancer-এর machine-টা হঠাৎ বন্ধ হলো। পেছনের 7টা app server পুরো চালু, database চালু, Redis চালু। কিন্তু 40 মিনিট দোকান বন্ধ, কারণ কোনো request তাদের কাছে পৌঁছাতেই পারেনি।
+
+পরের মাসে একই কাহিনি Redis নিয়ে: সবাই logout, কেউ cart-এ কিছু রাখতে পারে না।
+
+7টা app server রাখার পরও দোকান একটা machine-এর ভরসায় চলছিল। শুধু সেটা অন্য machine।
+
+প্রশ্ন: **এমন অংশগুলো আগে থেকে কীভাবে খুঁজবে, আর প্রত্যেকটার জন্য কী করবে: copy রাখবে, নাকি মেনে নেবে?**
+
+## এক লাইনে উত্তর
+
+Request-এর পুরো পথ ধরে প্রতিটা অংশে প্রশ্ন করো: "এটা বন্ধ হলে দোকান চলে?" যেখানে উত্তর "না", সেখানে স্বাধীনভাবে নষ্ট হয় এমন copy রাখো, বদলানোর ব্যবস্থা (health check, failover) রাখো, আর বাকিদের যথেষ্ট খালি জায়গা রাখো। যেখানে copy-র খরচ ক্ষতির চেয়ে বেশি, সেখানে মেনে নাও, কিন্তু দ্রুত সারানোর বা কম সুবিধায় চালু রাখার plan রাখো।
+
+## সহজ উদাহরণ
+
+একটা দ্বীপে যাওয়ার একটাই সেতু। দ্বীপে হাসপাতাল, বাজার, স্কুল, সব আছে, সব ঠিকঠাক চলে। কিন্তু সেতু বন্ধ হলে পুরো দ্বীপ বিচ্ছিন্ন। সমাধান: আরেকটা সেতু, অথবা নৌকার ব্যবস্থা।
+
+আরও খেয়াল করো: দুটো সেতু যদি পাশাপাশি একই খুঁটির ওপর হয়, একটা বন্যায় দুটোই যায়। দ্বিতীয় সেতু তখনই কাজের, যখন সেটা আলাদা জায়গায়, আলাদা ভিতের ওপর।
+
+আর দ্বিতীয় সেতু যদি এত সরু হয় যে একটা গাড়িও কোনোমতে চলে, তাহলে প্রথমটা বন্ধ হলে লম্বা জ্যাম। Copy-র যথেষ্ট ক্ষমতাও লাগে।
+
+**এই তুলনা কোথায় মেলে না:** সেতু বন্ধ হলে সবাই সাথে সাথে দেখতে পায়। Software-এ একটা অংশ বন্ধ হয়েছে কি না, সেটা আগে কাউকে (health check) টের পেতে হয়, আর সেই টের পাওয়াতেও সময় লাগে। তাছাড়া software-এ "সেতু" অনেক সময় চোখেই পড়ে না: DNS, একটা certificate, বা একজন মানুষ, যে একাই জানে database কীভাবে restore করতে হয়।
+
+## ধাপে ধাপে
+
+### 1. Single point of failure কী
+
+<Term name="Single Point of Failure">যে একটা অংশ বন্ধ হলে পুরো system বন্ধ হয়ে যায়।</Term>
+
+প্রথম lesson-এ পুরো machine-টাই ছিল এটা। তারপর আমরা database আলাদা করলাম, app server বাড়ালাম, stateless করলাম। এখন app server আর single point of failure না। কিন্তু অন্যগুলো রয়ে গেছে।
+
+খেয়াল করো, একটা অংশ ব্যস্ত বা দামি হলেই single point of failure না। প্রশ্ন একটাই: এর কোনো বিকল্প আছে কি না। একটা প্রায় অলস load balancer-ও single point of failure, যদি সেটা একটাই হয়।
+
+### 2. খোঁজার পদ্ধতি: পথ ধরে হাঁটা
+
+Architecture-এর diagram আঁকো। Customer-এর একটা request যে পথে যায়, প্রতিটা অংশে থামো আর জিজ্ঞেস করো: "এটা এখনই বন্ধ হলে কী হবে?"
+
+আমাদের দোকানে:
+
+| অংশ | কয়টা | বন্ধ হলে | Single point of failure? |
+|---|---|---|---|
+| DNS provider | 1টা কোম্পানি | নতুন visitor ঠিকানা পায় না | হ্যাঁ, তবে provider নিজে অনেক server চালায় |
+| Load balancer | 1 | পুরো দোকান বন্ধ | হ্যাঁ |
+| App server | 7 | বাকিরা কাজ নেয় | না |
+| Redis (session) | 1 | সবাই logout, cart বন্ধ | হ্যাঁ |
+| Database | 1 | প্রায় সব page error | হ্যাঁ |
+| Payment provider | 1টা কোম্পানি | Checkout বন্ধ, browse চলে | আংশিক |
+| Data center | 1 | সব একসাথে বন্ধ | হ্যাঁ |
+
+শেষ লাইনটাই সবচেয়ে বেশি ভুলে যাওয়া হয়। সব কিছুর copy থাকলেও, সবগুলো একই data center-এ হলে সেই বাড়ির বিদ্যুৎ বা network-ই single point of failure।
+
+### 3. সমাধানের তিনটা অংশ
+
+একটা single point of failure সরাতে তিনটা জিনিস একসাথে লাগে:
+
+1. **বাড়তি copy:** <Term name="Redundancy">একই কাজের জন্য বাড়তি copy রাখা, যাতে একটা বন্ধ হলেও আরেকটা কাজ চালায়।</Term>
+2. **টের পাওয়া:** <Term name="Health Check">নিয়মিত একটা ছোট request পাঠিয়ে দেখা, একটা server কাজ করার মতো অবস্থায় আছে কি না।</Term> (<LessonLink id="m01-l06-availability-nines" /> lesson-এ এর liveness আর readiness দেখেছ।)
+3. **বদলানো:** <Term name="Failover">একটা machine বন্ধ হলে তার কাজ আরেকটা machine-এ চলে যাওয়া।</Term>
+
+শুধু copy রাখলে হয় না। কেউ যদি টের না পায় বা traffic বদলে না দেয়, তাহলে copy চুপচাপ বসে থাকে আর দোকান বন্ধ থাকে।
+
+### 4. Copy দুই রকম
+
+<Term name="Active-Active">সব copy একসাথে কাজ করে আর traffic ভাগ করে নেয়; একটা বন্ধ হলে বাকিরা তার ভাগ নেয়।</Term> আমাদের app server-গুলো এমন। Stateless হওয়ায় যেকোনোটা যেকোনো request নিতে পারে, তাই এটা স্বাভাবিকভাবে মেলে।
+
+<Term name="Active-Passive">একটা copy কাজ করে, আরেকটা তৈরি হয়ে অপেক্ষা করে; প্রথমটা বন্ধ হলে দ্বিতীয়টা দায়িত্ব নেয়।</Term> Database সাধারণত এভাবে চলে: primary সব লেখা নেয়, standby তার copy রাখে, primary বন্ধ হলে standby নতুন primary হয়। কেন? কারণ দুই জায়গায় একসাথে লেখা নিলে কোনটা ঠিক তা মেলানো কঠিন। এর বিস্তারিত M05-এ (<LessonLink id="m05-l19-leader-follower-replication" />)।
+
+| | Active-active | Active-passive |
+|---|---|---|
+| সাধারণ ব্যবহার | Stateless app server, load balancer-এর পেছনের server | Database, কিছু load balancer |
+| বন্ধ হলে | বাকিরা আগে থেকেই চালু, শুধু ভাগ বাড়ে | Standby-কে দায়িত্ব নিতে হয়, কয়েক সেকেন্ড থেকে মিনিট |
+| খরচ | সব copy কাজ করে, কিছু নষ্ট হয় না | অপেক্ষার copy সাধারণত traffic নেয় না |
+| জটিলতা | State থাকলে কঠিন | Data-র নিয়ম কম জটিল, কিন্তু বদলের প্রক্রিয়া সাবধানে বানাতে হয় |
+
+Load balancer-এর জন্য প্রচলিত পথ: দুটো load balancer আর একটা ঠিকানা যা চালুটার দিকে যায়, অথবা cloud provider-এর managed load balancer, যা ভেতরে নিজেই একাধিক machine-এ চলে। বিস্তারিত M04-এ (<LessonLink id="m04-l04-health-checks-failover" />)।
+
+### 5. Copy-গুলো স্বাধীন হতে হবে
+
+<LessonLink id="m01-l06-availability-nines" section="5. পাশাপাশি copy: availability বাড়ে" /> lesson-এ দুটো 99.9% copy মিলে 99.9999% পেয়েছিলে। সেই গুণের হিসাব একটা জিনিস ধরে নেয়: দুটো copy আলাদা কারণে নষ্ট হয়।
+
+বাস্তবে প্রায়ই তা হয় না। <Term name="Correlated Failure">একই কারণে কয়েকটা অংশ একসাথে নষ্ট হওয়া, যেমন একই rack-এর বিদ্যুৎ গেলে সেখানকার সব server।</Term> উদাহরণ:
+
+- দুটো server একই rack-এ, একই power supply-তে।
+- দুটো server-এ একই bug-ওয়ালা version, একই সময়ে crash।
+- একটা ভুল config একসাথে সব server-এ পৌঁছানো।
+
+সমাধান হলো copy-গুলো এমন জায়গায় রাখা যাতে একই কারণে একসাথে না পড়ে। Cloud-এ এর জন্য আছে <Term name="Availability Zone">একই cloud region-এর ভেতরে আলাদা বিদ্যুৎ, ঠান্ডা রাখার ব্যবস্থা আর network-এর একটা আলাদা data center (বা কয়েকটা)।</Term> Primary এক zone-এ, standby আরেক zone-এ। একই region-এর zone-গুলো কাছাকাছি, তাই এদের মধ্যে latency কম থাকে। Version আর config-এর জন্য: একসাথে সব জায়গায় না পাঠিয়ে ধাপে ধাপে (<LessonLink id="m15-l04-deployment-strategies" />)।
+
+আর মনে রাখো: zone-এ ভাগ করা কাজে লাগে শুধু তখন, যখন প্রতিটা অংশের দুই zone-এই copy আছে। Database দুই zone-এ কিন্তু Redis একটায় থাকলে, সেই zone বন্ধ হলে দোকান বন্ধ।
+
+### 6. Copy থাকলেই হয় না: খালি জায়গা
+
+দুটো app server, peak-এ প্রতিটা 70% ব্যস্ত। একটা বন্ধ হলো। তার কাজ যায় বাকিটায়: 70% + 70% = 140%। দ্বিতীয়টাও ভেঙে পড়ে।
+
+তাই নিয়ম: বাকি copy-গুলো যেন পুরো peak বইতে পারে। এর নাম <Term name="N+1 Redundancy">যতগুলো machine দরকার, তার চেয়ে একটা বেশি রাখা, যাতে একটা বন্ধ হলেও চলে।</Term> <LessonLink id="m01-l09-back-of-envelope" /> lesson-এ server গোনার সময় "+1" এই কারণেই ছিল।
+
+Server যত বেশি, প্রতিটার কম খালি জায়গা লাগে। 2টা হলে একটা বন্ধে বাকিটার চাপ দ্বিগুণ। 4টা হলে একটা বন্ধে বাকিদের চাপ 4/3 গুণ। আর যদি পুরো একটা zone বন্ধ হওয়া সামলাতে চাও, তাহলে বাকি zone-এ পুরো peak বইয়ের মতো server লাগবে।
+
+### 7. Failover-এর সময়
+
+Failover স্বয়ংক্রিয় হলেও তাৎক্ষণিক না। দুটো সময় যোগ হয়:
+
+- **টের পাওয়ার সময়:** Health check প্রতি কয়েক সেকেন্ডে চলে, আর একবার ব্যর্থ হলেই বাদ দেয় না (network-এর একটা ক্ষণিক সমস্যায় ভুল করে বাদ দেওয়া ঠেকাতে)। পরপর 3 বার ব্যর্থ, প্রতি 5 সেকেন্ডে, হলে টের পেতে 10-20 সেকেন্ড।
+- **বদলের সময়:** App server-এ প্রায় শূন্য, load balancer শুধু পাঠানো বন্ধ করে। Database standby-কে primary বানাতে আরও কিছুক্ষণ।
+
+এই সময়ে কিছু request ব্যর্থ হবে। দুটো উপায়ে প্রভাব কমে: client নিরাপদ request আবার চেষ্টা করে (<LessonLink id="m12-l02-retry-backoff-jitter" />), আর timeout ছোট রাখা হয় যাতে মরা server-এ request আটকে না থাকে।
+
+<LessonLink id="m01-l06-availability-nines" section="6. কম ভাঙা, নাকি দ্রুত সারানো" /> lesson-এর ভাষায়: copy আর failover মূলত মেরামতের সময় (MTTR) মিনিট-ঘণ্টা থেকে সেকেন্ডে নামায়।
+
+আরেকটা কঠিন সত্য: **যে failover কখনো পরীক্ষা করা হয়নি, সেটা দরকারের দিন প্রায়ই কাজ করে না।** Standby-র config পুরনো, disk ভরা, বা অধিকার নেই। তাই মাঝে মাঝে ইচ্ছা করে primary বন্ধ করে দেখো।
+
+### 8. সব সরাতে হবে না
+
+প্রতিটা copy-র খরচ আছে: টাকা, জটিলতা, আর failover-এর নিজস্ব bug। তাই প্রতিটা single point of failure-এর জন্য তিনটা পথের একটা বাছো:
+
+1. **সরাও:** Load balancer, database, session store, checkout-এর পথ। এরা বন্ধ হলে পুরো দোকান বন্ধ।
+2. **মেনে নাও, কিন্তু দ্রুত সারাও:** রাতের report worker, admin panel। বন্ধ হলে customer টের পায় না। ভালো alert, স্বয়ংক্রিয় restart আর runbook যথেষ্ট।
+3. **কম সুবিধায় চালু রাখো:** <Term name="Graceful Degradation">একটা অংশ নষ্ট হলে পুরো system বন্ধ না করে কম সুবিধা নিয়ে চালু রাখা।</Term> Recommendation service বন্ধ হলে page সেটা ছাড়াই দেখাও। Payment provider বন্ধ হলে "cash on delivery"। পুরো আলোচনা <LessonLink id="m12-l06-graceful-degradation" /> lesson-এ।
+
+কোনটা কোন দলে, সেটা ঠিক হয় availability-র লক্ষ্য আর error budget দিয়ে, যা <LessonLink id="m01-l06-availability-nines" /> lesson-এ দেখেছ।
+
+### 9. Machine-এর বাইরের single point of failure
+
+- **Certificate আর domain-এর মেয়াদ:** HTTPS certificate বা domain renew করার কথা একজনের, তিনি ভুলে গেলেন। পুরো site বন্ধ। সমাধান: স্বয়ংক্রিয় renew আর মেয়াদের alert।
+- **একটা cloud region বা account:** পুরো region-এর সমস্যা বিরল, কিন্তু হয়। এর সমাধান (multi-region) দামি, M12-এ।
+- **একটা config বা secrets service:** সব service চালু হতে যদি একটার ওপর নির্ভর করে, সেটা বন্ধ হলে কেউ restart-ও করতে পারে না।
+- **মানুষ:** শুধু একজন জানেন database কীভাবে restore করতে হয়। তিনি ছুটিতে থাকলে? সমাধান: লেখা runbook আর অন্তত দুজনের অনুশীলন।
+
+### 10. M01-এর শেষে দোকানের চেহারা
+
+শুরুতে: একটা machine-এ সব। এখন:
+
+- Customer → DNS → **load balancer (দুটো, বা managed)**
+- → **কয়েকটা stateless app server**, দুই zone-এ, একটা বাড়তি সহ
+- → **database primary + standby**, আলাদা zone-এ
+- → **Redis primary + replica** session-এর জন্য
+- → ছবি object storage-এ, payment দুটো provider বা cash on delivery
+
+প্রতিটা ধাপ একটা নির্দিষ্ট সমস্যা থেকে এসেছে: estimation থেকে আকার, resource-এর টানাটানি থেকে আলাদা database, traffic থেকে horizontal scaling, cart হারানো থেকে stateless, আর এই lesson থেকে copy আর zone। পরের module-গুলো প্রতিটা box-এর ভেতরে ঢুকবে।
+
+## নিজে চালিয়ে দেখো
+
+Diagram-এ Next চেপে প্রতিটা অংশে "বন্ধ হলে কী হয়" দেখো। প্রতিটা box-এ click করলে সমাধানও দেখাবে।
+
+<SpofMapDiagram />
+
+এবার lab-এ নিজে সরাও। একটা একটা করে copy বাড়াও, দেখো single point of failure-এর তালিকা আর বছরে বন্ধ থাকার সময় কীভাবে বদলায়। তারপর অংশ নষ্ট করো, data center বন্ধ করো।
+
+<SpofLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: আজকের দোকান কতক্ষণ বন্ধ থাকে।** অনুমান: load balancer, Redis, database, payment provider আর data center প্রতিটা 99.9%; DNS provider 99.99%; 7টা app server প্রতিটা 99.5%।
+
+<Calc
+  title="পরপর অংশ: availability গুণ হয়"
+  steps={[
+    { label: '7টা app server, যেকোনো একটা চালু থাকলেই হয়', expression: '1 − 0.005⁷', result: '≈ 100%' },
+    { label: '0.999-এর পাঁচটা অংশ', expression: '0.999⁵', result: '≈ 0.99501' },
+    { label: 'DNS যোগ করে', expression: '0.99501 × 0.9999', result: '≈ 0.99491 = 99.491%' },
+    { label: 'বছরে বন্ধ', expression: '(1 − 0.99491) × 8,760 ঘণ্টা', result: '≈ 44.6 ঘণ্টা' },
+  ]}
+/>
+
+খেয়াল করো, 7টা app server-এর availability প্রায় 100%, কিন্তু দোকান 99.49%। দুর্বলতা app server-এ না, বাকি একমাত্র অংশগুলোয়।
+
+**হিসাব 2: প্রতিটার দুটো copy, দুই zone-এ।** দুটো 99.9% copy মিলে 1 − 0.001² = 99.9999%।
+
+<Calc
+  title="Single point of failure সরানোর পর"
+  steps={[
+    { label: 'পাঁচটা অংশ, প্রতিটা 99.9999%', expression: '0.999999⁵', result: '≈ 0.999995' },
+    { label: 'DNS provider এখনো একটা', expression: '0.999995 × 0.9999', result: '≈ 0.99990 = 99.990%' },
+    { label: 'বছরে বন্ধ', expression: '(1 − 0.99990) × 8,760 ঘণ্টা', result: '≈ 0.9 ঘণ্টা' },
+  ]}
+/>
+
+44.6 ঘণ্টা থেকে প্রায় 1 ঘণ্টা। আর এখন সবচেয়ে দুর্বল অংশ DNS provider। এই হিসাব ধরে নেয় failover তাৎক্ষণিক আর copy-গুলো স্বাধীন; বাস্তবে সংখ্যা এর চেয়ে খারাপ হবে, কিন্তু ঘরটা ঠিক থাকে।
+
+**হিসাব 3: খালি জায়গা।** Peak-এ মোট কাজ 1.4টা server-এর সমান (মানে 2টা server-এ প্রতিটা 70%)।
+
+<Calc
+  title="একটা server বন্ধ হলে বাকিদের চাপ"
+  steps={[
+    { label: '2টা server, একটা বন্ধ', expression: '1.4 ÷ 1', result: '140%, ভেঙে পড়ে' },
+    { label: '3টা server (প্রতিটা ≈ 47%), একটা বন্ধ', expression: '1.4 ÷ 2', result: '70%, চলে' },
+    { label: '4টা server (প্রতিটা 35%), একটা বন্ধ', expression: '1.4 ÷ 3', result: '≈ 47%, আরামে চলে' },
+  ]}
+/>
+
+**হিসাব 4: টের পাওয়ার সময়ে কত request ব্যর্থ।** 7টা server, 2,000 req/s, একটা crash করল, load balancer 15 সেকেন্ড পর টের পেল।
+
+<Calc
+  title="Failover-এর আগের ক্ষতি"
+  steps={[
+    { label: 'মরা server-এর ভাগ', expression: '2,000 ÷ 7', result: '≈ 286 req/s' },
+    { label: '15 সেকেন্ডে', expression: '286 × 15', result: '≈ 4,290টা request ব্যর্থ' },
+    { label: 'মোট request-এর ভাগ (ঐ 15 সেকেন্ডে)', expression: '1 ÷ 7', result: '≈ 14%' },
+  ]}
+/>
+
+এই 4,290টার বেশিরভাগ বাঁচানো যায় যদি client ব্যর্থ GET request আরেকবার চেষ্টা করে, তখন load balancer সেটা অন্য server-এ পাঠাবে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Architecture-এর তালিকা থেকে single point of failure খোঁজা"
+  code={auditCode}
+  input={auditInput}
+  output={auditOutput}
+  python={auditPython}
+>
+
+প্রতিটা অংশের নাম, কয়টা copy, আর একটা copy-র availability একটা তালিকায়। `parallel` হিসাব করে n-টা copy মিলে availability (<LessonLink id="m01-l06-availability-nines" /> lesson-এর সূত্র), আর সব অংশ গুণ করে পুরো দোকান।
+
+একটা copy থাকলে লেখা ওঠে "single point of failure"; বাইরের কোম্পানির হলে "one provider", কারণ তার ভেতরের copy আমাদের হাতে নেই, কিন্তু কোম্পানিটা একটাই।
+
+Output-এ আগে 44.6 ঘণ্টা, পরে 0.9 ঘণ্টা। আর দ্বিতীয় তালিকায় একমাত্র চিহ্নিত অংশ DNS provider। পরের উন্নতি কোথায় করতে হবে, তালিকাটাই বলে দেয়।
+
+Design review-এর আগে এমন একটা তালিকা রাখা ভালো অভ্যাস। নতুন অংশ যোগ হলে তালিকায় একটা লাইন, আর সাথে সাথে দেখা যায় সেটা নতুন single point of failure কি না।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Client-এর দিক থেকে failover: প্রথমটা না পারলে দ্বিতীয়টা"
+  code={failoverCode}
+  input={failoverInput}
+  output={failoverOutput}
+  python={failoverPython}
+>
+
+দুটো নকল payment provider: প্রথমটা connection নেয় কিন্তু কখনো উত্তর দেয় না (সবচেয়ে খারাপ ধরনের নষ্ট), দ্বিতীয়টা ঠিক আছে।
+
+`payWithFailover` তালিকার প্রতিটা ঠিকানায় চেষ্টা করে, প্রতিটায় 800 ms সীমা (`AbortSignal.timeout`, Python-এ httpx-এর timeout)। প্রথমটা সীমা পেরোলে বাদ, দ্বিতীয়টা কয়েক ms-এ উত্তর দেয়।
+
+Timeout না থাকলে কী হতো? প্রথম provider-এর জন্য customer অনির্দিষ্টকাল অপেক্ষা করত, আর দ্বিতীয়টায় কখনো যাওয়াই হতো না। Copy থাকা আর copy-তে যেতে পারা আলাদা জিনিস।
+
+একটা সতর্কতা: payment-এর মতো টাকার কাজে "প্রথমটা আসলে টাকা কেটেছে কিন্তু উত্তর দিতে দেরি করেছে" হতে পারে। তখন দ্বিতীয়টায় আবার চেষ্টা মানে দুবার টাকা। এর সমাধান idempotency, যা <LessonLink id="m03-l08-idempotency" /> lesson-এ আসবে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Load balancer কত দ্রুত মরা server টের পায়"
+  code={detectCode}
+  input={detectInput}
+  output={detectOutput}
+  python={detectPython}
+>
+
+প্রতি 5 সেকেন্ডে একটা health check, প্রতিটায় 2 সেকেন্ডের timeout। পরপর 3 বার ব্যর্থ হলে "DOWN", পরপর 2 বার সফল হলে আবার "UP"।
+
+Server 12 সেকেন্ডে crash করল। Check 15, 20, 25 সেকেন্ডে ব্যর্থ; তৃতীয়টার ফল আসে timeout-এর পর, 27 সেকেন্ডে। মানে crash-এর 15 সেকেন্ড পর load balancer traffic পাঠানো বন্ধ করল। এই 15 সেকেন্ড ওই server-এর ভাগের request ব্যর্থ।
+
+Server 40 সেকেন্ডে আবার চালু; 40 আর 45 সেকেন্ডের দুটো সফল check-এর পর 45 সেকেন্ডে আবার traffic পায়।
+
+সংখ্যাগুলো বদলে দেখো। `FAILS_TO_DOWN = 1` করলে টের পাওয়া দ্রুত, কিন্তু network-এর একটা ক্ষণিক সমস্যাতেই ভালো server বাদ পড়বে। Interval 1 সেকেন্ড করলে দ্রুত, কিন্তু হাজারটা server-এ health check নিজেই অনেক traffic। এটাই trade-off।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="একটা single point of failure নিয়ে কী করবে"
+  rows={[
+    {
+      option: 'Active-active copy',
+      benefits: 'বদলের সময় প্রায় শূন্য। সব copy কাজ করে, কিছু অলস বসে থাকে না।',
+      costs: 'অংশটা stateless হতে হয়, নইলে data মেলানো কঠিন। বাকিদের খালি জায়গা রাখতে হয়।',
+      chooseWhen: 'App server, stateless service, load balancer-এর পেছনের যেকোনো অংশ।',
+    },
+    {
+      option: 'Active-passive copy',
+      benefits: 'Data-র নিয়ম কম জটিল: এক সময়ে একটাই লেখে। Database-এর জন্য প্রচলিত।',
+      costs: 'বদলে সেকেন্ড থেকে মিনিট। অপেক্ষার copy-র খরচ। বদলের প্রক্রিয়া নিয়মিত পরীক্ষা করতে হয়।',
+      chooseWhen: 'Database, session store, যেকোনো জায়গা যেখানে দুজন একসাথে লিখলে গোলমাল।',
+    },
+    {
+      option: 'মেনে নিয়ে দ্রুত সারানো',
+      benefits: 'বাড়তি machine বা জটিলতা নেই।',
+      costs: 'বন্ধ হলে সারানো পর্যন্ত সেই কাজ বন্ধ। মানুষকে জাগতে হতে পারে।',
+      chooseWhen: 'Customer টের পায় না এমন অংশ: report worker, admin tool, পরীক্ষার পরিবেশ।',
+    },
+    {
+      option: 'Graceful degradation',
+      benefits: 'অংশ বন্ধ থাকলেও মূল কাজ চলে। অনেক সময় copy-র চেয়ে সস্তা।',
+      costs: 'প্রতিটা নির্ভরতার জন্য আলাদা করে ভাবতে আর পরীক্ষা করতে হয়। কিছু সুবিধা সাময়িক হারায়।',
+      chooseWhen: 'Recommendation, review, search-এর মতো "থাকলে ভালো" অংশ, আর বাইরের provider।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cloud-এ:** Managed load balancer প্রায় সবসময় কয়েকটা zone জুড়ে চলে; app server-এর group দুই বা তিন zone-এ; managed database-এ "multi-zone" বা standby-র option। কোনটা কী দেয়, provider-এর বর্তমান documentation দেখে নিশ্চিত হও।
+- **Node.js app-এ:** Database driver-এ connect timeout, Redis client-এ replica বা failover-এর setting, আর বাইরের API call-এ timeout আর বিকল্প।
+- **Design review আর interview-এ:** Diagram আঁকার পর "এখানে single point of failure কোনগুলো?" প্রায় নিশ্চিত প্রশ্ন।
+- **Incident-এর পর:** প্রতিটা বড় outage-এর পর প্রশ্ন: কোন একমাত্র অংশ এটা ঘটাল, আর পরেরবার কী হবে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** সব সরানোর দরকার নেই, কিন্তু তালিকাটা এখনই বানাও। শুরুর দিকে সবচেয়ে লাভজনক তিনটা: database-এর স্বয়ংক্রিয় backup অন্য জায়গায় (data হারানোই সবচেয়ে বড় ক্ষতি), certificate আর domain-এর স্বয়ংক্রিয় renew, আর ছোট একটা runbook যাতে যেকেউ app আবার চালু করতে পারে। Managed database আর managed load balancer নিলে বড় দুটো single point of failure অল্প খরচেই কমে।
+
+## সাধারণ ভুল
+
+1. **শুধু app server-এর copy রাখা।** Load balancer, Redis, database একটা করে থাকলে দোকান তখনো একটা machine-এর ভরসায়।
+2. **সব copy এক জায়গায়।** একই rack বা একই zone-এ দুটো database copy একই বিদ্যুৎ সমস্যায় একসাথে পড়ে।
+3. **খালি জায়গা ছাড়া copy।** দুটো server 70%-এ: একটা বন্ধ হলে দুটোই যায়।
+4. **Failover কখনো পরীক্ষা না করা।** Standby-র disk ভরা বা config পুরনো, জানা যায় যেদিন দরকার।
+5. **Timeout ছাড়া বিকল্প।** উত্তর না দেওয়া provider-এ অনির্দিষ্টকাল আটকে থাকলে দ্বিতীয়টায় যাওয়াই হয় না।
+6. **বাইরের নির্ভরতা ভুলে যাওয়া।** DNS, payment, SMS, certificate, এগুলোও পথের অংশ।
+7. **সব কিছুর দুটো করা।** প্রতিটা copy-র খরচ আর জটিলতা আছে। প্রভাব কম হলে মেনে নেওয়া বা কম সুবিধায় চালানো ভালো।
+8. **মানুষকে ভুলে যাওয়া।** শুধু একজন জানেন কীভাবে restore করতে হয়: সেটাও single point of failure।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Single point of failure: যে একটা অংশ বন্ধ হলে পুরো system বন্ধ। খোঁজার উপায়: request-এর পথ ধরে প্রতিটা অংশে "এটা বন্ধ হলে কী হয়?", DNS, বাইরের provider আর data center সহ।',
+    'সরাতে তিনটা লাগে: বাড়তি copy, health check দিয়ে টের পাওয়া, আর failover।',
+    'Stateless অংশে active-active, database-এর মতো লেখার অংশে সাধারণত active-passive।',
+    'Copy-গুলো স্বাধীন হতে হবে (আলাদা zone), আর বাকিদের পুরো peak বওয়ার মতো খালি জায়গা থাকতে হবে (N+1)।',
+    'Failover-এ সময় লাগে (টের পাওয়া + বদল), আর পরীক্ষা না করা failover দরকারের দিন ব্যর্থ হয়।',
+    'সব সরাতে হবে না: খরচ বনাম প্রভাব দেখে সরাও, মেনে নিয়ে দ্রুত সারাও, অথবা কম সুবিধায় চালু রাখো।',
+  ]}
+/>
+
+## এরপর কী
+
+M01 এখানে শেষ। তুমি এখন একটা system-এর চাহিদা লিখতে পারো, load আর latency মাপতে পারো, আকার হিসাব করতে পারো, আর দোকানটাকে একটা machine থেকে কয়েকটা zone-এ ছড়ানো stateless server, আলাদা database আর copy-ওয়ালা অংশে নিয়ে গেছ।
+
+কিন্তু এতক্ষণ একটা জিনিস আমরা ধরে নিয়েছি: customer-এর browser কীভাবে load balancer খুঁজে পায়, request network-এ কীভাবে যায়, আর DNS আসলে কী করে। Diagram-এ এগুলো শুধু একটা তীর। এই তীরের ভেতরে কী আছে, সেটাই M02: Networking। শুরু হবে একদম নিচ থেকে: <LessonLink id="m02-l01-ip-ports-packets" />।
