@@ -1,0 +1,240 @@
+@import 'tailwindcss';
+@import '@xyflow/react/dist/style.css' layer(base);
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Design tokens. Colors carry meaning (component types, states) and always come with a label or icon.
+ * Light: warm paper. Dark: deep slate, not pure black.
+ */
+:root {
+  --bg: #fbfaf7;
+  --surface: #ffffff;
+  --surface-2: #f3f1ec;
+  --text: #1f2328;
+  --muted: #5b6470;
+  --border: #e2ded5;
+  --accent: #1d5c96;
+  --accent-soft: #e4eef8;
+  --focus: #2b7bd0;
+
+  --ok: #1d7a46;
+  --ok-soft: #e3f3e9;
+  --warn: #9a6200;
+  --warn-soft: #fbf0db;
+  --error: #b42318;
+  --error-soft: #fbe6e4;
+  --info: #1d5c96;
+  --info-soft: #e4eef8;
+
+  /* Component types: [main, soft background] */
+  --c-client: #4b5563;      --c-client-soft: #eef0f3;
+  --c-server: #1d5c96;      --c-server-soft: #e4eef8;
+  --c-database: #13795b;    --c-database-soft: #e0f3ec;
+  --c-cache: #a35a00;       --c-cache-soft: #fcefdc;
+  --c-queue: #6b46c1;       --c-queue-soft: #efe9fb;
+  --c-lb: #0f766e;          --c-lb-soft: #dff3f1;
+  --c-network: #0369a1;     --c-network-soft: #e0f0fa;
+  --c-storage: #4d7c0f;     --c-storage-soft: #eef6df;
+  --c-worker: #4338ca;      --c-worker-soft: #e9e8fb;
+  --c-external: #6b7280;    --c-external-soft: #f1f2f4;
+  --c-ai: #be185d;          --c-ai-soft: #fbe7f0;
+  --c-security: #b42318;    --c-security-soft: #fbe6e4;
+}
+
+.dark {
+  --bg: #14171c;
+  --surface: #1a1e25;
+  --surface-2: #222731;
+  --text: #e7e4dd;
+  --muted: #a0a8b3;
+  --border: #2f3541;
+  --accent: #7db4e6;
+  --accent-soft: #1d2b3b;
+  --focus: #8cc0f0;
+
+  --ok: #5fcf8f;
+  --ok-soft: #173326;
+  --warn: #e8b04a;
+  --warn-soft: #3a2d14;
+  --error: #f08a80;
+  --error-soft: #3d1d1a;
+  --info: #7db4e6;
+  --info-soft: #1d2b3b;
+
+  --c-client: #b3bac4;      --c-client-soft: #262b33;
+  --c-server: #7db4e6;      --c-server-soft: #1c2a39;
+  --c-database: #5fcfa5;    --c-database-soft: #16302a;
+  --c-cache: #f0b45a;       --c-cache-soft: #372a16;
+  --c-queue: #b79cf5;       --c-queue-soft: #2a2340;
+  --c-lb: #5fd0c4;          --c-lb-soft: #15312e;
+  --c-network: #6fc0ec;     --c-network-soft: #162c3a;
+  --c-storage: #a6d45f;     --c-storage-soft: #243117;
+  --c-worker: #a5a1f5;      --c-worker-soft: #24233f;
+  --c-external: #a9afb8;    --c-external-soft: #262a31;
+  --c-ai: #f28ab6;          --c-ai-soft: #3a1c2a;
+  --c-security: #f08a80;    --c-security-soft: #3d1d1a;
+}
+
+@theme {
+  --font-sans: 'Noto Sans Bengali', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace;
+  --text-body: 1.0625rem;
+  --leading-body: 1.8;
+  --container-prose: 70ch;
+
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-ink: var(--text);
+  --color-muted: var(--muted);
+  --color-line: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-error: var(--error);
+  --color-error-soft: var(--error-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+}
+
+html {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  background: var(--bg);
+  color: var(--text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+@layer components {
+  /* Lesson typography for MDX content. In the components layer, so utility classes can override it. */
+  .prose-lesson {
+    max-width: var(--container-prose);
+  }
+  .prose-lesson > * + * {
+    margin-top: 1.1em;
+  }
+  .prose-lesson h2 {
+    font-size: 1.5rem;
+    line-height: 1.4;
+    font-weight: 700;
+    margin-top: 2.4em;
+    padding-top: 0.6em;
+    border-top: 1px solid var(--border);
+    scroll-margin-top: 5rem;
+  }
+  .prose-lesson h3 {
+    font-size: 1.2rem;
+    line-height: 1.5;
+    font-weight: 600;
+    margin-top: 1.8em;
+    scroll-margin-top: 5rem;
+  }
+  /* The sticky "ফিরে যাও" bar sits under the site header; keep jumped-to headings below both. */
+  body:has(.return-bar) .prose-lesson h2,
+  body:has(.return-bar) .prose-lesson h3 {
+    scroll-margin-top: 9.5rem;
+  }
+  .prose-lesson ul {
+    list-style: disc;
+    padding-left: 1.4em;
+  }
+  .prose-lesson ol {
+    list-style: decimal;
+    padding-left: 1.4em;
+  }
+  .prose-lesson li + li {
+    margin-top: 0.35em;
+  }
+  .prose-lesson a {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .prose-lesson strong {
+    font-weight: 700;
+  }
+  .prose-lesson :not(pre) > code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.05em 0.35em;
+  }
+  .prose-lesson table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.95rem;
+  }
+  .prose-lesson th,
+  .prose-lesson td {
+    border: 1px solid var(--border);
+    padding: 0.5em 0.7em;
+    text-align: left;
+    vertical-align: top;
+  }
+  .prose-lesson th {
+    background: var(--surface-2);
+    font-weight: 600;
+  }
+  /* Wide blocks (diagrams, simulations, videos) may exceed the text column. */
+  .prose-lesson .wide {
+    max-width: min(100%, 64rem);
+  }
+  .prose-lesson .not-prose ul,
+  .prose-lesson .not-prose ol {
+    list-style: none;
+    padding-left: 0;
+  }
+}
+
+/* Shiki: dual theme through CSS variables. */
+.shiki,
+.shiki span {
+  color: var(--shiki-light);
+  background-color: transparent !important;
+}
+.dark .shiki,
+.dark .shiki span {
+  color: var(--shiki-dark);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* React Flow follows the app theme tokens instead of its own light-dark() defaults. */
+.react-flow {
+  --xy-background-color: var(--surface);
+  --xy-controls-button-background-color: var(--surface);
+  --xy-controls-button-background-color-hover: var(--surface-2);
+  --xy-controls-button-border-color: var(--border);
+  --xy-controls-button-color: var(--text);
+  --xy-controls-button-color-hover: var(--text);
+  --xy-edge-label-background-color: var(--surface);
+  --xy-edge-label-color: var(--text);
+  --xy-attribution-background-color: var(--surface);
+}

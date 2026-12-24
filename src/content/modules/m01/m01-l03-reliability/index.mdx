@@ -1,0 +1,307 @@
+import { CascadeDiagram, FaultLab } from './diagrams';
+import { invariantCode, invariantInput, invariantOutput, invariantPython, timeoutCode, timeoutInput, timeoutOutput, timeoutPython, validationCode, validationInput, validationOutput, validationPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ তুমি লিখেছ: "মাসে 43 মিনিটের বেশি বন্ধ না" আর "payment হওয়া কোনো order হারাবে না"। সংখ্যাগুলো ঠিক আছে। কিন্তু system বন্ধ হয় কেন, সেটা না জানলে এই সংখ্যা রাখবে কীভাবে?
+
+গত তিন মাসে তোমার দোকানে তিনটা ঘটনা ঘটেছে:
+
+1. এক রাতে server-এর disk নষ্ট হলো। নতুন machine-এ backup বসাতে দুই ঘণ্টা।
+2. Admin একটা product-এর নামে অদ্ভুত কিছু character দিলেন। সেই page খুললেই Node.js process crash করছিল, সকাল পর্যন্ত বারবার।
+3. একজন ভুল database password দিয়ে deploy করলেন। 40 মিনিট সব বন্ধ।
+
+তিনটা ঘটনা, তিন রকম কারণ: একটা machine, একটা code, একজন মানুষ। একটা দিয়ে তিনটা ঠেকানো যায় না। আর সব ভুল আগে থেকে ঠেকানোও অসম্ভব।
+
+প্রশ্ন: **ভুল হবেই, এটা মেনে নিয়ে কীভাবে এমন system বানানো যায় যা তবুও চলে?**
+
+## এক লাইনে উত্তর
+
+<Term name="Reliability">কিছু অংশে গোলমাল হলেও system ঠিকমতো কাজ চালিয়ে যাওয়া</Term>। কৌশল হলো দুটো জিনিস আলাদা করা: একটা অংশের গোলমাল (fault), আর customer-এর কাছে পুরো system বসে যাওয়া (failure)। Fault ঠেকানো যায় না, কিন্তু design দিয়ে fault-কে failure হতে আটকানো যায়।
+
+## সহজ উদাহরণ
+
+একটা বাসের কথা ভাবো। চাকা পাংচার হওয়া একটা fault। বাস রাস্তায় থেমে যাত্রীরা আটকে থাকা একটা failure।
+
+ভালো বাস-কোম্পানি পাংচার ঠেকাতে পারে না। কিন্তু তারা একটা বাড়তি চাকা রাখে (redundancy), drive-এর আগে চাকা দেখে (testing), আর রাস্তায় কিছু হলে কাছের depot থেকে আরেকটা বাস পাঠানোর ব্যবস্থা রাখে (recovery)। পাংচার হয়, কিন্তু যাত্রী অল্প দেরিতে পৌঁছে যায়।
+
+**এই তুলনা কোথায় মেলে না:** একটা বাসের পাংচার আরেকটা বাসের চাকায় ছড়ায় না। কিন্তু software-এ তোমার সব server-এ হুবহু একই code চলে। একটা bug মানে সব server-এ একই bug, একই মুহূর্তে। বাড়তি চাকার মতো বাড়তি server সেখানে বাঁচায় না। এই পার্থক্যটাই এই lesson-এর সবচেয়ে গুরুত্বপূর্ণ কথা।
+
+## ধাপে ধাপে
+
+### 1. "ঠিকমতো কাজ করা" মানে কী
+
+Customer-এর চোখে system ঠিক আছে, যখন:
+
+- যে কাজ সে চাইল, সেটাই হলো (order দিলে order হলো)।
+- সে ভুল করলে, বা অদ্ভুতভাবে ব্যবহার করলে, system ভেঙে পড়ল না।
+- যত load আর data আছে, তাতেও গতি যথেষ্ট।
+- যার যা দেখার অধিকার নেই, সে তা দেখতে বা বদলাতে পারল না।
+
+এগুলো সব মিলিয়ে "ঠিকমতো কাজ করা"। আর reliability মানে **গোলমালের মধ্যেও** এগুলো ঠিক থাকা।
+
+### 2. Fault আর failure আলাদা
+
+- <Term name="Fault">System-এর একটা অংশ যেমন আচরণ করার কথা, তেমন না করা, যেমন একটা disk নষ্ট বা একটা service ধীর</Term>।
+- <Term name="Failure">পুরো system customer-কে প্রয়োজনীয় সেবা দিতে না পারা</Term>।
+
+একটা disk নষ্ট হলো: fault। যদি তার জন্য দোকান বন্ধ হয়: failure। যদি আরেকটা machine সাথে সাথে দায়িত্ব নেয় আর customer কিছুই টের না পায়: fault হলো, failure হলো না।
+
+Fault-এর সম্ভাবনা কখনো শূন্য হয় না। তাই লক্ষ্য হলো এমন design, যেখানে fault ঘটে কিন্তু failure-এ পৌঁছায় না। একে বলে <Term name="Fault Tolerance">কিছু নির্দিষ্ট ধরনের fault ঘটলেও system-এর চালু থাকার ক্ষমতা</Term>। Resilient-ও বলে।
+
+"নির্দিষ্ট ধরনের" কথাটা জরুরি। সব fault সামলানো অসম্ভব: পুরো পৃথিবীর সব data center একসাথে ধ্বংস হলে কোনো design বাঁচবে না। তাই requirement-এ লিখতে হয় কোন fault-গুলো সামলাবে: "একটা machine বন্ধ হলে চলবে", "একটা data center বন্ধ হলে চলবে", ইত্যাদি।
+
+### 3. Hardware fault: সাধারণত একা আসে
+
+Disk নষ্ট হয়, RAM খারাপ হয়, বিদ্যুৎ যায়, কেউ ভুল network cable খুলে ফেলে। একটা machine-এ এটা বিরল, কিন্তু অনেক machine থাকলে প্রতিদিনের ঘটনা।
+
+একটা disk গড়ে কত বছর চলে, তার মাপকে বলে <Term name="MTTF">Mean Time To Failure: একটা যন্ত্র গড়ে কতদিন চলার পর নষ্ট হয়</Term>। Hard disk-এর MTTF মোটামুটি 10 থেকে 50 বছর। শুনতে অনেক। কিন্তু 10,000 disk-এর data center-এ এর মানে প্রায় প্রতিদিন একটা disk নষ্ট (নিচে হিসাব আছে)।
+
+**প্রথম উপায়: একই machine-এর ভেতরে বাড়তি যন্ত্র।** কয়েকটা disk-এ একই data (RAID), দুটো power supply, data center-এ battery আর generator। একটা নষ্ট হলে আরেকটা চালায়, এর মধ্যে নষ্টটা বদলানো হয়।
+
+**দ্বিতীয় উপায়: বাড়তি machine।** Cloud-এ virtual machine কোনো সতর্কতা ছাড়াই হারিয়ে যেতে পারে, কারণ cloud একটা machine-কে চিরকাল চালু রাখার চেয়ে নমনীয়তাকে বেশি গুরুত্ব দেয়। তাই আজকাল system এমনভাবে বানানো হয় যাতে একটা পুরো machine হারালেও চলে: কয়েকটা app server, database-এর copy।
+
+এর আরেকটা লাভ: **downtime ছাড়া update।** এক machine-এর system-এ OS-এর security update দিতে restart লাগে, দোকান বন্ধ। কয়েক machine থাকলে একটা একটা করে update করা যায়, বাকিরা চালায়। একে বলে <Term name="Rolling Upgrade">একবারে একটা machine update করা, যাতে বাকিগুলো চালু থেকে কাজ চালিয়ে যায়</Term>।
+
+Hardware fault-এর বিশেষ দিক: এগুলো **সাধারণত একে অপরের থেকে স্বাধীন**। এক machine-এর disk নষ্ট হলে আরেকটার disk নষ্ট হওয়ার সম্ভাবনা প্রায় বাড়ে না। (একই rack-এ গরম বা একই কারখানার খারাপ batch-এর মতো সামান্য যোগসূত্র থাকতে পারে।) এই কারণেই redundancy hardware fault-এ এত ভালো কাজ করে।
+
+### 4. Software fault: সব জায়গায় একসাথে আসে
+
+Software-এর গোলমাল আলাদা। এগুলো system-এর ভেতরে লুকানো ভুল, আর সব copy-তে একই ভুল। কয়েকটা চেনা রূপ:
+
+- **একটা খারাপ input সব server crash করায়।** একটা অদ্ভুত নাম, একটা বিশেষ তারিখ, একটা খালি field: code যা কখনো আশা করেনি। তিনটা server, তিনটাতেই একই code, তিনটাই crash।
+- **একটা process কোনো ভাগের resource শেষ করে।** একটা loop-এ আটকে CPU 100%, memory leak, বা log দিয়ে disk ভরিয়ে দেওয়া। বাকি সবাই সেই resource ভাগ করে, তাই সবাই আটকায়।
+- **যার ওপর নির্ভর করো, সে ধীর বা ভুল।** Payment gateway, SMS provider, বা নিজের অন্য কোনো service ধীর হলো, বা ভুল উত্তর দিতে লাগল।
+- <Term name="Cascading Failure">একটা অংশের ছোট fault অন্য অংশে fault ঘটায়, সেটা আরেকটায়, এভাবে ছড়িয়ে পুরো system বসে যায়</Term>। নিচের diagram-এ একটা ধীর SMS provider কীভাবে পুরো দোকান বন্ধ করে, দেখবে।
+
+এসব bug প্রায়ই মাসের পর মাস চুপ থাকে। তারপর একদিন একটা অস্বাভাবিক অবস্থা আসে, আর দেখা যায় code পরিবেশ নিয়ে কিছু একটা ধরে নিয়েছিল ("নাম সবসময় ছোট হবে", "SMS API সবসময় দ্রুত"), যা সাধারণত সত্য, কিন্তু আজ না।
+
+**কেন বাড়তি server এখানে কাজ করে না:** Hardware fault স্বাধীন, তাই তিনটা server একসাথে নষ্ট হওয়ার সম্ভাবনা খুব কম। Software fault-এর সম্পর্ক আছে (correlated): একটা ঘটলে সবগুলোতে একসাথে ঘটে। তাই software fault সাধারণত hardware fault-এর চেয়ে অনেক বেশি failure ঘটায়।
+
+**যা সাহায্য করে (কোনো একটা জাদুর সমাধান নেই, অনেকগুলো ছোট জিনিস):**
+
+- Code কী কী ধরে নিচ্ছে, তা সচেতনভাবে ভাবা।
+- ভালো testing, বিশেষ করে অদ্ভুত input দিয়ে।
+- Input যাচাই করা: অচেনা data এলে crash না করে error ফেরত দেওয়া।
+- অন্য service-এর প্রতিটা call-এ timeout।
+- Process আলাদা রাখা, যাতে একটা ভাঙলে বাকিরা না ভাঙে। আর crash করলে নিজে থেকে আবার চালু হওয়া (PM2, systemd)।
+- Production-এ সারাক্ষণ মাপা আর নজর রাখা।
+- System নিজেকে নিজে পরীক্ষা করা: যা সবসময় সত্য থাকার কথা (যেমন "প্রতিটা সফল payment-এর একটা order আছে"), তা নিয়মিত check করে অমিল পেলে alert।
+
+### 5. মানুষের ভুল: সবচেয়ে বড় কারণ
+
+System বানায় মানুষ, চালায়ও মানুষ। আর ভালো উদ্দেশ্য থাকলেও মানুষ ভুল করে। বড় internet service-গুলোর বন্ধ হওয়ার ঘটনা নিয়ে গবেষণায় দেখা গেছে, সবচেয়ে বড় কারণ operator-দের config-এর ভুল। Hardware-এর ভূমিকা ছিল মোটে 10-25% ঘটনায়।
+
+মানুষকে দোষ দিয়ে লাভ নেই। System এমনভাবে বানাতে হয় যাতে ভুল কম হয়, আর হলেও ক্ষতি কম:
+
+- **ভুল করা কঠিন বানাও।** ভালো API আর admin panel-এ ঠিক কাজটা করা কম ঝামেলার, ভুল কাজটা কঠিন। যেমন production database মুছে ফেলার আগে নাম টাইপ করে নিশ্চিত করতে বলা। তবে এত কড়াকড়ি না, যে মানুষ বিরক্ত হয়ে নিয়মটাই এড়িয়ে চলে।
+- **পরীক্ষার জায়গা আলাদা রাখো।** Production-এর মতো দেখতে একটা আলাদা পরিবেশ (staging বা sandbox), যেখানে আসল-ধাঁচের data নিয়ে ভয় ছাড়া পরীক্ষা করা যায়, আসল customer-কে না ছুঁয়ে।
+- **সব স্তরে test।** Unit test থেকে পুরো system-এর test। অটোমেটেড test বিশেষ করে সেই কোনাগুলো ধরে, যা সাধারণ ব্যবহারে কদাচিৎ আসে।
+- **দ্রুত ফেরার রাস্তা রাখো।** এক command-এ আগের version-এ ফেরা (rollback)। নতুন code প্রথমে অল্প কিছু user-এর কাছে পাঠানো, যাতে bug থাকলে অল্প মানুষই ভোগে (canary, M15-এ)। ভুল হিসাব হলে data আবার হিসাব করার tool।
+- **পরিষ্কার monitoring।** Error rate, latency, CPU: এগুলো graph-এ দেখা আর অস্বাভাবিক হলে alert। Rocket ছাড়ার পর যেমন telemetry ছাড়া বোঝার উপায় নেই কী হচ্ছে, তেমনি production-এও। (<LessonLink id="m15-l05-logs-metrics-traces" />)
+- **প্রশিক্ষণ আর ভালো কাজের নিয়ম।** নতুন কেউ কীভাবে deploy করবে, কী হলে কাকে ডাকবে, লিখে রাখা।
+
+### 6. ইচ্ছা করে fault ঘটানো
+
+শুনতে উল্টো, কিন্তু fault-tolerant system-এ **ইচ্ছা করে fault ঘটানো** কাজের। যেমন production-এ মাঝে মাঝে কোনো একটা server হঠাৎ বন্ধ করে দেওয়া।
+
+কেন? কারণ অনেক বড় bug থাকে error সামলানোর code-এ, যা কদাচিৎ চলে বলে কেউ পরীক্ষা করেনি। Failover-এর ব্যবস্থা কাগজে আছে, কিন্তু আসল দিনে কাজ করবে তো? নিয়মিত fault ঘটালে এই ব্যবস্থা সবসময় চর্চায় থাকে, আর সত্যিকারের fault-এর দিনে ভরসা থাকে। Netflix এর জন্য Chaos Monkey নামের tool বানিয়েছিল, যা এলোমেলোভাবে production-এর server বন্ধ করে। এই চর্চার নাম <Term name="Chaos Engineering">ইচ্ছা করে, নিয়ন্ত্রিতভাবে fault ঘটিয়ে দেখা system সত্যিই তা সামলাতে পারে কি না</Term>।
+
+ছোট দোকানে এর ছোট রূপ: মাসে একবার staging-এ একটা app server বন্ধ করে দেখো দোকান চলে কি না, আর backup থেকে database ফিরিয়ে দেখো সত্যিই ফেরে কি না।
+
+### 7. যেখানে ঠেকানোই একমাত্র উপায়
+
+বেশিরভাগ ক্ষেত্রে আমরা fault সামলানোর দিকে জোর দিই, ঠেকানোর দিকে না। কিন্তু কিছু ক্ষেত্রে ঘটে যাওয়ার পর আর সারানো যায় না। যেমন security: কেউ ঢুকে customer-এর data চুরি করলে সেটা ফেরত আনা যায় না। এখানে ঠেকানোই একমাত্র পথ (M14-এ)।
+
+### 8. Reliability কতটা জরুরি
+
+শুধু hospital বা বিমানের software-এর জন্য না। দোকানের site বন্ধ থাকলে বিক্রি হারায় আর নাম খারাপ হয়। Business-এর হিসাবে bug থাকলে ভুল report, আইনি ঝুঁকি।
+
+"ছোট" app-এও দায়িত্ব আছে। কেউ যদি সন্তানের সব ছবি তোমার app-এ রাখে, আর একদিন database নষ্ট হয়? সে কি জানে backup থেকে কীভাবে ফেরত আনবে?
+
+কখনো কখনো জেনে-বুঝে reliability কমানো যুক্তিসঙ্গত। নতুন idea যাচাইয়ের prototype, বা খুব কম লাভের service। কিন্তু সেটা যেন সচেতন সিদ্ধান্ত হয়, ভুলে যাওয়া না। লিখে রাখো: "এই অংশে backup নেই, কারণ X, Y তারিখে আবার ভাবব।"
+
+## নিজে চালিয়ে দেখো
+
+আগে একটা cascading failure ধাপে ধাপে দেখো। Play চাপো, আর খেয়াল করো কোন ধাপে fault আর কোন ধাপে failure।
+
+<CascadeDiagram />
+
+এবার নিজে fault ঘটাও। প্রথমে কোনো সুরক্ষা ছাড়া, তারপর একটা একটা করে চালু করো।
+
+<FaultLab />
+
+যা দেখার কথা:
+
+- **Disk নষ্ট:** এক server-এ failure। "তিনটা app server" চালু করলে শুধু fault, failure না।
+- **অদ্ভুত নামের product:** তিনটা server চালু রাখলেও তিনটাই crash, 0% চলে। Restart চালু করলে 60%, থেমে থেমে চলে। শুধু input validation-এ পুরো সমাধান।
+- **SMS provider ধীর:** Timeout ছাড়া 10%, সবকিছু ধীর হয়ে যায় (cascading)। Timeout-এ পুরো ঠিক।
+- **ভুল config:** ধীরে ধীরে deploy শুধু একটা server থাকলে কাজ করে না। তিনটা server আর ধীরে deploy একসাথে হলে failure হয় না। Rollback চালু করলে সময় 45 থেকে 2 মিনিটে নামে।
+
+মূল শিক্ষা: **প্রতিটা সুরক্ষা নির্দিষ্ট ধরনের fault-এর জন্য।** Redundancy hardware-এ কাজ করে, software bug-এ না।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: অনেক disk মানে প্রতিদিন নষ্ট।** একটা disk-এর MTTF 30 বছর ধরি।
+
+<Calc
+  title="10,000 disk-এর data center"
+  steps={[
+    { label: '30 বছরে কত দিন', expression: '30 × 365', result: '10,950 দিন' },
+    { label: 'একটা disk দিনে নষ্ট হওয়ার গড় হার', expression: '1 / 10,950', result: 'প্রায় 0.0000913' },
+    { label: '10,000 disk-এ দিনে গড়ে', expression: '10,000 / 10,950', result: 'প্রায় 0.91টা disk' },
+  ]}
+/>
+
+মানে প্রায় প্রতিদিন একটা disk নষ্ট। এত বড় system-এ disk নষ্ট হওয়া "দুর্ঘটনা" না, রোজকার কাজ। তাই design-এ এটা ধরে নিতেই হয়।
+
+তোমার দোকানে একটাই disk। তার জন্য হিসাবটা অন্যরকম: এক বছরে নষ্ট হওয়ার সম্ভাবনা মোটামুটি 1/30, মানে প্রায় 3.3%। পাঁচ বছরে প্রায় 15.6% (1 − (29/30)⁵)। মানে প্রতি ছয়-সাতটা ছোট দোকানের একটায় পাঁচ বছরে অন্তত একবার disk যাবে। Backup অন্য জায়গায় না রাখলে সেই দোকানের সব data শেষ।
+
+**হিসাব 2: স্বাধীন আর সম্পর্কিত fault।** ধরো প্রতিটা app server গড়ে মাসে 43.2 মিনিট বন্ধ থাকে, মানে যেকোনো মুহূর্তে বন্ধ থাকার সম্ভাবনা 0.001।
+
+<Calc
+  title="দুটো server: hardware fault (স্বাধীন)"
+  steps={[
+    { label: 'একটা বন্ধ থাকার সম্ভাবনা', expression: '43.2 / 43,200', result: '0.001' },
+    { label: 'দুটোই একসাথে বন্ধ (স্বাধীন, তাই গুণ)', expression: '0.001 × 0.001', result: '0.000001' },
+    { label: 'মাসে দুটোই একসাথে বন্ধ', expression: '0.000001 × 43,200 মিনিট', result: 'প্রায় 2.6 সেকেন্ড' },
+  ]}
+/>
+
+<Calc
+  title="দুটো server: একই bug (সম্পর্কিত)"
+  steps={[
+    { label: 'Bug সব copy-তে একসাথে ঘটায়', expression: "একটা বন্ধ মানে দুটোই বন্ধ", result: "সম্পর্কিত fault" },
+    { label: 'দুটোই একসাথে বন্ধ থাকার সম্ভাবনা', expression: 'একটার সমান', result: '0.001' },
+    { label: 'মাসে দুটোই বন্ধ', expression: '0.001 × 43,200 মিনিট', result: '43.2 মিনিট' },
+  ]}
+/>
+
+**ফল:** স্বাধীন fault-এ দ্বিতীয় server মাসের downtime 43.2 মিনিট থেকে 2.6 সেকেন্ডে নামায়। সম্পর্কিত fault-এ দ্বিতীয় server কিছুই বদলায় না: 43.2 মিনিটই থাকে। Redundancy-র হিসাবে সম্ভাবনা গুণ করা যায় শুধু যখন fault সত্যিই স্বাধীন।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. অন্যের ধীরতা যেন নিজের failure না হয়: timeout"
+  code={timeoutCode}
+  input={timeoutInput}
+  output={timeoutOutput}
+  python={timeoutPython}
+>
+
+`AbortSignal.timeout(2000)` দিয়ে `fetch`-কে বলা হচ্ছে 2 সেকেন্ডে উত্তর না এলে ছেড়ে দাও। এটা না থাকলে Node.js-এর `fetch` বহুক্ষণ অপেক্ষা করতে পারে, আর সেই সময় checkout request-টা connection আর memory আটকে রাখে। এভাবেই cascading failure শুরু হয়।
+
+খেয়াল করো, ব্যর্থ হলেও function exception ছুঁড়ছে না, `'queued'` ফেরত দিচ্ছে। Order আগেই save হয়েছে। SMS জরুরি না, তাই পরে পাঠানোর জন্য রেখে দেওয়া হলো। কোন কাজ জরুরি আর কোনটা পরে করা যায়, এই ভাগটাই reliability-র বড় অংশ। পরে চেষ্টা করার নিয়ম (কতবার, কত বিরতিতে) আসবে <LessonLink id="m12-l02-retry-backoff-jitter" />-এ।
+
+</CodeSample>
+
+<CodeSample
+  title="2. অচেনা input-কে ঢুকতেই না দেওয়া"
+  code={validationCode}
+  input={validationInput}
+  output={validationOutput}
+  python={validationPython}
+>
+
+Product কেমন হতে পারে, তা আগে থেকে লিখে রাখা হলো: নাম 2 থেকে 120 character, দাম ধনাত্মক পূর্ণসংখ্যা, stock শূন্য বা বেশি। এর বাইরে কিছু এলে database-এ ঢোকার আগেই 400 error, সাথে কোন field ভুল।
+
+এটাই "খারাপ input সব server crash করায়" ঝুঁকির প্রথম প্রতিরোধ। যে data database-এ কখনো ঢোকেনি, সেটা পরে কোনো page-কে crash করাতেও পারবে না।
+
+`express.json({ limit: '100kb' })`-ও একটা সুরক্ষা: কেউ বিশাল body পাঠিয়ে memory শেষ করতে পারবে না।
+
+</CodeSample>
+
+<CodeSample
+  title="3. System নিজেকে পরীক্ষা করে: যা সবসময় সত্য থাকার কথা"
+  code={invariantCode}
+  input={invariantInput}
+  output={invariantOutput}
+  python={invariantPython}
+>
+
+প্রতি 5 মিনিটে একটা query দেখে: গত এক দিনে এমন কোনো সফল payment আছে কি না, যার confirmed order নেই। থাকলে কোথাও ভুল হয়েছে: হয়তো payment হওয়ার পর order লেখার আগেই server crash করেছিল।
+
+এই check কোনো fault ঠেকায় না। কিন্তু fault-কে চুপচাপ থাকতে দেয় না। Customer অভিযোগ করার আগেই team জানে, আর টাকা ফেরত বা order ঠিক করে দিতে পারে। এখানে `console.error`-এর জায়গায় বাস্তবে Slack বা email-এ alert পাঠানো হয়।
+
+এই ধরনের ফাঁক (payment হলো, order হলো না) পুরোপুরি বন্ধ করতে transaction লাগে: <LessonLink id="m05-l12-transactions-acid" />।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কোন fault-এ কোন সুরক্ষা"
+  rows={[
+    {
+      option: 'Hardware redundancy (বাড়তি machine, RAID, database-এর copy)',
+      benefits: 'স্বাধীন hardware fault-এ খুব কার্যকর। Rolling upgrade-এ downtime ছাড়া update।',
+      costs: 'Machine-এর খরচ দ্বিগুণ বা বেশি। App-কে stateless হতে হয়। Software bug-এ কোনো সুরক্ষা দেয় না।',
+      chooseWhen: 'Availability target এক machine-এ পূরণ হয় না (99.9% বা বেশি)।',
+    },
+    {
+      option: 'Software সুরক্ষা (validation, timeout, isolation, restart)',
+      benefits: 'সম্পর্কিত fault আর cascading failure ঠেকায়। খরচ প্রায় নেই, শুধু code।',
+      costs: 'Developer-কে প্রতিটা জায়গায় মনে রাখতে হয়। ভুলে গেলে ফাঁক থেকে যায়।',
+      chooseWhen: 'সবসময়। প্রথম দিন থেকেই প্রতিটা বাইরের call-এ timeout আর প্রতিটা input-এ validation।',
+    },
+    {
+      option: 'মানুষের ভুলের সুরক্ষা (staging, ধীরে deploy, rollback, monitoring)',
+      benefits: 'সবচেয়ে বড় কারণটা ধরে। ভুল হলেও অল্প মানুষ ভোগে, অল্প সময়।',
+      costs: 'CI/CD, staging পরিবেশ, monitoring বানানো আর চালানোর সময় আর খরচ।',
+      chooseWhen: 'Team একজনের বেশি হলেই, বা deploy সপ্তাহে কয়েকবার হলে।',
+    },
+    {
+      option: 'Chaos engineering (ইচ্ছা করে fault)',
+      benefits: 'সুরক্ষাগুলো সত্যিই কাজ করে কি না, আসল দিনের আগেই জানা যায়।',
+      costs: 'নিয়ন্ত্রণ না থাকলে নিজেই failure ঘটাতে পারে। পরিণত monitoring আর rollback লাগে।',
+      chooseWhen: 'Redundancy আর monitoring আগে থেকে আছে। শুরু করো staging-এ।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **প্রতিটা বাইরের API call:** Payment gateway, SMS, email, courier-এর API। প্রতিটায় timeout, আর ব্যর্থ হলে কী হবে তা আগে ঠিক করা।
+- **Node.js-এ:** PM2 বা systemd crash-এর পর restart করে। `process.on('unhandledRejection')`-এ log লিখে process বন্ধ হতে দেওয়া হয়, যাতে অজানা অবস্থায় চলতে না থাকে, আর process manager পরিষ্কারভাবে আবার চালু করে।
+- **FastAPI-তে:** Pydantic model দিয়ে প্রতিটা input যাচাই। uvicorn বা gunicorn worker crash করলে নতুন worker।
+- **Database:** নিয়মিত backup, আর মাসে একবার সেই backup থেকে ফেরত এনে পরীক্ষা। পরীক্ষা না করা backup অনেক সময় দরকারের দিনে কাজ করে না।
+- **Deploy:** GitHub Actions-এর মতো CI-তে test পাস না করলে deploy না। Production-এ deploy-এর পর error rate বাড়লে rollback।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** তিনটা জিনিস এখনই, কারণ এগুলোতে প্রায় খরচ নেই: বাইরের প্রতিটা call-এ timeout, প্রতিটা input-এ validation, আর অন্য জায়গায় backup যা অন্তত একবার ফিরিয়ে দেখা হয়েছে। বাড়তি server আর chaos engineering পরে, যখন availability target চাইবে।
+
+## সাধারণ ভুল
+
+1. **বাড়তি server-কে সব সমস্যার সমাধান ভাবা।** তিনটা server-এ একই bug মানে তিনটাই একসাথে বন্ধ। Redundancy শুধু স্বাধীন fault-এ কাজ করে।
+2. **বাইরের call-এ timeout না দেওয়া।** অনেক HTTP library-তে default-এ timeout নেই বা অনেক বড়। একটা ধীর service-ই তখন পুরো system বসিয়ে দেয়।
+3. **Backup আছে, কিন্তু কখনো ফিরিয়ে দেখা হয়নি।** দরকারের দিনে দেখা যায় backup অর্ধেক, বা ফেরানোর পদ্ধতি কেউ জানে না।
+4. **সব server-এ একসাথে deploy।** একটা ভুল config সব জায়গায় একসাথে যায়। একটায় আগে দিলে ভুলটা সেখানেই ধরা পড়ত।
+5. **Error গিলে ফেলা।** `catch {}` লিখে চুপ থাকলে fault লুকিয়ে থাকে, যতক্ষণ না বড় failure হয়। ধরো, কিন্তু log লেখো বা alert পাঠাও।
+6. **মানুষকে দোষ দেওয়া।** "অমুক ভুল করেছে" বললে পরের বার আরেকজন একই ভুল করবে। প্রশ্ন হলো system এই ভুল করতে দিল কেন, আর কী বদলালে আর হবে না।
+7. **সব fault সামলানোর চেষ্টা।** তাতে খরচ অসীম। কোন fault সামলাবে, তা requirement থেকে বেছে নাও।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Reliability: গোলমালের মধ্যেও system ঠিকমতো কাজ চালিয়ে যাওয়া।',
+    'Fault মানে একটা অংশের গোলমাল, failure মানে পুরো system customer-কে সেবা দিতে না পারা। লক্ষ্য: fault-কে failure হতে না দেওয়া।',
+    'Hardware fault সাধারণত স্বাধীন, তাই redundancy আর rolling upgrade এখানে খুব কার্যকর।',
+    'Software fault সম্পর্কিত: একই bug সব copy-তে একসাথে। বাঁচায় validation, timeout, isolation, restart, monitoring আর নিজের check।',
+    'মানুষের ভুল সবচেয়ে বড় কারণ। ভুল কঠিন বানাও, staging রাখো, ধীরে deploy আর দ্রুত rollback রাখো, monitoring করো।',
+    'ইচ্ছা করে fault ঘটিয়ে (chaos engineering) দেখো সুরক্ষা সত্যিই কাজ করে কি না।',
+  ]}
+/>
+
+## এরপর কী
+
+তোমার দোকান এখন fault সামলাতে শিখছে। কিন্তু reliability-র একটা গোলমাল এখনো বাকি: load। Eid-এর সকালে কিছুই নষ্ট হয়নি, তবু দোকান ধীর, কারণ customer দশ গুণ।
+
+"Load বেড়েছে" বললে কী বোঝায়? প্রতি সেকেন্ডে request? একসাথে কতজন online? কত data? আর একই সংখ্যার user দুটো আলাদা app-এ একদম আলাদা load তৈরি করে কেন? Load মাপার এই ভাষাই পরের lesson: <LessonLink id="m01-l04-describing-load" />।

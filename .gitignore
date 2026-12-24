@@ -1,0 +1,20 @@
+# Secrets and private source material: never commit
+.env
+.env.*
+book/
+.cache/
+
+# Build and dependencies
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Test output
+coverage/
+test-results/
+playwright-report/
+
+# Editor and OS
+.DS_Store
+Thumbs.db
+*.log

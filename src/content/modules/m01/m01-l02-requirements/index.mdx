@@ -1,0 +1,300 @@
+import { RequirementSorter, TargetPlanner } from './diagrams';
+import { acceptanceCode, acceptanceInput, acceptanceOutput, acceptancePython, latencyCode, latencyInput, latencyOutput, latencyPython, targetsCode, targetsOutput, targetsPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ তোমার দোকান একটা server-এ চালু হয়েছে। এবার মালিক তিনটা কথা বললেন:
+
+1. "সামনের মাসে bKash দিয়ে payment চাই।"
+2. "Site যেন কখনো বন্ধ না হয়।"
+3. "আর খুব দ্রুত চলতে হবে।"
+
+প্রথমটা নিয়ে কাজ শুরু করা যায়: কোন page-এ button, কোন API, কী data। কিন্তু বাকি দুটো?
+
+"কখনো বন্ধ না হয়" মানতে গেলে লাগবে কয়েকটা server, database-এর copy, আলাদা data center। মাসে খরচ কয়েক গুণ। আর তবুও 100% পাওয়া যাবে না। অন্যদিকে তুমি যদি কিছুই না করো, আর Eid-এর রাতে site দুই ঘণ্টা বন্ধ থাকে, মালিক বলবেন "আমি তো বলেছিলাম!"
+
+সমস্যাটা design-এর না, কথার। **কথাগুলো এমনভাবে লিখতে হবে, যাতে দুজনেই একই জিনিস বোঝো, আর পরে মেপে বলা যায় হয়েছে কি হয়নি।**
+
+## এক লাইনে উত্তর
+
+Requirement দুই রকম। <Term name="Functional Requirement">System কী করবে: user কোন কাজটা করতে পারবে, তার বর্ণনা</Term> (যেমন bKash-এ payment)। <Term name="Non-functional Requirement">System কাজটা কতটা ভালোভাবে করবে: কত দ্রুত, কত সময় চালু, কত load-এ, কত নিরাপদে</Term> (যেমন মাসে 43 মিনিটের বেশি বন্ধ না)। দ্বিতীয়টা সবসময় সংখ্যায় লেখো, কারণ design আসলে এই সংখ্যাগুলোই ঠিক করে।
+
+## সহজ উদাহরণ
+
+ধরো তুমি একজন মিস্ত্রিকে দিয়ে বাড়ি বানাচ্ছ।
+
+- **Functional:** তিনটা শোবার ঘর, একটা রান্নাঘর, ছাদে যাওয়ার সিঁড়ি। বাড়িতে কী কী থাকবে।
+- **Non-functional:** ভূমিকম্পে টিকবে, 6 মাসে শেষ হবে, খরচ 40 লাখের মধ্যে, বর্ষায় ছাদ চুইবে না। বাড়িটা কেমন হবে।
+
+একই তিন ঘরের বাড়ি টিনের চালেও হয়, ছয়তলা ভিতের ওপরও হয়। ঘরের সংখ্যা ঠিক করে না কোনটা বানাবে। ঠিক করে "ভূমিকম্পে টিকবে কি না" আর "বাজেট কত"। Software-এও তাই: feature-এর তালিকা দেখে architecture ঠিক হয় না, non-functional দাবি দেখে হয়।
+
+**এই তুলনা কোথায় মেলে না:** বাড়ি একবার বানালে ভিত বদলানো প্রায় অসম্ভব। Software-এ বদলানো যায়, ধাপে ধাপে, আর সেটাই এই course-এর পুরো গল্প। তবে যত দেরিতে বদলাও, তত বেশি খরচ। তাই শুরুতে requirement পরিষ্কার থাকলে অনেক ঝামেলা বাঁচে।
+
+## ধাপে ধাপে
+
+### 1. Functional requirement: system কী করবে
+
+Functional requirement লেখা হয় user-এর কাজ দিয়ে: "কে, কী করতে পারবে"। তোমার দোকানের প্রথম version:
+
+- Customer product-এর তালিকা দেখতে আর নাম দিয়ে খুঁজতে পারবে।
+- Customer cart-এ জিনিস রাখতে আর সরাতে পারবে।
+- Customer bKash, card বা cash on delivery দিয়ে order দিতে পারবে।
+- Customer নিজের order-এর অবস্থা দেখতে পারবে।
+- Admin product যোগ, বদল আর বন্ধ করতে পারবে।
+
+সাথে সমান জরুরি একটা তালিকা: **এই version-এ কী থাকবে না।** যেমন product review, wishlist, একাধিক দোকানের marketplace। এটা লিখে না রাখলে প্রতি সপ্তাহে নতুন feature ঢুকবে, আর কাজ কখনো শেষ হবে না।
+
+একটা functional requirement পরীক্ষা করা যায় হ্যাঁ বা না দিয়ে: "bKash দিয়ে payment হয়?" হয়, অথবা হয় না।
+
+### 2. Non-functional requirement: কতটা ভালোভাবে
+
+এগুলো feature না, feature-এর গুণ। প্রধান কয়েকটা, তোমার দোকানের উদাহরণসহ:
+
+| ধরন | প্রশ্ন | দোকানে সংখ্যায় |
+|---|---|---|
+| Performance | কত দ্রুত উত্তর দেবে? | Product page: 100টা load-এর মধ্যে 95টা 300 ms-এর মধ্যে |
+| <Term name="Availability">মোট সময়ের কত ভাগ system ঠিকমতো কাজ করে</Term> | কতক্ষণ চালু থাকবে? | 99.9%, মানে মাসে সর্বোচ্চ 43.2 মিনিট বন্ধ |
+| Scalability | কত load পর্যন্ত চলবে? | Eid sale-এর চূড়ায় 2,000 req/s |
+| <Term name="Durability">একবার save হওয়া data হারাবে না, server বা disk নষ্ট হলেও</Term> | Data হারাবে কি? | Payment হওয়া একটা order-ও হারাবে না |
+| Consistency | সবাই কি একই, ঠিক data দেখবে? | শেষ পিসটা দুজনকে বিক্রি হবে না |
+| Security | কে কী দেখতে বা করতে পারবে? | Password hash করা, card-এর নম্বর আমাদের কাছে থাকবে না |
+| Maintainability | বদলাতে কত ঝামেলা? | নতুন developer এক সপ্তাহে প্রথম feature ship করতে পারবে |
+| Cost | মাসে কত খরচ? | Server-এ মাসে 100 ডলারের মধ্যে |
+
+Performance-এর লাইনে খেয়াল করো: "গড়ে 300 ms" না, "100টার মধ্যে 95টা"। গড় দিয়ে ধীর request-গুলো ঢাকা পড়ে যায়। এর নাম p95, আর এটা কেন গড়ের চেয়ে ভালো, তা পুরো একটা lesson: <LessonLink id="m01-l05-latency-throughput-percentiles" />।
+
+Availability-র সংখ্যা কীভাবে মিনিটে বদলায়, আর প্রতিটা "9" যোগ করতে কী লাগে, তা <LessonLink id="m01-l06-availability-nines" />-এ।
+
+### 3. অস্পষ্ট কথাকে সংখ্যায় বদলানো
+
+মালিক বা product manager সাধারণত অস্পষ্ট কথা বলেন। এটা দোষের না, তাঁরা engineer না। তোমার কাজ প্রশ্ন করে সংখ্যা বের করা:
+
+- **"খুব দ্রুত"** → কোন page? কোন network-এ (4G না Wi-Fi)? কতগুলো request-এর জন্য? → "Product page, 4G-তে, 95% request 300 ms-এর মধ্যে।"
+- **"কখনো বন্ধ না"** → মাসে কত মিনিট বন্ধ থাকলে চলবে? রাত 3টায় 5 মিনিট বন্ধ আর Eid-এর সন্ধ্যায় 5 মিনিট বন্ধ কি সমান খারাপ? → "99.9%, আর sale-এর দিনে কোনো deploy না।"
+- **"Scalable"** → কত user পর্যন্ত? কবে নাগাদ? → "এখন চূড়ায় 300 req/s, Eid-এ 2,000, এক বছরে 5,000।"
+
+একটা ভালো non-functional requirement-এর চারটা অংশ থাকে: **কী মাপব, কোথায় মাপব, কত হলে ঠিক, আর কোন সময়ের জন্য।**
+
+<Callout kind="warning" title="100% availability চাওয়া মানে কোনো সংখ্যা না চাওয়া">
+কোনো system 100% চালু থাকে না। Update-এর restart, hardware, network, মানুষের ভুল: কিছু না কিছু ঘটেই। "100%" লিখলে team জানে না কোথায় থামবে, তাই হয় অকারণে খরচ করে, নয়তো লক্ষ্যটাকেই পাত্তা দেয় না। একটা সংখ্যা ঠিক করো যার জন্য টাকা দেওয়ার মানে আছে।
+</Callout>
+
+### 4. সব feature-এর দাবি এক না
+
+একই দোকানে আলাদা অংশের আলাদা দাবি থাকে:
+
+- **Product দেখা:** দ্রুত হতে হবে। Stock-এর সংখ্যা কয়েক সেকেন্ড পুরনো হলে ক্ষতি নেই।
+- **Checkout আর payment:** একটু ধীর চলে (800 ms), কিন্তু stock একদম ঠিক হতে হবে, আর payment হওয়া order হারানো চলবে না।
+- **Search:** কয়েক মিনিট আগের নতুন product না দেখালেও চলে।
+- **Admin panel:** দিনে কয়েকজন ব্যবহার করে, 99% availability-ই যথেষ্ট।
+
+পুরো system-এর জন্য একটাই কড়া সংখ্যা ধরলে প্রতিটা অংশ সবচেয়ে দামি উপায়ে বানাতে হতো। অংশ ধরে ধরে requirement লিখলে কড়া নিয়ম শুধু যেখানে দরকার, সেখানেই লাগে।
+
+### 5. দাবিগুলো একে অপরের সাথে টানাটানি করে
+
+সব non-functional requirement একসাথে সর্বোচ্চ পাওয়া যায় না:
+
+- **Availability বনাম consistency:** Database-এর দুটো copy থাকলে একটা বন্ধ হলেও চলে। কিন্তু দুটোর মধ্যে যোগাযোগ কেটে গেলে, হয় অপেক্ষা করো (বন্ধ দেখাও), নয়তো হয়তো পুরনো data দেখাও। এর বিস্তারিত M10-এ।
+- **Latency বনাম খরচ:** 100 ms-এর নিচে নামাতে cache, বেশি RAM, user-এর কাছে server লাগে।
+- **Security বনাম সুবিধা:** প্রতিবার OTP চাইলে নিরাপদ, কিন্তু customer বিরক্ত হয়।
+
+তাই requirement-এর সাথে **অগ্রাধিকার** লিখে রাখো: দুটো দাবি টানাটানি করলে কোনটা জিতবে। দোকানে সাধারণত: payment-এর ঠিকতা > চালু থাকা > গতি > খরচ।
+
+### 6. Constraint আর assumption
+
+Requirement ছাড়াও দুটো জিনিস design বদলায়:
+
+- <Term name="Constraint">যে সীমা বদলানো যায় না, design-কে তার ভেতরেই থাকতে হয়, যেমন বাজেট, deadline বা বাধ্যতামূলক কোনো technology</Term>। যেমন: team-এ দুজন developer, এক মাসের deadline, payment অবশ্যই bKash-এর API দিয়ে, data দেশের ভেতরের server-এ রাখতে হবে।
+- **Assumption:** যা সত্য ধরে নিচ্ছ, কিন্তু নিশ্চিত না। যেমন: "80% customer mobile থেকে আসে", "একটা order-এ গড়ে 2টা জিনিস"। এগুলো লিখে রাখো, কারণ ভুল হলে হিসাব বদলাবে।
+
+### 7. সংখ্যা থেকে design
+
+এবার পুরো ছবি। প্রতিটা সংখ্যা design-এ কিছু একটা যোগ করে বা বাদ দেয়:
+
+- 99% availability (মাসে 7.2 ঘণ্টা) → একটা server যথেষ্ট, শুধু backup অন্য জায়গায়।
+- 99.9% (43.2 মিনিট) → একটা server-এর update আর নষ্ট হওয়াতেই এর চেয়ে বেশি যায়। দ্বিতীয় server আর load balancer লাগবে।
+- 2,000 req/s → একটা server-এ আঁটে না, কয়েকটা লাগবে (<LessonLink id="m01-l11-vertical-horizontal-scaling" />)।
+- "শেষ পিস দুজনকে না" → database transaction আর locking।
+
+মানে requirement লেখা কাগজের কাজ না। **Design-এর প্রতিটা সিদ্ধান্তের কারণ এখান থেকে আসে।** Interview-তেও প্রথম 5 মিনিট এই কাজেই যায়: প্রশ্ন করে functional আর non-functional দাবিগুলো পরিষ্কার করা (<LessonLink id="m17-l02-clarifying-questions" />)।
+
+পরে এই সংখ্যাগুলোরই আনুষ্ঠানিক নাম হবে SLO (team-এর লক্ষ্য) আর SLA (customer-কে দেওয়া কথা, না রাখলে জরিমানা)। সেটা <LessonLink id="m12-l09-sla-slo-sli" />-এ।
+
+## নিজে চালিয়ে দেখো
+
+প্রথমে চেনার অভ্যাস। প্রতিটা কথা functional, অস্পষ্ট non-functional, নাকি মাপা যায় এমন non-functional?
+
+<RequirementSorter />
+
+এবার দেখো সংখ্যা বদলালে design কী বদলায়। Availability 99% থেকে একধাপ করে বাড়াও।
+
+<TargetPlanner />
+
+যা দেখার কথা:
+
+- 99%-এ শুধু backup। মাসে 7.2 ঘণ্টা বন্ধ থাকার অনুমতি আছে।
+- 99.9%-এ দ্বিতীয় server আর load balancer যোগ হয়।
+- 99.95%-এ (মাসে 21.6 মিনিট) নিজে থেকে failover আর database-এর replica লাগে।
+- 99.99%-এ (মাসে 4.3 মিনিট) আলাদা data center-ও লাগে। একটা "9"-এর জন্য design কতটা বদলায়, দেখো।
+- Traffic 350-এর ওপরে নিলে কয়েকটা app server লাগে। Latency 100 ms-এ নিলে cache যোগ হয়।
+
+## হিসাব করে দেখি
+
+মালিক বলছেন "কখনো বন্ধ না"। তুমি সংখ্যা নিয়ে তাঁর সাথে বসলে। কোন availability-র জন্য টাকা খরচ করা লাভজনক?
+
+**যা জানি বা ধরে নিচ্ছি:**
+
+- দিনে 20টা order, গড়ে 2,500 টাকার।
+- Order আসে দিনের 12 ঘণ্টায় (সকাল 10টা থেকে রাত 10টা), সমানভাবে।
+- Downtime-এর পুরো সময়টা ব্যস্ত 12 ঘণ্টার মধ্যে পড়ে, আর বন্ধ থাকার সময়ের order পুরোপুরি হারায় (সবচেয়ে খারাপ অবস্থা ধরে)।
+- দ্বিতীয় server আর load balancer-এ মাসে বাড়তি 60 ডলার, 1 ডলার = 120 টাকা ধরে।
+
+<Calc
+  title="এক মিনিট বন্ধ থাকলে কত টাকার বিক্রি হারায়"
+  steps={[
+    { label: 'মাসে order', expression: '20 × 30', result: '600টা' },
+    { label: 'মাসে বিক্রি', expression: '600 × 2,500', result: '15,00,000 টাকা' },
+    { label: 'মাসে ব্যস্ত মিনিট', expression: '30 × 12 × 60', result: '21,600' },
+    { label: 'প্রতি ব্যস্ত মিনিটে বিক্রি', expression: '15,00,000 / 21,600', result: 'প্রায় 69.4 টাকা' },
+  ]}
+/>
+
+<Calc
+  title="কোন target-এ মাসে কত ক্ষতি"
+  steps={[
+    { label: '99%: মাসে কত মিনিট বন্ধ চলে', expression: '0.01 × 43,200', result: '432 মিনিট' },
+    { label: '99%: সবচেয়ে খারাপ ক্ষতি', expression: '432 × 69.4', result: 'প্রায় 30,000 টাকা' },
+    { label: '99.9%: কত মিনিট', expression: '0.001 × 43,200', result: '43.2 মিনিট' },
+    { label: '99.9%: ক্ষতি', expression: '43.2 × 69.4', result: 'প্রায় 3,000 টাকা' },
+    { label: '99% থেকে 99.9%-এ গেলে বাঁচে', expression: '30,000 − 3,000', result: '27,000 টাকা' },
+    { label: 'বাড়তি server-এর খরচ', expression: '60 × 120', result: '7,200 টাকা' },
+    { label: '99.99%-এ গেলে আরও বাঁচে', expression: '3,000 − 300', result: '2,700 টাকা' },
+  ]}
+/>
+
+**ফল:** 99% থেকে 99.9%-এ যাওয়া লাভজনক: 7,200 টাকা খরচ করে সর্বোচ্চ 27,000 টাকার ক্ষতি এড়ানো যায়। কিন্তু 99.99%-এর জন্য replica, failover আর আলাদা data center লাগবে, যার খরচ 7,200 টাকার অনেক বেশি। অথচ বাঁচবে মাত্র 2,700 টাকা। তাই এখন দোকানের জন্য ঠিক সংখ্যা **99.9%**।
+
+খেয়াল করো, এই হিসাব শুধু বিক্রি দেখছে। বারবার site বন্ধ পেলে customer-এর ভরসা যায়, সেটার দাম সংখ্যায় ধরা কঠিন। আর Eid-এর সন্ধ্যার এক মিনিট সাধারণ দিনের এক মিনিটের চেয়ে অনেক দামি। তাই অনেক team সাধারণ দিনের জন্য একটা target রাখে, আর sale-এর দিনের জন্য আলাদা কড়া নিয়ম (যেমন সেদিন কোনো deploy না)।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Requirement-কে সংখ্যা হিসেবে code-এ রাখা"
+  code={targetsCode}
+  output={targetsOutput}
+  python={targetsPython}
+>
+
+Target-গুলো এক জায়গায় লেখা থাকলে team-এর সবাই একই সংখ্যা দেখে। Load test, monitoring-এর alert আর dashboard এই একই সংখ্যা ব্যবহার করতে পারে।
+
+`downtimeBudgetMinutes` বলে দেয় মাসে কত মিনিট বন্ধ থাকার "বাজেট" আছে। বাজেট শেষের কাছে গেলে team ঝুঁকির কাজ (বড় deploy, database migration) পিছিয়ে দেয়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. একটা non-functional requirement পরীক্ষা করা: p95 latency"
+  code={latencyCode}
+  input={latencyInput}
+  output={latencyOutput}
+  python={latencyPython}
+>
+
+200টা request পাঠিয়ে প্রতিটার সময় মাপা হলো। Sort করার পর 95% জায়গার মানটাই p95: 200টার মধ্যে 190 নম্বর।
+
+Script-টা ব্যর্থ হলে exit code 1 দেয়। তাই CI-তে deploy-এর আগে চালালে ধীর হয়ে যাওয়া code production-এ যাওয়ার আগেই ধরা পড়ে।
+
+এখানে request একটার পর একটা যায়, তাই এটা শুধু "একা একজন user-এর" latency মাপে। অনেক user একসাথে এলে কী হয়, সেটা load testing-এর কাজ: <LessonLink id="m09-l11-load-testing" />।
+
+</CodeSample>
+
+<CodeSample
+  title="3. একটা functional requirement পরীক্ষা করা: stock-এর বেশি order না"
+  code={acceptanceCode}
+  input={acceptanceInput}
+  output={acceptanceOutput}
+  python={acceptancePython}
+>
+
+Functional requirement-এর পরীক্ষা হ্যাঁ বা না: order হলো (201), নাকি stock-এর অভাবে ফেরত গেল (409 Conflict)। প্রতিটা functional requirement-এর জন্য এমন অন্তত একটা test থাকলে কেউ ভুল করে নিয়ম ভাঙলে সাথে সাথে জানা যায়।
+
+খেয়াল করো, এই test একজন customer দিয়ে চলে। দুজন একসাথে শেষ পিসটা কিনলে কী হয়, সেটা আলাদা পরীক্ষা, আর সেখানেই আসল bug লুকায়। সেটা <LessonLink id="m09-l07-race-conditions" />-এ।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Availability target কত রাখবে"
+  rows={[
+    {
+      option: '99% (মাসে 7.2 ঘণ্টা)',
+      benefits: 'একটা server আর backup-এই চলে। খরচ সবচেয়ে কম, design সবচেয়ে কম জটিল।',
+      costs: 'Update বা নষ্ট হলে ঘণ্টাখানেক বন্ধ থাকা স্বাভাবিক। ব্যস্ত সময়ে পড়লে বিক্রি হারায়।',
+      chooseWhen: 'নতুন product, internal tool, বা বন্ধ থাকলে বড় ক্ষতি নেই।',
+    },
+    {
+      option: '99.9% (মাসে 43 মিনিট)',
+      benefits: 'বেশিরভাগ ব্যবসার জন্য যথেষ্ট। দুটো app server আর load balancer দিয়েই পাওয়া যায়।',
+      costs: 'দুই গুণের মতো server খরচ। App-কে stateless হতে হয়। Database তখনো একটা দুর্বল জায়গা।',
+      chooseWhen: 'Online দোকান, যেখানে বন্ধ থাকলে সরাসরি টাকা হারায়।',
+    },
+    {
+      option: '99.99% (মাসে 4.3 মিনিট)',
+      benefits: 'বছরে এক ঘণ্টারও কম বন্ধ। বড় payment বা banking-এর কাছাকাছি।',
+      costs: 'Database replica, নিজে থেকে failover, আলাদা data center, 24 ঘণ্টা কাউকে on-call রাখা। খরচ আর জটিলতা অনেক বেশি।',
+      chooseWhen: 'বন্ধ থাকলে প্রতি মিনিটে বড় ক্ষতি, আর সেটা সামলানোর মতো team আছে।',
+    },
+    {
+      option: 'অংশ ধরে আলাদা target',
+      benefits: 'কড়া নিয়ম শুধু checkout আর payment-এ। বাকি অংশ কম খরচে।',
+      costs: 'কোন অংশের কোন target, সেটা লিখে রাখা আর মাপা: একটু বাড়তি কাজ।',
+      chooseWhen: 'প্রায় সবসময়, যখন system-এ কয়েকটা আলাদা অংশ আছে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **নতুন feature-এর আগে:** একটা ছোট document: কী থাকবে, কী থাকবে না, আর 3-5টা সংখ্যা (latency, availability, load)। অনেক কোম্পানিতে একে design doc বা RFC বলে।
+- **Load test আর monitoring-এ:** Requirement-এর সংখ্যাই alert-এর সীমা হয়। "Checkout-এর p95 পাঁচ মিনিট ধরে 800 ms-এর বেশি হলে alert পাঠাও।"
+- **Cloud service বাছাইয়ে:** প্রতিটা managed service নিজের availability-র কথা দেয়। তোমার system-এর target তাদের চেয়ে কড়া হলে, শুধু সেই service দিয়ে পাওয়া যাবে না।
+- **Interview-তে:** প্রায় সব design প্রশ্ন শুরু হয় এখান থেকে। আগে functional (কী কী feature), তারপর non-functional (কত user, কত দ্রুত, কতটা consistent), তারপর design।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, কিন্তু ছোট আকারে। আধা পাতাই যথেষ্ট: 5-7টা functional requirement, যা থাকবে না তার তালিকা, আর 3টা সংখ্যা (চূড়ার traffic, latency, availability)। এতে পরের প্রতিটা সিদ্ধান্তের কারণ লেখা থাকে।
+
+## সাধারণ ভুল
+
+1. **শুধু feature-এর তালিকা বানানো।** Architecture ঠিক করে non-functional দাবি, feature না। একই feature 100 user-এর জন্য আর 10 লাখ user-এর জন্য একদম আলাদা design।
+2. **সংখ্যা ছাড়া non-functional requirement।** "দ্রুত", "scalable", "secure" দিয়ে কিছু পরীক্ষা করা যায় না। প্রতিটার জন্য "কত" জিজ্ঞেস করো।
+3. **গড় দিয়ে latency লেখা।** গড় 200 ms মানে হয়তো 10% customer 2 সেকেন্ড অপেক্ষা করছে। Percentile দিয়ে লেখো।
+4. **100% availability-র কথা দেওয়া।** এটা কেউ রাখতে পারে না। কথা দেওয়ার আগে হিসাব করো মাসে কত মিনিট মানে কোন সংখ্যা।
+5. **পুরো system-এর জন্য একটা কড়া সংখ্যা।** Admin panel-কে checkout-এর মতো করে বানালে খরচ বাড়ে, লাভ নেই।
+6. **যা থাকবে না, তা না লেখা।** তখন "এটাও তো ছোট্ট জিনিস" করে scope বাড়তেই থাকে।
+7. **Constraint আর assumption লুকিয়ে রাখা।** "Data দেশের ভেতরে রাখতে হবে" শেষ মুহূর্তে জানলে পুরো cloud-এর পরিকল্পনা বদলাতে হতে পারে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Functional requirement: system কী করবে, user কোন কাজ করতে পারবে। হ্যাঁ বা না দিয়ে পরীক্ষা করা যায়।',
+    'Non-functional requirement: কতটা ভালোভাবে করবে। Performance, availability, scalability, durability, consistency, security, maintainability, cost।',
+    'Non-functional সবসময় সংখ্যায়: কী মাপব, কোথায়, কত হলে ঠিক, কোন সময়ের জন্য। "দ্রুত" না, "95% request 300 ms-এর মধ্যে"।',
+    'Architecture ঠিক করে non-functional দাবি। 99.9% মানে মাসে 43.2 মিনিট, আর সেটাই বলে দেয় দ্বিতীয় server লাগবে।',
+    'দাবিগুলো টানাটানি করে, আর সব অংশের দাবি এক না। অংশ ধরে target আর অগ্রাধিকার লিখে রাখো।',
+    'যা থাকবে না, constraint আর assumption: এগুলোও requirement-এর অংশ।',
+  ]}
+/>
+
+## এরপর কী
+
+তুমি লিখেছ: "মাসে 43 মিনিটের বেশি বন্ধ না" আর "payment হওয়া order কখনো হারাবে না"। কিন্তু system বন্ধ হয় কেন? Disk নষ্ট হওয়া, code-এর bug, আর কারও ভুল command: এগুলো কি একই জিনিস? আর সব ভুল ঠেকানো সম্ভব না হলে, কোনটা ঘটলেও system চালু রাখা যায়?
+
+কোনো অংশে গোলমাল হওয়া আর পুরো system বসে যাওয়ার পার্থক্যই পরের lesson: <LessonLink id="m01-l03-reliability" />।

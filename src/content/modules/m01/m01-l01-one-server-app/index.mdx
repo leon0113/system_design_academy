@@ -1,0 +1,319 @@
+import { OneServerLab, RequestJourneyDiagram } from './diagrams';
+import { journeyCode, journeyOutput, resourcesCode, resourcesInput, resourcesOutput, serverCode, serverInput, serverOutput, serverPython, resourcesPython } from './code';
+
+## আজকের সমস্যা
+
+এই পুরো course-এ একটা app ধাপে ধাপে বড় হবে: একটা ছোট **e-commerce app**। Frontend React-এ, backend Node.js-এ, data একটা database-এ। ধরো দোকানের নাম "shop", বিক্রি হয় পাঞ্জাবি, শাড়ি আর জুতা।
+
+তোমার laptop-এ সব চলছে। `npm run dev` দিলে `localhost:3000`-এ দোকান খোলে, product দেখা যায়, cart কাজ করে।
+
+কিন্তু `localhost` মানে "এই computer-টাই"। তোমার বন্ধু তার phone থেকে এই ঠিকানায় গেলে নিজের phone-এই খুঁজবে, তোমার দোকান পাবে না। আর laptop বন্ধ করলে দোকানও বন্ধ।
+
+প্রথম 100 জন customer আসছে। প্রশ্ন দুটো:
+
+1. **App-টা কোথায় চলবে, যাতে যে কেউ যেকোনো সময় ঢুকতে পারে?**
+2. **Customer যখন ঠিকানা লিখে Enter চাপে, তখন ঠিক কী কী ঘটে?**
+
+দ্বিতীয় প্রশ্নটা ছোট মনে হলেও পুরো system design এর ওপর দাঁড়িয়ে। কোথায় দেরি হয়, কোথায় ভাঙে, কোথায় নতুন জিনিস বসাতে হয়, সব এই পথের কোনো না কোনো জায়গায়।
+
+## এক লাইনে উত্তর
+
+Internet-এ সবসময় চালু থাকে এমন একটা machine ভাড়া নাও, আর তাতে সব চালাও: Node.js app, database, ছবির file। Customer নাম লেখে, DNS সেই নামকে machine-এর ঠিকানায় বদলায়, browser সেই ঠিকানায় HTTP request পাঠায়, আর server উত্তর পাঠায় (HTML বা JSON)।
+
+## সহজ উদাহরণ
+
+ধরো একটা বাসায় চালানো ছোট দোকান। একজনই মানুষ: সে phone ধরে order নেয়, রান্নাঘরে মাল গোছায়, আলমারিতে খাতা রাখে, আর ছবি তোলা catalogue-ও সেই আলমারিতেই।
+
+- Customer দোকানের নাম জানে, কিন্তু বাসার ঠিকানা জানে না। তাই সে আগে কোনো phonebook-এ নাম খুঁজে ঠিকানা বের করে। **এটাই DNS।**
+- সে ঠিকানায় গিয়ে বলে "লাল পাঞ্জাবিটা দেখাও"। **এটা request।**
+- দোকানদার আলমারির খাতা দেখে জিনিস বের করে দেয়। **খাতা হলো database, দোকানদার হলো app, আর দেওয়া জিনিসটা response।**
+
+সব এক বাসায়, এক মানুষের হাতে। শুরুতে এতে খরচ কম আর ঝামেলাও কম। কিন্তু সেই মানুষ অসুস্থ হলে, বা বাসায় বিদ্যুৎ গেলে, পুরো দোকান বন্ধ। আর হিসাবের খাতা মিলাতে বসলে সে তখন customer সামলাতে পারে না।
+
+**এই তুলনা কোথায় মেলে না:** মানুষ একসাথে দু-একজন customer সামলায়, server একসাথে শত শত request সামলায়। আর phonebook-এ ঠিকানা একবার দেখলে মানুষ মনে রাখে, কিন্তু DNS-এর উত্তর নির্দিষ্ট সময় পর বাতিল হয়ে যায়, তখন আবার জিজ্ঞেস করতে হয়।
+
+## ধাপে ধাপে
+
+### 1. Server আসলে কী
+
+<Term name="Server">যে computer সবসময় চালু থেকে user-এর request নিয়ে উত্তর পাঠায়</Term>। এর ভেতরে তোমার laptop-এর মতোই CPU, RAM আর disk আছে। পার্থক্য তিনটা:
+
+- এটা 24 ঘণ্টা চালু থাকে, data center-এ, নিয়মিত বিদ্যুৎ আর ঠান্ডা ঘরে।
+- এর একটা public ঠিকানা আছে, তাই internet-এর যেকোনো জায়গা থেকে এর কাছে পৌঁছানো যায়।
+- সাধারণত এতে screen বা keyboard থাকে না। তুমি দূর থেকে terminal দিয়ে (SSH) এতে কাজ করো।
+
+শুরুতে কেউ নিজে machine কেনে না। Cloud company থেকে একটা ছোট virtual machine ভাড়া নেয়, যাকে VPS-ও বলে। এই lesson-এ আমাদের machine: 2 vCPU, 4 GB RAM, 50 GB disk।
+
+যে program server-এর কাছে কিছু চায়, তাকে বলে <Term name="Client">যে program server-এর কাছে request পাঠায়, যেমন browser বা mobile app</Term>। Client চায়, server দেয়। পুরো web এই দুই ভূমিকায় চলে।
+
+### 2. একটা request-এর যাত্রা
+
+Customer browser-এ লিখল `shop.example.com` আর Enter চাপল। এরপর চারটা ধাপ:
+
+**ধাপ 1: নাম থেকে ঠিকানা।** Network-এ machine খুঁজে পেতে নাম না, সংখ্যা লাগে। সেই সংখ্যার নাম <Term name="IP Address">Internet-এ একটা machine-এর সংখ্যা দিয়ে লেখা ঠিকানা, যেমন 203.0.113.10</Term>। নাম থেকে IP বের করার কাজ করে <Term name="DNS">যে ব্যবস্থা domain নাম (যেমন shop.example.com) থেকে server-এর IP address বের করে দেয়</Term>। Browser জিজ্ঞেস করে, DNS উত্তর দেয় `203.0.113.10`।
+
+DNS সাধারণত তোমার server-এ চলে না। যে কোম্পানি থেকে domain কিনেছ, তারা বা আলাদা কোনো DNS provider এটা চালায়। মানে তোমার দোকানের প্রথম ধাপটাই অন্যের হাতে। DNS ভেতরে কীভাবে কাজ করে, তা <LessonLink id="m02-l02-dns" />-এ আছে।
+
+**ধাপ 2: Request পাঠানো।** এবার browser সেই IP-তে একটা <Term name="Request">Browser বা app থেকে server-এর কাছে পাঠানো একটা চাওয়া, যেমন "এই product-টার তথ্য দাও"</Term> পাঠায়। কোন ভাষায় চাইবে, আর উত্তর কেমন আসবে, তার নিয়মের নাম <Term name="HTTP">Browser বা app আর server-এর মধ্যে request আর response পাঠানোর নিয়ম</Term>। একটা HTTP request-এ থাকে কী করতে চাও (method, যেমন `GET` মানে "দাও", `POST` মানে "এটা নাও") আর কোন জিনিস (path, যেমন `/api/products/42`)।
+
+**ধাপ 3: Server কাজ করে।** Node.js app request পড়ে। Product-এর data দরকার, তাই database-কে জিজ্ঞেস করে। Database উত্তর দেয়, app সেটা দিয়ে উত্তর সাজায়।
+
+**ধাপ 4: উত্তর ফেরা।** Server পাঠায় <Term name="Response">Request-এর উত্তরে server যা ফেরত পাঠায়</Term>। এতে থাকে একটা status code (`200` মানে ঠিক আছে, `404` মানে পাওয়া যায়নি, `500` মানে server-এ গোলমাল) আর আসল data।
+
+### 3. HTML না JSON: দুই ধরনের client
+
+তোমার দোকানে traffic আসে দুই জায়গা থেকে।
+
+**Web (React app):** প্রথম request-এ server পাঠায় React-এর build করা HTML, JavaScript আর CSS। Page-এর কাঠামো দাঁড়ায়, কিন্তু product-এর তালিকা তখনো নেই। এরপর React app নিজে আলাদা request পাঠায়, যেমন `GET /api/products?page=1`, আর data পায়।
+
+**Mobile app:** এর screen আগে থেকেই app-এর ভেতরে বানানো। তাই সে HTML চায় না, শুধু data চায়। একই `GET /api/products?page=1`।
+
+দুই ক্ষেত্রেই data আসে <Term name="JSON">Key আর value দিয়ে data লেখার একটা text format; API সাধারণত এতেই উত্তর দেয়</Term> হিসেবে:
+
+```json
+{ "_id": "665f1c2e9b1e4a3d2c8b4567", "name": "Panjabi, cotton", "priceBdt": 1850, "stock": 12 }
+```
+
+Server-এর যে অংশ এই data-র request নেয়, সেটা তোমার <Term name="API">একটা program-এর কাছে কী চাওয়া যায় আর কীভাবে, তার নির্দিষ্ট দরজা; web-এ সাধারণত URL দিয়ে</Term>। ভালো design-এ web আর mobile একই API ব্যবহার করে। Business-এর নিয়ম (দাম, stock, discount) একবারই লেখা থাকে, server-এ। API কীভাবে ভালো করে বানাতে হয়, তা M03-এ: <LessonLink id="m03-l01-rest-api" />।
+
+### 4. Machine-এর ভেতরে কী কী চলে
+
+আমাদের এক server-এ এখন চলছে:
+
+- **Node.js app** (Express): API, আর React-এর build করা file পাঠানো।
+- <Term name="Database">যে software data disk-এ গুছিয়ে রাখে, যাতে পরে খুঁজে পাওয়া যায় আর restart-এও না হারায়</Term>, যেমন MongoDB বা PostgreSQL। App তার সাথে `localhost`-এ কথা বলে, কারণ দুজন একই machine-এ।
+- **Disk-এর file:** product-এর ছবি আর log।
+
+প্রায় সব data-নির্ভর app কয়েকটা চেনা অংশ দিয়ে তৈরি। তোমার দোকানও তাই, শুধু এখন সব একটা machine-এ:
+
+| অংশ | কী করে | তোমার দোকানে |
+|---|---|---|
+| Database | Data রাখে, পরে খুঁজে দেয় | Product, user, order |
+| <Term name="Cache">দামি কাজের ফল কাছে জমিয়ে রাখা, যাতে পরের বার আবার না করতে হয়</Term> | বারবার লাগে এমন উত্তর জমিয়ে রাখে | "সবচেয়ে বেশি বিক্রি" তালিকা, যেটা প্রতি request-এ হিসাব করা দামি |
+| <Term name="Search Index">Keyword দিয়ে খোঁজা বা নানা filter দ্রুত করার জন্য আগে থেকে সাজানো data</Term> | শব্দ বা filter দিয়ে খোঁজা দ্রুত করে | "লাল cotton পাঞ্জাবি, 2,000 টাকার নিচে" |
+| <Term name="Message Queue">এক process আরেক process-এর জন্য কাজের বার্তা রেখে যায়, অন্যজন পরে সময়মতো সেটা করে</Term> | ধীর কাজ পরে করার জন্য সরিয়ে রাখে | Order-এর পর email বা SMS পাঠানো |
+| <Term name="Batch Processing">জমে থাকা অনেক data একসাথে, নির্দিষ্ট সময় পরপর প্রক্রিয়া করা</Term> | অনেক data একসাথে হিসাব করে | মাস শেষে sales report |
+
+শুরুতে এর বেশিরভাগ আলাদা জিনিস হিসেবে থাকে না। Cache হয়তো Node-এর memory-তে একটা `Map`, search হয়তো database-এর একটা query, email হয়তো order-এর request-এর ভেতরেই পাঠানো। ঠিক আছে। Traffic বাড়লে এগুলো একে একে আলাদা হবে, আর প্রতিটার জন্য পুরো module আছে: cache M06-এ, queue M07-এ, search আর batch M13-এ।
+
+দুটো কথা এখনই মনে রাখার মতো:
+
+- **ভাগগুলো সবসময় পরিষ্কার না।** যেমন Redis cache হিসেবেও চলে, queue হিসেবেও। Kafka queue-র মতো কাজ করে, কিন্তু database-এর মতো data অনেকদিন ধরে রাখে। তাই নাম দেখে না, কাজ দেখে বেছে নিতে হয়।
+- **জোড়া লাগানোর দায়িত্ব তোমার code-এর।** Database-এ একটা product-এর দাম বদলালে cache-এ পুরনো দাম আর search-এ পুরনো দাম থেকে যেতে পারে। কোনো tool নিজে থেকে এগুলো মেলাবে না, তোমার app-কে মেলাতে হবে। কয়েকটা অংশ জুড়ে যে মুহূর্তে তুমি একটা system বানালে, সেই মুহূর্ত থেকে তুমি শুধু app developer না, system designer-ও।
+
+### 5. শুরুতে একটা server কেন ঠিক
+
+100 জন customer-এর জন্য একটা machine যথেষ্টর চেয়েও বেশি (নিচে হিসাব আছে)। আর এর সুবিধাগুলো আসল:
+
+- **খরচ কম।** একটা ছোট machine-এর ভাড়া।
+- **Deploy করা কম ঝামেলার।** Code copy করো, process restart করো।
+- **অংশগুলোর মাঝে network নেই।** App আর database একই machine-এ, তাই query যেতে-আসতে প্রায় সময়ই লাগে না।
+- **Bug খোঁজা কম কঠিন।** একটা machine, এক জায়গায় log।
+
+নতুন product-এ সবচেয়ে বড় ঝুঁকি হলো কেউ ব্যবহারই না করা। তাই শুরুতে দশটা machine সাজানোর চেয়ে দ্রুত বানিয়ে customer-এর হাতে দেওয়া বেশি জরুরি।
+
+### 6. কোথায় ভাঙে
+
+এক machine-এ সব রাখার দামও আছে। প্রতিটাই পরের কোনো lesson-এর শুরু:
+
+1. **সবাই একই CPU, RAM আর disk ভাগ করে।** মাস শেষে ভারী report query চললে database CPU খায়, আর একই সময়ে customer-এর page ধীর হয়ে যায়। নিচের simulation-এ নিজে দেখবে।
+2. **Disk ভরলে সব থামে।** Log বা ছবি জমে disk ভরে গেলে database-ও আর লিখতে পারে না। তখন order নেওয়া বন্ধ, যদিও আসল সমস্যা ছিল log file।
+3. **Machine বন্ধ মানে সব বন্ধ।** এটা একটা <Term name="Single Point of Failure">যে একটা অংশ বন্ধ হলে পুরো system বন্ধ হয়ে যায়</Term>। বিদ্যুৎ, hardware, বা শুধু OS update-এর restart: দোকান বন্ধ। পুরো lesson: <LessonLink id="m01-l13-single-point-of-failure" />।
+4. **Backup একই disk-এ রাখলে backup না।** Disk নষ্ট হলে data আর backup দুটোই যায়। Backup অন্য জায়গায় রাখতে হয় (<LessonLink id="m12-l07-backup-disaster-recovery" />)।
+5. **App আর database আলাদা করে বাড়ানো যায় না।** Database-এর বেশি RAM লাগলে পুরো machine বদলাতে হয়। প্রথম সমাধান: database-কে আলাদা machine-এ নেওয়া, <LessonLink id="m01-l10-separate-database" />।
+
+## নিজে চালিয়ে দেখো
+
+নিচের diagram-এ Play চাপো। একটা request DNS থেকে server, database আর ছবি পর্যন্ত কীভাবে যায়, ধাপে ধাপে দেখবে। Dashed box-টা একটা machine: তার ভেতরের সবকিছু একসাথে চলে, একসাথে বন্ধ হয়। যেকোনো component-এ চাপ দিলে দেখবে সে কী করে, কেন আছে, আর বন্ধ হলে কী হয়।
+
+<RequestJourneyDiagram />
+
+এবার machine-এর ভেতরে তাকাও। User 100 থেকে শুরু করো। তারপর ধীরে ধীরে 3,000-এ নাও। এবার report চালু করো। শেষে server বন্ধ করো।
+
+<OneServerLab />
+
+যা দেখার কথা:
+
+- 100 জন online user-এ CPU প্রায় খালি: প্রতি সেকেন্ডে 10টা request, Node.js-এর core-এর মাত্র 2%।
+- Report ছাড়া 3,000 জনে Node.js-এর core 60% ভরা, machine-এর CPU 45%। অবস্থা ঠিক আছে।
+- একই 3,000 জনে report চালু করলে পুরো machine-এর CPU 85% ভরে যায়। Customer একজনও বাড়েনি, শুধু একটা ভারী query।
+- Report ছাড়া সীমা 5,000 জন: তখন machine-এ CPU বাকি থাকে, কিন্তু Node.js-এর একটা core ভরে যায়। Report সহ সীমা নেমে আসে 4,000-এ।
+- Server বন্ধ করলে website, API, database, ছবি সব একসাথে বন্ধ।
+
+## হিসাব করে দেখি
+
+100 জন customer-এর জন্য এই machine কি যথেষ্ট? হিসাব করি। সংখ্যাগুলো ধরে নেওয়া, কিন্তু পদ্ধতিটা বাস্তবেরটাই। পুরো পদ্ধতি পরে <LessonLink id="m01-l09-back-of-envelope" />-এ শিখবে।
+
+**যা ধরে নিচ্ছি:**
+
+- দিনে 100 জন customer আসে, প্রত্যেকে গড়ে 15টা page দেখে।
+- প্রতিটা page-এ 4টা API request (product list, cart, user, recommendation)।
+- দিনের 60% traffic আসে সন্ধ্যার 3 ঘণ্টায় (রাত 8টা থেকে 11টা)।
+- Node.js app প্রতি সেকেন্ডে 500টা request নিতে পারে (উপরের simulation-এর সীমা)।
+
+<Calc
+  title="Request: CPU কি কুলাবে"
+  steps={[
+    { label: 'দিনে মোট request', expression: '100 × 15 × 4', result: '6,000' },
+    { label: 'দিনে কত সেকেন্ড', expression: '24 × 60 × 60', result: '86,400' },
+    { label: 'গড়ে প্রতি সেকেন্ডে', expression: '6,000 / 86,400', result: '0.07 req/s' },
+    { label: 'সন্ধ্যার 3 ঘণ্টায় কত request', expression: '6,000 × 0.6', result: '3,600' },
+    { label: '3 ঘণ্টায় কত সেকেন্ড', expression: '3 × 3,600', result: '10,800' },
+    { label: 'ব্যস্ত সময়ে প্রতি সেকেন্ডে', expression: '3,600 / 10,800', result: '0.33 req/s' },
+    { label: 'হঠাৎ 10 গুণ ভিড় হলেও', expression: '0.33 × 10', result: '3.3 req/s' },
+    { label: 'Capacity-র কত ভাগ', expression: '3.3 / 500', result: '0.7%' },
+  ]}
+/>
+
+<Calc
+  title="Disk: এক বছরে কত জায়গা লাগবে"
+  steps={[
+    { label: 'Product-এর data (500টা, প্রতিটা 2 KB)', expression: '500 × 2 KB', result: '1 MB' },
+    { label: 'ছবি (প্রতি product-এ 4টা, প্রতিটা 200 KB)', expression: '500 × 4 × 200 KB', result: '400 MB' },
+    { label: 'Order (দিনে 20টা, প্রতিটা 3 KB, এক বছর)', expression: '20 × 365 × 3 KB', result: '21.9 MB' },
+    { label: 'Log (প্রতি request-এ 300 byte)', expression: '6,000 × 300 B', result: '1.8 MB দিনে' },
+    { label: 'Log, এক বছরে', expression: '1.8 MB × 365', result: '657 MB' },
+    { label: 'মোট', expression: '1 + 400 + 21.9 + 657 MB', result: 'প্রায় 1.08 GB' },
+    { label: '50 GB disk-এর কত ভাগ', expression: '1.08 / 50', result: 'প্রায় 2%' },
+  ]}
+/>
+
+**ফল:** 100 জন customer-এর জন্য এই machine প্রায় খালি বসে থাকবে। তাই এখনই আর কিছু যোগ করার দরকার নেই।
+
+দুটো জিনিস খেয়াল করো। প্রথমত, এক বছরে সবচেয়ে বেশি জায়গা খায় log, order না। Log পুরনো হলে মুছে ফেলার নিয়ম (log rotation) না রাখলে কয়েক বছরে এটাই disk ভরাবে। দ্বিতীয়ত, CPU-র হিসাবে বিপদ দেখা দেবে customer বাড়লে না, বরং report-এর মতো একটা ভারী কাজ ভুল সময়ে চালালে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. এক process-এ পুরো দোকান: API, ছবি আর React app"
+  code={serverCode}
+  python={serverPython}
+  input={serverInput}
+  output={serverOutput}
+>
+
+একটা Express process তিনটা কাজ করছে: `/api/...` path-এ JSON দেয়, `/images/...` path-এ disk থেকে ছবি দেয়, আর বাকি সব path-এ React-এর `index.html` দেয়।
+
+Database-এর ঠিকানা `127.0.0.1`, মানে "এই machine-টাই"। পরে database আলাদা machine-এ গেলে শুধু `MONGO_URL` বদলাতে হবে, code না। এজন্যই ঠিকানাটা environment variable থেকে পড়া হচ্ছে।
+
+`projection` দিয়ে শুধু দরকারি তিনটা field আনা হচ্ছে। এতে database কম পড়ে, network-এ কম data যায়, আর ভুল করে গোপন field client-এর কাছে যায় না।
+
+শেষের `app.use(...)` না থাকলে কেউ `/products/42` page-এ reload দিলে 404 পেত, কারণ disk-এ এই নামে কোনো file নেই। ওই page React Router নিজে browser-এ বানায়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Request-এর যাত্রা terminal থেকে দেখা"
+  lang="bash"
+  code={journeyCode}
+  output={journeyOutput}
+>
+
+প্রথম লাইনের উত্তর DNS থেকে: নামটা কোন IP-তে যায়। Windows-এ `dig` না থাকলে `nslookup shop.example.com` চালাও।
+
+`curl -i` পুরো response দেখায়। প্রথম লাইনে HTTP version আর status `200 OK`। তারপর header: `Content-Type` বলছে body JSON, `Content-Length` বলছে body 86 byte। একটা ফাঁকা লাইনের পর আসল body।
+
+`X-Powered-By: Express` header attacker-কে জানিয়ে দেয় তুমি কী ব্যবহার করছ। Production-এ সাধারণত `app.disable('x-powered-by')` দিয়ে এটা বন্ধ রাখা হয়।
+
+আসল দোকানে ঠিকানা হবে `https://`, মানে পথে সব কথা encrypt করা। HTTPS, HTTP/2 আর HTTP/3 আসবে M02-এ।
+
+</CodeSample>
+
+<CodeSample
+  title="3. কোন resource ফুরাচ্ছে, server-এ দেখা"
+  code={resourcesCode}
+  python={resourcesPython}
+  input={resourcesInput}
+  output={resourcesOutput}
+>
+
+Site ধীর হলে প্রথম প্রশ্ন: CPU, RAM না disk, কোনটা ফুরাচ্ছে? এই script তিনটাই একবারে দেখায়।
+
+**Load average** মানে মোটামুটি গত এক মিনিটে গড়ে কতগুলো process CPU-র জন্য অপেক্ষা করছিল বা চলছিল। এটা core-এর সংখ্যার কাছে গেলে CPU পুরো ব্যস্ত। এখানে 2 core-এ 0.14, মানে প্রায় খালি।
+
+Linux-এ `freemem()` disk cache-কে "ব্যবহৃত" ধরে, তাই RAM আসলের চেয়ে বেশি ভরা দেখাতে পারে। বাস্তবে `htop` আর `df -h` দিয়েও একই জিনিস দেখা যায়। পরে metrics আর alert দিয়ে এটা নিজে থেকে নজরে রাখা শিখবে (<LessonLink id="m15-l05-logs-metrics-traces" />)।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="শুরুতে app কোথায় চালাবে"
+  rows={[
+    {
+      option: 'একটা server-এ সব (এই lesson)',
+      benefits: 'খরচ সবচেয়ে কম। Deploy আর debug এক জায়গায়। App আর database-এর মধ্যে network-এর দেরি নেই। কী চলছে পুরোটা নিজের চোখে দেখা যায়।',
+      costs: 'App আর database একই CPU, RAM আর disk-এর জন্য কাড়াকাড়ি করে। Machine বন্ধ হলে সব বন্ধ। Backup, security update, disk পরিষ্কার সব নিজের দায়িত্ব।',
+      chooseWhen: 'নতুন product, কয়েকশো থেকে কয়েক হাজার user, আর কিছুক্ষণ বন্ধ থাকলে বড় ক্ষতি নেই।',
+    },
+    {
+      option: 'Managed platform (code দাও, তারা চালায়)',
+      benefits: 'Server, OS update, HTTPS certificate নিয়ে ভাবতে হয় না। Database-ও প্রায়ই managed পাওয়া যায়, backup সহ।',
+      costs: 'একই ক্ষমতার জন্য সাধারণত বেশি দাম। ভেতরে কী হচ্ছে কম দেখা যায়। Platform-এর নিয়মে বাঁধা।',
+      chooseWhen: 'Server চালানোর সময় বা দক্ষতা কম, আর দ্রুত launch করা বেশি জরুরি।',
+    },
+    {
+      option: 'শুরু থেকেই app আর database আলাদা machine-এ',
+      benefits: 'দুটো আলাদা করে বড় করা যায়। Report-এর মতো ভারী query app-এর CPU খায় না।',
+      costs: 'দুটো machine-এর খরচ আর দেখাশোনা। প্রতিটা query এখন network দিয়ে যায়।',
+      chooseWhen: 'Database ভারী কাজ করে, বা আগেই জানো traffic দ্রুত বাড়বে।',
+    },
+    {
+      option: 'প্রথম দিন থেকেই অনেক server',
+      benefits: 'একটা machine বন্ধ হলেও চলে। বড় traffic-এর জন্য তৈরি।',
+      costs: 'Load balancer, stateless app, অনেক machine-এ deploy: এখনই দরকার নেই এমন জটিলতা আর খরচ।',
+      chooseWhen: 'প্রায় কখনো না, যদি না শুরু থেকেই বড় traffic বা কড়া uptime-এর দাবি থাকে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **প্রায় সব নতুন product এভাবেই শুরু হয়।** একটা VPS, তাতে Node.js আর database, সামনে Nginx (Nginx কী করে, তা M02-এ)। অনেক side project আর ছোট ব্যবসা বছরের পর বছর এভাবেই চলে।
+- **Node.js-এ:** Process চালু রাখে PM2 বা systemd। Crash করলে আবার চালু করে, server restart হলে নিজে থেকে শুরু করে।
+- **MongoDB আর PostgreSQL একই machine-এ:** Database নিজের data দ্রুত দিতে যত বেশি পারে RAM ব্যবহার করে। তাই একই machine-এ app-এর জন্য কতটা RAM থাকল, তা খেয়াল রাখতে হয়।
+- **Office-এর ভেতরের tool, admin panel, internal dashboard:** কয়েকজন ব্যবহার করে, এক server-ই যথেষ্ট।
+
+**তোমার ছোট app-এ কি এখনই এর বেশি লাগবে?** না। কিন্তু তিনটা অভ্যাস এখনই রাখো:
+
+1. Database-এর ঠিকানা, password সব environment variable-এ রাখো, code-এ না। পরে database সরাতে শুধু config বদলাবে।
+2. Backup অন্য জায়গায় রাখো, একই disk-এ না।
+3. Log rotation চালু রাখো, যাতে log disk না ভরায়।
+
+## সাধারণ ভুল
+
+1. **`localhost` দিয়ে অন্যকে দেখানোর চেষ্টা।** `localhost` সবসময় "যে computer-এ আছি সেটাই"। অন্যের phone-এ এটা তোমার laptop খোঁজে না।
+2. **Database-কে internet-এ খোলা রাখা।** Database একই machine-এ থাকলে সে শুধু `127.0.0.1`-এ শুনবে। সব ঠিকানায় খোলা রাখলে বাইরের যে কেউ তোমার data-র দরজায় টোকা দিতে পারে।
+3. **Backup একই disk-এ।** Disk নষ্ট হলে data আর backup একসাথে যায়।
+4. **Log আর upload-এর কথা ভুলে যাওয়া।** একদিন disk 100% হয়, database লেখা বন্ধ করে, আর order নেওয়া থেমে যায়।
+5. **ব্যস্ত সময়ে ভারী কাজ চালানো।** সন্ধ্যার ভিড়ে মাসের report বা পুরো database-এর export চালালে customer-এর page ধীর হয়। এমন কাজ রাতে চালাও।
+6. **Process crash করলে আবার চালু হওয়ার ব্যবস্থা না রাখা।** শুধু `node server.js` দিয়ে চালালে একটা crash-এ দোকান সকাল পর্যন্ত বন্ধ। PM2 বা systemd ব্যবহার করো।
+7. **শুরুতেই অনেক server আর জটিল design।** 100 জন customer-এর জন্য দশটা machine মানে খরচ আর ঝামেলা, কিন্তু কোনো লাভ নেই।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'শুরুতে একটা server-এ সব চলে: Node.js app, database আর file। কয়েকশো থেকে কয়েক হাজার user-এর জন্য এটাই যুক্তিসঙ্গত।',
+    'Request-এর যাত্রা: নাম → DNS → IP address → HTTP request → app → database → response (HTML বা JSON)।',
+    'Web আর mobile একই API ব্যবহার করে। Web প্রথমে HTML আর JavaScript নেয়, তারপর JSON। Mobile শুধু JSON নেয়।',
+    'App বানানো হয় চেনা অংশ দিয়ে: database, cache, search index, queue, batch processing। এগুলোর মধ্যে data মেলানোর দায়িত্ব তোমার code-এর।',
+    'এক machine-এ সবাই একই CPU, RAM আর disk ভাগ করে। একটা ভারী কাজ সবাইকে ধীর করে, আর machine বন্ধ হলে সব বন্ধ।',
+  ]}
+/>
+
+## এরপর কী
+
+দোকান চালু হয়েছে, customer আসছে। এবার দোকানের মালিক এসে বললেন: "Site যেন কখনো বন্ধ না হয়, আর খুব দ্রুত চলে। আর সামনের মাসে bKash দিয়ে payment চাই।"
+
+তিনটা দাবি, কিন্তু একই রকম না। "bKash দিয়ে payment" হলো app কী করবে। "কখনো বন্ধ না হয়" আর "খুব দ্রুত" হলো app কতটা ভালোভাবে করবে। আর "কখনো না" বা "খুব দ্রুত" দিয়ে design করা যায় না: কত মিনিট বন্ধ থাকা চলবে? কত millisecond-কে দ্রুত বলবে?
+
+Server বাড়ানো বা কিছু বদলানোর আগে এই দাবিগুলো সংখ্যায় লেখা দরকার। সেটাই পরের lesson: <LessonLink id="m01-l02-requirements" />।

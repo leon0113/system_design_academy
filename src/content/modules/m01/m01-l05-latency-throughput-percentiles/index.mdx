@@ -1,0 +1,392 @@
+import { PercentileLab, QueueLab, ResponseTimeDiagram, TailLab } from './diagrams';
+import { histogramCode, histogramInput, histogramOutput, histogramPython, loadTestCode, loadTestInput, loadTestOutput, loadTestPython, timingCode, timingInput, timingOutput, timingPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ তুমি load-কে সংখ্যায় বলতে শিখেছ: peak req/s, read:write ratio, fan-out। এবার উল্টো দিক। Load বাড়লে system-এর কী হয়, সেটা কোন সংখ্যায় বলবে?
+
+Eid-এর রাতের পর তোমার monitoring dashboard বলছে: "গড় response time 300 ms।" শুনতে ভালো। কিন্তু support-এ 40টা অভিযোগ: "Checkout চাপলে 3-4 সেকেন্ড কিছুই হয় না।" Server-এর log আবার বলছে প্রতিটা request 30 ms-এ শেষ।
+
+তিনটা সংখ্যা, তিন রকম গল্প। কোনটা সত্যি?
+
+প্রশ্ন: **System কতটা দ্রুত, এটা কোন সংখ্যা দিয়ে বললে customer-এর আসল অভিজ্ঞতা ধরা পড়ে?**
+
+## এক লাইনে উত্তর
+
+Response time একটা সংখ্যা না, অনেকগুলো মানের একটা ছড়ানো বণ্টন। তাই গড় না বলে percentile বলো: p50 সাধারণ customer-এর অভিজ্ঞতা, p95 আর p99 সবচেয়ে ধীর কয়েকজনের। আর throughput (প্রতি সেকেন্ডে কত কাজ শেষ) বাড়তে বাড়তে capacity-র কাছে গেলে অপেক্ষা খুব দ্রুত বাড়ে।
+
+## সহজ উদাহরণ
+
+একটা ব্যাংকের কাউন্টারের কথা ভাবো। একজন কর্মী, প্রতিজন customer-এর কাজে গড়ে 2 মিনিট লাগে।
+
+- সকাল 10টায় দুয়েকজন আসে। প্রত্যেকে এসেই কাজ পায়, 2 মিনিটে বের হয়।
+- দুপুর 1টায় প্রায় প্রতি 2 মিনিটে একজন আসে। কাজ এখনো 2 মিনিটেরই। কিন্তু কয়েকজন একসাথে এসে পড়লে লাইন হয়, আর কেউ কেউ 20 মিনিট দাঁড়িয়ে থাকে।
+- লাইনের সামনে একজন এসেছেন 30টা চেক জমা দিতে। তার পেছনের সবাই, যাদের কাজ 1 মিনিটের, তারাও আটকে।
+
+ব্যাংক যদি বলে "গড়ে 6 মিনিট লাগে", যে মানুষটা 20 মিনিট দাঁড়িয়েছিলেন তিনি এটা মানবেন না।
+
+**এই তুলনা কোথায় মেলে না:** কাউন্টারে customer চাইলে লাইন দেখে চলে যেতে পারে। Software-এ request লাইনে বসে থাকে যতক্ষণ না timeout হয়, আর ততক্ষণ memory আর connection ধরে রাখে। আবার server একসাথে কয়েকটা কাজ করতে পারে (CPU core অনুযায়ী), তাই এক কাউন্টারের চেয়ে ছবিটা জটিল। মূল কথা একই থাকে: ব্যস্ততা বাড়লে অপেক্ষা বাড়ে, আর গড় সবার অভিজ্ঞতা বলে না।
+
+## ধাপে ধাপে
+
+### দুটো প্রশ্ন
+
+Load মাপা হয়ে গেলে performance নিয়ে দুটো প্রশ্ন করা যায়:
+
+1. Load parameter বাড়ালাম, কিন্তু machine (CPU, RAM, network) একই রাখলাম। Performance কতটা খারাপ হয়?
+2. Load parameter বাড়ালাম। Performance আগের মতো রাখতে machine কতটা বাড়াতে হবে?
+
+দুটো প্রশ্নের উত্তরেই performance-এর একটা সংখ্যা লাগে। দুই ধরনের system-এ দুই রকম সংখ্যা জরুরি।
+
+### Throughput
+
+<Term name="Throughput">System প্রতি সেকেন্ডে কতগুলো কাজ শেষ করতে পারে।</Term> যেমন "সেকেন্ডে 200টা request" বা "ঘণ্টায় 50 লাখ order-এর report"।
+
+Batch কাজে (রাতের report, সব ছবি resize করা) throughput-ই আসল প্রশ্ন: পুরো কাজ কত সময়ে শেষ। কেউ বসে একটা record-এর জন্য অপেক্ষা করছে না।
+
+একটা Node.js process-এর throughput আন্দাজ করা যায়। একটা request-এ যদি 20 ms CPU লাগে, একটা core সেকেন্ডে সর্বোচ্চ 1,000 / 20 = 50টা request শেষ করতে পারে। এর বেশি এলে লাইন বাড়বে।
+
+একটা দরকারি সম্পর্ক মনে রাখো: **একসাথে চলতে থাকা request = throughput × response time।** সেকেন্ডে 200টা request আসে, প্রতিটা 0.25 সেকেন্ড থাকে, তাহলে যেকোনো মুহূর্তে প্রায় 50টা request ভেতরে। এই সম্পর্কের নাম Little's Law। এটা দিয়ে বোঝা যায় কতগুলো connection বা worker লাগবে।
+
+### Latency
+
+Online system-এ, যেখানে মানুষ উত্তরের জন্য অপেক্ষা করে, সবচেয়ে জরুরি হলো সময়।
+
+<Term name="Latency">একটা request পাঠানো থেকে উত্তর পাওয়া পর্যন্ত কত সময় লাগল।</Term> একে response time-ও বলে। এই course-এ দুটো শব্দ একই অর্থে চলবে, কারণ কাজের জায়গায় সাধারণত তাই চলে।
+
+তবে জেনে রাখো, কিছু বই আর কিছু team "latency" শব্দটা আরও সরু অর্থে ব্যবহার করে: শুধু request যতক্ষণ লাইনে অপেক্ষা করছে, কাজ শুরু হয়নি, সেই সময়টা। আলোচনায় ভুল বোঝাবুঝি এড়াতে বলে নাও কোনটা মাপছ।
+
+### একটা request-এর সময় কোথায় যায়
+
+Customer-এর দিক থেকে দেখা response time চারটা অংশের যোগফল:
+
+1. **Network, যাওয়া:** Browser থেকে server পর্যন্ত।
+2. <Term name="Queueing Delay">Server ব্যস্ত থাকায় request লাইনে দাঁড়িয়ে যে সময় নষ্ট করে।</Term>
+3. <Term name="Service Time">Server আসলে request-এর কাজ করতে যে সময় নেয়, অপেক্ষা আর network বাদে।</Term> এর ভেতরে database query-র সময়ও আছে।
+4. **Network, ফেরা:** Server থেকে browser পর্যন্ত।
+
+Server-এর log সাধারণত শুধু তিন নম্বরটা মাপে। এই কারণেই log বলছিল 30 ms, আর customer পাচ্ছিল 3 সেকেন্ড।
+
+### Response time একটা সংখ্যা না
+
+একই request বারবার পাঠাও, প্রতিবার সামান্য আলাদা সময় আসবে। আর আসল system-এ নানা রকম request মিশে থাকে, তাই সময়ের পার্থক্য অনেক বড়।
+
+তাই response time-কে একটা সংখ্যা ভেবো না। এটা অনেকগুলো মানের একটা বণ্টন: বেশিরভাগ request দ্রুত, অল্প কয়েকটা অনেক ধীর। এই ধীর অংশটাকে বণ্টনের "লেজ" বলে, কারণ graph-এ ডান দিকে লম্বা লেজের মতো দেখায়।
+
+### গড় কেন ঠকায়
+
+সবচেয়ে প্রচলিত সংখ্যা হলো গড় (mean): সব মান যোগ করে সংখ্যা দিয়ে ভাগ। সমস্যা হলো, গড় বলে না কতজন আসলে সেই সময় অপেক্ষা করেছে।
+
+10টা request: 9টা 120 থেকে 200 ms, একটা 3,000 ms। গড় 444 ms। কিন্তু কেউই 444 ms-এর কাছাকাছি অপেক্ষা করেনি। 9 জন 200 ms-এর কম, একজন 3 সেকেন্ড। একটা বড় মান গড়কে টেনে তুলেছে, আর সেই একজনের কষ্ট গড়ে মিশে গেছে।
+
+### Median: সাধারণ customer-এর অভিজ্ঞতা
+
+এর চেয়ে ভালো উপায় percentile। <Term name="Percentile">সব মান ছোট থেকে বড় সাজালে যে সীমার নিচে নির্দিষ্ট শতাংশ মান থাকে; যেমন p95-এর নিচে 95%।</Term>
+
+সবচেয়ে পরিচিত percentile হলো <Term name="Median">সাজানো তালিকার ঠিক মাঝের মান; অর্ধেক এর কম, অর্ধেক বেশি। একে p50-ও বলে।</Term> Median 200 ms মানে অর্ধেক request 200 ms-এর কম সময়ে শেষ।
+
+Median জানায় সাধারণ একজন customer কতক্ষণ অপেক্ষা করে। তবে খেয়াল রাখো: এটা একটা request-এর কথা। একজন customer এক session-এ 20টা page খুললে, তার অন্তত একটা median-এর চেয়ে ধীর হওয়া প্রায় নিশ্চিত।
+
+### p95 আর p99
+
+ধীর অংশটা কতটা খারাপ, তা জানতে উঁচু percentile দেখো: p95, p99, p99.9 (একে p999-ও লেখে)।
+
+- **p95 = 1.5 সেকেন্ড** মানে 100টার মধ্যে 95টা 1.5 সেকেন্ডের কম, 5টা 1.5 সেকেন্ড বা বেশি।
+- **p99 = 3 সেকেন্ড** মানে প্রতি 100টায় একটা 3 সেকেন্ড বা বেশি।
+
+এই ধীর অংশের সময়কে বলে <Term name="Tail Latency">সবচেয়ে ধীর কয়েক শতাংশ request-এর সময়, যেমন p99 বা p99.9।</Term>
+
+1% শুনতে কম। কিন্তু দিনে 10 লাখ request হলে p99-এর ওপরে 10,000টা request। আর প্রায়ই সবচেয়ে ধীর request পায় সবচেয়ে দামি customer: যার order history সবচেয়ে বড়, cart-এ সবচেয়ে বেশি item, তার data-ই সবচেয়ে বেশি, তাই তার query সবচেয়ে ভারী। বড় e-commerce company-গুলো এই কারণে নিজেদের ভেতরের service-এর লক্ষ্য p99.9-এ ঠিক করে, যদিও সেটা 1,000-এ একটা request।
+
+অন্যদিকে p99.99 (10,000-এ একটা) ঠিক করতে যাওয়া সাধারণত লাভজনক না। এত উঁচুতে ধীরতা আসে এমন এলোমেলো ঘটনা থেকে, যা তোমার নিয়ন্ত্রণে নেই। খরচ অনেক, লাভ কম।
+
+### কেন কিছু request ধীর হয়
+
+কিছু request স্বভাবতই ভারী: বেশি data, বেশি কাজ। কিন্তু একই রকম request-ও মাঝে মাঝে ধীর হয়, এমন কারণে:
+
+- Node.js বা Python-এর garbage collection কয়েক ms থেকে কয়েকশো ms process থামিয়ে দেয়
+- Network-এ একটা packet হারালে TCP আবার পাঠায়, তাতে সময় যায়
+- OS অন্য কোনো process-কে CPU দিল (context switch)
+- দরকারি data memory-তে নেই, disk থেকে আনতে হলো
+- একই machine-এ চলা আরেকটা কাজ (রাতের backup, report) CPU বা disk দখল করল
+
+তাই কোনো system-এর p99 কখনো p50-এর সমান হয় না। প্রশ্ন হলো ফারাকটা কত, আর সেটা কি গ্রহণযোগ্য।
+
+### ব্যস্ততা আর অপেক্ষা
+
+<Term name="Utilization">একটা machine তার capacity-র কত ভাগ ব্যবহার করছে।</Term> Server সেকেন্ডে 100টা পারে, আসছে 50টা: utilization 50%।
+
+মানুষ ভাবে, capacity পার না হওয়া পর্যন্ত response time একই থাকবে। হয় না। Request সমান তালে আসে না, এলোমেলো আসে। মাঝে মাঝে কয়েকটা একসাথে এসে পড়ে, তখন লাইন হয়। Utilization কম থাকলে মাঝের ফাঁকা সময়ে লাইন খালি হয়ে যায়। Utilization 90% হলে ফাঁকা সময় প্রায় নেই, লাইন জমতেই থাকে।
+
+একটা কাউন্টারের মডেলে গড় response time = 1 / (capacity − আসার হার)। Capacity 100/সেকেন্ড হলে:
+
+- 50/সেকেন্ড আসলে: 1/50 সেকেন্ড = 20 ms
+- 90/সেকেন্ড আসলে: 1/10 সেকেন্ড = 100 ms
+- 99/সেকেন্ড আসলে: 1/1 সেকেন্ড = 1,000 ms
+
+কাজের সময় সবসময় গড়ে 10 ms। বাকিটা পুরোটাই লাইনে দাঁড়ানো। এই কারণেই অভিজ্ঞ team CPU 100% হওয়ার অনেক আগে, 60-70%-এ alert রাখে।
+
+### Head-of-line blocking
+
+Server একসাথে অল্প কয়েকটা কাজ করে। Node.js-এর main thread একটা সময়ে একটাই JavaScript কাজ চালায়। এখন একটা request যদি 2 সেকেন্ড CPU নেয় (ধরো একটা বিশাল JSON বানানো), তার পেছনের সব request অপেক্ষা করে, যদিও তাদের নিজের কাজ 5 ms-এর।
+
+<Term name="Head-of-line Blocking">লাইনের সামনের ধীর কাজ পেছনের দ্রুত কাজগুলোকেও আটকে রাখা।</Term> এর ফলে server-এর log-এ দ্রুত request-গুলো 5 ms দেখায়, কিন্তু customer-এর কাছে 2 সেকেন্ড। আবারও: response time customer-এর দিক থেকে মাপো।
+
+### Tail latency amplification
+
+তোমার home page বানাতে server ভেতরে কয়েকটা কাজ করে: cart, recommendation, offer, stock, review। ধরো এগুলো আলাদা service, আর page সবগুলোর উত্তর একসাথে (parallel) চায়। Page তৈরি হয় সবচেয়ে ধীরটা শেষ হলে।
+
+প্রতিটা service মাত্র 1% সময় ধীর। কিন্তু 10টা call থাকলে, অন্তত একটা ধীর হওয়ার সম্ভাবনা প্রায় 9.6%। 100টা call-এ প্রায় 63%। এটাই <Term name="Tail Latency Amplification">একটা request-এ অনেকগুলো backend call লাগলে, যেকোনো একটা ধীর হলেই পুরোটা ধীর হওয়ায় ধীর request-এর ভাগ বেড়ে যাওয়া।</Term>
+
+শিক্ষা: ভেতরের service-এর p99 গুরুত্বপূর্ণ, কারণ সেটাই customer-এর সাধারণ অভিজ্ঞতা হয়ে যায়। আর একটা page-এ call যত কম, তত ভালো।
+
+### কোথায় আর কীভাবে মাপবে
+
+**Customer-এর দিক থেকে।** Server-এর log অপেক্ষা আর network দেখে না। Browser-এ আসল user-দের সময় মাপার ব্যবস্থা রাখো (real user monitoring), বা অন্তত load balancer-এ মাপো, যেটা server-এর লাইনের বাইরে।
+
+**Load test-এ নির্দিষ্ট হারে পাঠাও।** Test script যদি প্রতিটা উত্তরের জন্য অপেক্ষা করে তারপর পরেরটা পাঠায়, server ধীর হলে script-ও ধীর হয়। লাইন কখনো জমে না, ফল আসলের চেয়ে অনেক ভালো দেখায়। আসল customer একে অপরের জন্য অপেক্ষা করে না। তাই test-এ request পাঠাতে হয় নির্দিষ্ট হারে, উত্তর আসুক বা না আসুক। Load testing বিস্তারিত আসবে <LessonLink id="m09-l11-load-testing" />-এ।
+
+**Rolling window রাখো।** Dashboard-এ সাধারণত গত 5 বা 10 মিনিটের request থেকে প্রতি মিনিটে p50, p95, p99 হিসাব করে graph আঁকা হয়।
+
+### Percentile যোগ করা যায় না
+
+তোমার 20টা server, প্রতিটার নিজের p99। পুরো service-এর p99 কত? প্রথম ইচ্ছা হয় 20টার গড় নিতে। **এটা গাণিতিকভাবে ভুল।** একইভাবে প্রতি মিনিটের p99 গড় করে ঘণ্টার p99 হয় না।
+
+ঠিক উপায় হলো <Term name="Histogram">মানগুলোকে কয়েকটা ঘরে ভাগ করে প্রতিটা ঘরে কয়টা পড়ল তা গোনা, যেমন "0-50 ms: 900টা request"।</Term> প্রতিটা server নিজের histogram রাখে। মেলানোর সময় ঘর ধরে ধরে সংখ্যা যোগ করো, তারপর যোগফল থেকে percentile বের করো।
+
+প্রতিটা request-এর সময় আলাদা করে রেখে sort করাও যায়, কিন্তু অনেক traffic-এ সেটা ভারী। HdrHistogram, t-digest-এর মতো পদ্ধতি অল্প memory-তে ভালো আনুমানিক percentile দেয়, আর মেলানোও যায়। Prometheus-এর histogram metric এভাবেই কাজ করে (<LessonLink id="m15-l05-logs-metrics-traces" />)।
+
+### Requirement-এ percentile
+
+<LessonLink id="m01-l02-requirements" />-এ তুমি লিখেছিলে "100টার মধ্যে 95টা request 300 ms-এর মধ্যে"। এখন বুঝছ কেন: এটা p95-এর লক্ষ্য। বাস্তবে service-এর লক্ষ্য প্রায়ই এভাবে লেখা হয়: "p50 200 ms-এর কম আর p99 1 সেকেন্ডের কম, মাসের 99.9% সময়।" এই ধরনের লক্ষ্যকে SLO বলে, আর customer-এর সাথে চুক্তি হলে SLA। বিস্তারিত <LessonLink id="m12-l09-sla-slo-sli" />-এ।
+
+## নিজে চালিয়ে দেখো
+
+আগে দেখো একটা request-এর সময় কোথায় কোথায় যায়, আর server-এর log কোন অংশটা দেখে।
+
+<ResponseTimeDiagram />
+
+এবার 100টা request নিয়ে খেলো। শুরুর অবস্থা Eid-এর রাতের মতো: গড় প্রায় 300 ms।
+
+<PercentileLab />
+
+যা দেখার কথা:
+
+- শুরুতে গড় 301 ms, কিন্তু p50 মাত্র 163 ms। আর p99 3,300 ms। Dashboard-এর "গড় 300 ms" আর support-এর "3-4 সেকেন্ড" দুটোই সত্যি।
+- ধীর request 0 থেকে 1, 2, 3 করো। গড় প্রতিবার লাফায়, p50 প্রায় নড়ে না।
+- ঠিক 5টা ধীর থাকলে p95 এখনো 238 ms, শেষ দ্রুত request-এর ওপর। 6 করলেই p95 সেকেন্ডের ঘরে লাফায়।
+
+এবার ব্যস্ততা বাড়াও।
+
+<QueueLab />
+
+- 50 req/s-এ গড় 20 ms, p99 92 ms।
+- 90 req/s-এ গড় 100 ms, p99 প্রায় 460 ms। Traffic 1.8 গুণ, অপেক্ষা 5 গুণ।
+- 100-এর ওপরে গেলে লাইন কখনো খালি হয় না। Throughput 100-এ আটকে যায়, আর response time বাড়তেই থাকে।
+
+শেষে দেখো অনেকগুলো call একসাথে লাগলে কী হয়।
+
+<TailLab />
+
+- 1টা call: 1% page ধীর। 10টা: প্রায় 9.6%। 100টা: প্রায় 63%।
+
+মূল শিক্ষা: **গড় না দেখে বণ্টন দেখো, capacity-র কাছে যাওয়ার আগেই সাবধান হও, আর একটা request-এ call কম রাখো।**
+
+## হিসাব করে দেখি
+
+**হিসাব 1: গড় আর percentile।** 10টা request-এর সময় সাজানো: 120, 130, 140, 150, 160, 170, 180, 190, 200, 3,000 ms।
+
+<Calc
+  title="Nearest-rank পদ্ধতি: p-এর জন্য ceil(p/100 × n) নম্বর জায়গা"
+  steps={[
+    { label: 'যোগফল', expression: '120 + 130 + … + 200 + 3,000', result: '4,440 ms' },
+    { label: 'গড়', expression: '4,440 / 10', result: '444 ms' },
+    { label: 'p50-এর জায়গা', expression: 'ceil(0.50 × 10)', result: '5 নম্বর = 160 ms' },
+    { label: 'p90-এর জায়গা', expression: 'ceil(0.90 × 10)', result: '9 নম্বর = 200 ms' },
+    { label: 'p95-এর জায়গা', expression: 'ceil(0.95 × 10)', result: '10 নম্বর = 3,000 ms' },
+  ]}
+/>
+
+গড় (444) কারও অভিজ্ঞতা না। p50 (160) সাধারণ customer, p95 (3,000) সবচেয়ে ধীরজন। অল্প data-য় percentile খুব লাফায়, তাই বাস্তবে হাজার হাজার request থেকে হিসাব করা হয়।
+
+**হিসাব 2: একজন customer-এর পুরো session।** একজন 20টা page খোলে। প্রতিটা page 5% সময় p95-এর চেয়ে ধীর।
+
+<Calc
+  title="Session-এ অন্তত একটা ধীর page"
+  steps={[
+    { label: 'একটা page দ্রুত হওয়ার সম্ভাবনা', expression: '1 − 0.05', result: '0.95' },
+    { label: '20টাই দ্রুত', expression: '0.95²⁰', result: 'প্রায় 0.358' },
+    { label: 'অন্তত একটা ধীর', expression: '1 − 0.358', result: 'প্রায় 64%' },
+  ]}
+/>
+
+"শুধু 5% request ধীর" শুনতে কম। কিন্তু প্রায় দুই-তৃতীয়াংশ customer তার session-এ অন্তত একবার সেই ধীরতা টের পায়।
+
+**হিসাব 3: ব্যস্ততা আর অপেক্ষা।** Server সেকেন্ডে 100টা পারে, প্রতিটার কাজ গড়ে 10 ms। একটা কাউন্টার, এলোমেলো আসা।
+
+<Calc
+  title="গড় response time = 1 / (100 − আসার হার)"
+  steps={[
+    { label: '50 req/s (utilization 50%)', expression: '1 / (100 − 50)', result: '0.02 s = 20 ms' },
+    { label: '80 req/s (80%)', expression: '1 / (100 − 80)', result: '0.05 s = 50 ms' },
+    { label: '90 req/s (90%)', expression: '1 / (100 − 90)', result: '0.1 s = 100 ms' },
+    { label: '95 req/s (95%)', expression: '1 / (100 − 95)', result: '0.2 s = 200 ms' },
+    { label: '90 req/s-এ p99', expression: 'ln(100) / (100 − 90) = 4.605 / 10', result: 'প্রায় 0.46 s = 460 ms' },
+  ]}
+/>
+
+80% থেকে 95%-এ যেতে traffic মাত্র 19% বেড়েছে, কিন্তু গড় অপেক্ষা 4 গুণ। এই model-এ response time-এর বণ্টন exponential, তাই p99 গড়ের প্রায় 4.6 গুণ।
+
+**হিসাব 4: tail latency amplification।** প্রতিটা backend call 1% সময় ধীর।
+
+<Calc
+  title="অন্তত একটা call ধীর = 1 − 0.99ⁿ"
+  steps={[
+    { label: '1টা call', expression: '1 − 0.99', result: '1%' },
+    { label: '10টা call', expression: '1 − 0.99¹⁰ = 1 − 0.904', result: 'প্রায় 9.6%' },
+    { label: '50টা call', expression: '1 − 0.99⁵⁰ = 1 − 0.605', result: 'প্রায় 39.5%' },
+    { label: '100টা call', expression: '1 − 0.99¹⁰⁰ = 1 − 0.366', result: 'প্রায় 63.4%' },
+  ]}
+/>
+
+**হিসাব 5: Little's Law দিয়ে connection গোনা।** Eid-এর রাতে 200 req/s, আর প্রতিটা request গড়ে 250 ms থাকে।
+
+<Calc
+  title="একসাথে কতগুলো request ভেতরে"
+  steps={[
+    { label: 'একসাথে চলতে থাকা', expression: '200 req/s × 0.25 s', result: '50টা request' },
+    { label: 'Database pool: 20 connection, প্রতিটা query 50 ms', expression: '20 / 0.05 s', result: 'সর্বোচ্চ 400 query/s' },
+    { label: 'প্রতিটা request-এ 3টা query হলে', expression: '400 / 3', result: 'প্রায় 133 req/s' },
+  ]}
+/>
+
+মানে database pool-ই 133 req/s-এ আটকে দেবে। 200 req/s-এ বাকি request connection-এর জন্য লাইনে দাঁড়াবে, response time বাড়বে। CPU-তে জায়গা থাকলেও। Connection pool বিস্তারিত <LessonLink id="m05-l18-connection-pooling" />-এ।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. প্রতিটা route-এর p50, p95, p99 মাপা"
+  code={timingCode}
+  input={timingInput}
+  output={timingOutput}
+  python={timingPython}
+>
+
+একটা middleware প্রতিটা request-এর শুরুর সময় নেয়, আর response শেষ হলে (`finish` event) কত সময় গেল লিখে রাখে। `process.hrtime.bigint()` ঘড়ির সময় বদলালেও ঠিক থাকে, তাই সময় মাপার জন্য `Date.now()`-এর চেয়ে নির্ভরযোগ্য।
+
+Route ধরে আলাদা রাখা জরুরি। Product page আর checkout-এর সময় মিশিয়ে ফেললে দুটোর ছবিই নষ্ট। Output-এ দেখো: product page-এর p99 240 ms, কিন্তু checkout-এর p99 2,900 ms। গড় করে একটা সংখ্যা বললে checkout-এর সমস্যা লুকিয়ে যেত।
+
+মনে রাখো, এই middleware server-এর ভেতর থেকে মাপছে। Node.js-এর লাইনে অপেক্ষা আর network এতে আসে না। আর সব সময় একটা তালিকায় জমিয়ে রাখার এই পদ্ধতি অনেক traffic-এ বড় হয়ে যায়। বাস্তবে Prometheus-এর histogram ব্যবহার হয়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. কেন percentile গড় করা যায় না: histogram যোগ"
+  code={histogramCode}
+  input={histogramInput}
+  output={histogramOutput}
+  python={histogramPython}
+>
+
+প্রতিটা request-এর সময় না রেখে, শুধু গোনা হয় কোন ঘরে কয়টা পড়ল: 10 ms পর্যন্ত, 25 পর্যন্ত, 50 পর্যন্ত… এতে memory খুব কম লাগে, request যত লাখই হোক।
+
+Server A-তে 1,000-এর মধ্যে 30টা ধীর (3%), তাই তার p99 2,500-এর ঘরে। Server B-তে সব দ্রুত, p99 50। দুটোর গড় 1,275, যা কোনো আসল request-এর সাথে মেলে না। দুটো histogram যোগ করলে 2,000-এর মধ্যে 30টা ধীর (1.5%), তাই আসল মিলিত p99 2,500-এর ঘরে। গড় এখানে সমস্যাকে অর্ধেক ছোট দেখাচ্ছিল।
+
+খরচ: histogram থেকে পাওয়া percentile ঘরের সীমা, ঠিক মান না। ঘর বেছে নিতে হয় যাতে জরুরি জায়গায় (যেমন তোমার 300 ms লক্ষ্যের কাছে) ঘর ঘন থাকে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. ঠিকভাবে load test: উত্তরের জন্য অপেক্ষা না করে পাঠানো"
+  code={loadTestCode}
+  input={loadTestInput}
+  output={loadTestOutput}
+  python={loadTestPython}
+>
+
+একই server দুইভাবে test করা হলো। `closedLoop` প্রতিটা উত্তরের পর পরেরটা পাঠায়। Server যত ধীর, script তত কম পাঠায়: 30 সেকেন্ডে মাত্র 4,350টা, সেকেন্ডে 145। লাইন কখনো জমেনি, তাই p99 মাত্র 15 ms। দেখে মনে হবে সব ঠিক।
+
+`openLoop` ঠিক 200/সেকেন্ড হারে পাঠায়, উত্তর আসুক বা না আসুক, আসল customer-দের মতো। Server-এর capacity প্রায় 150, তাই লাইন জমতে থাকে: p50 4.8 সেকেন্ড, p99 9.7 সেকেন্ড। এটাই Eid-এর রাতের আসল ছবি।
+
+Output-এর সংখ্যাগুলো একটা উদাহরণ, তোমার machine-এ আলাদা আসবে। পার্থক্যের ধরনটা মনে রাখো। বাস্তবে k6-এর মতো tool-এ "arrival rate" ধরনের executor এই কাজটাই করে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কোন সংখ্যা কী বলে"
+  rows={[
+    {
+      option: 'গড় (mean)',
+      benefits: 'হিসাব আর মেলানো দুটোই এক লাইনের: মোট সময় ÷ মোট request। মোট কাজের পরিমাণ বোঝায়।',
+      costs: 'কয়েকটা খুব ধীর request গড়কে টেনে তোলে। কারও আসল অভিজ্ঞতা বলে না।',
+      chooseWhen: 'মোট capacity-র হিসাবে (Little\'s Law, কত CPU লাগবে)। Customer-এর অভিজ্ঞতা বলতে না।',
+    },
+    {
+      option: 'p50 (median)',
+      benefits: 'সাধারণ customer-এর অভিজ্ঞতা। কয়েকটা চরম মানে নড়ে না।',
+      costs: 'ধীর অংশের কিছুই বলে না। অর্ধেক request-এর কথা লুকানো।',
+      chooseWhen: 'সাধারণ গতি বলতে, আর release-এর আগে-পরে তুলনায়।',
+    },
+    {
+      option: 'p95 / p99',
+      benefits: 'ধীর অংশ কতটা খারাপ দেখায়। SLO আর alert-এর জন্য সবচেয়ে কাজের।',
+      costs: 'অনেক data লাগে, অল্প request-এ লাফায়। গড় করা যায় না, histogram লাগে।',
+      chooseWhen: 'প্রায় সব online service-এর লক্ষ্য আর alert।',
+    },
+    {
+      option: 'p99.9 ও তার ওপরে',
+      benefits: 'সবচেয়ে বড় customer আর সবচেয়ে ভারী request ধরা পড়ে।',
+      costs: 'এলোমেলো ঘটনায় খুব লাফায়। ঠিক করা খুব দামি।',
+      chooseWhen: 'অনেক traffic-এর ভেতরের service, যেগুলো এক page-এ বহুবার call হয়।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Monitoring dashboard:** Grafana-তে প্রতিটা route-এর p50, p95, p99 আলাদা রেখা। গড়ের রেখা থাকলেও সিদ্ধান্ত হয় percentile দেখে।
+- **Alert:** "Checkout-এর p99 5 মিনিট ধরে 2 সেকেন্ডের বেশি" ধরনের নিয়ম। CPU 70% পার হলে আগাম সতর্কতা।
+- **Node.js-এ:** Event loop-এ ভারী CPU কাজ (বড় JSON, ছবি process) head-of-line blocking ঘটায়। এমন কাজ worker thread বা আলাদা job-এ পাঠানো হয় (<LessonLink id="m09-l06-node-cluster-worker-threads" />)।
+- **FastAPI-তে:** `async` route-এর ভেতরে blocking কাজ (যেমন sync database driver) পুরো event loop আটকায়, একই head-of-line সমস্যা।
+- **Database:** PostgreSQL-এর `pg_stat_statements` বা MongoDB-র slow query log দিয়ে কোন query লেজের কারণ, খোঁজা।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** একটা জিনিস এখনই: প্রতিটা route-এর response time log করো, আর সপ্তাহে একবার p50 আর p99 দেখো। গড় একা কখনো দেখো না। Histogram, real user monitoring আর বড় load test আসবে যখন traffic বাড়বে।
+
+## সাধারণ ভুল
+
+1. **শুধু গড় দেখা।** কয়েকটা খুব ধীর request গড়ে মিশে যায়, আর সবচেয়ে কষ্টে থাকা customer অদৃশ্য হয়।
+2. **শুধু server-এর ভেতর থেকে মাপা।** লাইনে অপেক্ষা আর network ধরা পড়ে না। Log বলে 30 ms, customer পায় 3 সেকেন্ড।
+3. **সব route মিশিয়ে একটা সংখ্যা।** দ্রুত product page-এর হাজার request ধীর checkout-কে ঢেকে দেয়।
+4. **Percentile গড় করা।** 20টা server-এর p99-এর গড়, বা প্রতি মিনিটের p99-এর গড়, অর্থহীন। Histogram যোগ করো।
+5. **Capacity-র কাছে চালানো।** "CPU 95%, তবু চলছে" মানে লাইন লম্বা, p99 আকাশছোঁয়া। Headroom রাখো।
+6. **Load test-এ উত্তরের অপেক্ষা।** Script নিজেই ধীর হয়ে যায়, ফল অনেক ভালো দেখায়। নির্দিষ্ট হারে পাঠাও।
+7. **একটা page-এ অনেক call।** প্রতিটা call-এর 1% ধীরতা জমে page-এর 10% বা আরও বেশি হয়।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Throughput: প্রতি সেকেন্ডে কত কাজ শেষ। Latency (response time): একটা request পাঠানো থেকে উত্তর পর্যন্ত সময়। Online system-এ latency, batch-এ throughput বেশি জরুরি।',
+    'Response time = network + লাইনে অপেক্ষা + কাজের সময় + network। Server-এর log শুধু কাজের সময় দেখে, তাই customer-এর দিক থেকেও মাপো।',
+    'Response time একটা বণ্টন। গড় না বলে p50 (সাধারণ customer) আর p95/p99 (সবচেয়ে ধীর কয়েকজন) বলো।',
+    'Utilization capacity-র কাছে গেলে অপেক্ষা খুব দ্রুত বাড়ে। একটা ধীর কাজ পেছনের সবাইকে আটকায় (head-of-line blocking)।',
+    'অনেক backend call লাগলে প্রতিটার ছোট লেজ মিলে বড় হয় (tail latency amplification): 1% ধীর × 10 call ≈ 9.6% ধীর page।',
+    'Percentile গড় করা যায় না, histogram যোগ করো। Load test-এ নির্দিষ্ট হারে পাঠাও, উত্তরের অপেক্ষা না করে।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন তুমি বলতে পারো system কতটা দ্রুত। কিন্তু Eid-এর রাতে আরেকটা প্রশ্নও ছিল: system কতক্ষণ চালু ছিল?
+
+"99.9% সময় চালু" শুনতে প্রায় নিখুঁত। কিন্তু এটা বছরে কত ঘণ্টা বন্ধ? 99.99% করতে কী লাগে, আর খরচ কত বাড়ে? আর দুটো অংশ পাশাপাশি থাকলে পুরো system-এর availability কীভাবে হিসাব করবে? পরের lesson: <LessonLink id="m01-l06-availability-nines" />।

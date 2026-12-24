@@ -1,0 +1,346 @@
+import { ScalingDiagram, ScalingLab } from './diagrams';
+import { clusterCode, clusterInput, clusterOutput, statelessCode, statelessInput, statelessOutput, serversCode, serversOutput, clusterPython, statelessPython, serversPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ তুমি database-কে আলাদা machine-এ সরিয়ে নিয়েছ। এখন তোমার e-commerce app-এর চেহারা এমন: Browser থেকে request যায় একটা app server-এ (Node.js), সেখান থেকে আলাদা একটা database-এ।
+
+App server-টা ছোট machine: 2 vCPU, 4 GB RAM। <Term name="vCPU">Cloud machine-এর একটা virtual CPU core; সাধারণত machine-এর size এই সংখ্যা দিয়ে বলা হয়</Term>। Load test করে তুমি দেখেছ, p95 latency 300 ms-এর নিচে রেখে এটা প্রতি সেকেন্ডে প্রায় 500টা request সামলাতে পারে। এটাই তার <Term name="Capacity">একটা machine বা system ঠিকঠাক latency রেখে প্রতি সেকেন্ডে সর্বোচ্চ কতগুলো request সামলাতে পারে</Term>।
+
+সাধারণ দিনে সবচেয়ে ব্যস্ত সময়ে আসে 300 req/s। কোনো সমস্যা নেই।
+
+এবার marketing team জানাল, Eid sale-এ traffic 6-7 গুণ হবে। মানে প্রায় 2,000 req/s।
+
+Server নিতে পারে 500টা। বাকি 1,500টা request প্রতি সেকেন্ডে লাইনে জমতে থাকবে। লাইন যত লম্বা, latency তত বেশি। কয়েক সেকেন্ড পর request timeout হবে, আর customer দেখবে checkout page ঘুরছে তো ঘুরছেই।
+
+প্রশ্ন একটাই: **তোমার app এক machine-এর চেয়ে বেশি কাজ কীভাবে নেবে?**
+
+## এক লাইনে উত্তর
+
+দুটো রাস্তা আছে। হয় machine-টাকে বড় করো (**vertical scaling**, scale up), নয়তো একই রকম আরও machine যোগ করে কাজ ভাগ করে দাও (**horizontal scaling**, scale out)। প্রথমটা শুরুতে কম ঝামেলার, দ্বিতীয়টার সীমা অনেক দূরে আর একটা machine বন্ধ হলেও app চলে।
+
+## সহজ উদাহরণ
+
+ধরো তোমার একটা ছোট খাবারের দোকান, একজন রাঁধুনি। Eid-এ অর্ডার তিনগুণ।
+
+- **Vertical:** রাঁধুনিকে বড় চুলা আর বড় কড়াই দাও। একই মানুষ, বেশি রান্না। কিন্তু একজন মানুষ একসাথে কয়টা চুলা সামলাতে পারে, তার একটা সীমা আছে। আর সে অসুস্থ হলে দোকান বন্ধ।
+- **Horizontal:** আরও দুজন রাঁধুনি আনো, একজন ম্যানেজার অর্ডার ভাগ করে দেবে। একজন না এলেও দোকান চলে। কিন্তু এখন রেসিপি সবার কাছে একই রকম থাকতে হবে, আর কোন অর্ডার কে রাঁধছে তা খাতায় লিখে রাখতে হবে। কোনো রাঁধুনির মাথায় রাখলে চলবে না।
+
+**এই তুলনা কোথায় মেলে না:** রাঁধুনিরা নিজেরা কথা বলে কাজ ঠিক করে নিতে পারে। Server পারে না। Server-দের মধ্যে প্রতিটা কথা network দিয়ে যায়, তাতে সময় লাগে আর সেটা মাঝপথে হারিয়েও যেতে পারে। আর নতুন রাঁধুনি খুঁজতে দিন লাগে, নতুন server চালু হতে লাগে কয়েক মিনিট।
+
+## ধাপে ধাপে
+
+### 1. Load আসলে কী শেষ করে
+
+একটা server-এর চারটা জিনিস সীমিত: **CPU** (হিসাব করার ক্ষমতা), **RAM** (একসাথে কতটা data মনে রাখতে পারে), **disk** (কত দ্রুত পড়া-লেখা করতে পারে), আর **network** (প্রতি সেকেন্ডে কত byte পাঠাতে পারে)।
+
+Request বাড়লে এদের কোনো একটা সবার আগে ফুরিয়ে যায়। সেটাই তখন <Term name="Bottleneck">System-এর যে অংশ সবার আগে ভরে যায় আর পুরো system-এর গতি আটকে দেয়</Term>। তোমার Node.js API-তে সাধারণত CPU আগে ফুরায়: JSON বানানো, validation, password hash করা, এসব CPU-র কাজ।
+
+একটা machine তার capacity-র কত ভাগ ব্যবহার করছে, সেটা তার <Term name="Utilization">একটা machine তার capacity-র কত ভাগ ব্যবহার করছে</Term>। 2,000 req/s এলে একটা 500-এর server-এর utilization হতো 2,000 / 500 = 400%, যা সম্ভব না। তাই বাড়তিগুলো লাইনে দাঁড়ায়।
+
+<Callout kind="tip" title="আগে মাপো, তারপর scale করো">
+Scale করার আগে দেখো কোন resource ফুরাচ্ছে। CPU 100% কিন্তু database-ও 100% হলে app server বাড়িয়ে লাভ নেই, চাপ শুধু database-এর দিকে সরবে। কীভাবে মাপতে হয়, তা <LessonLink id="m01-l05-latency-throughput-percentiles" />-এ আছে।
+</Callout>
+
+### 2. Vertical scaling: machine বড় করো
+
+<Term name="Vertical Scaling">একটা machine-এর CPU, RAM বা disk বাড়িয়ে তাকে আরও কাজ নেওয়ার মতো করা</Term>। এর আরেক নাম **scale up**।
+
+Cloud-এ এটা কয়েকটা click: machine বন্ধ করো, বড় size বেছে নাও (যেমন 2 vCPU থেকে 16 vCPU), আবার চালু করো। Code-এ একটা লাইনও বদলাতে হয় না। Database একই, ঠিকানা একই, deploy একই।
+
+তাই traffic যতক্ষণ এক machine-এ আঁটে, ততক্ষণ এটাই সবচেয়ে কম ঝামেলার রাস্তা।
+
+**কী কী ভালো হয়:**
+
+- বেশি core মানে একসাথে বেশি request-এর হিসাব।
+- বেশি RAM মানে বেশি data memory-তে রাখা যায়, disk থেকে কম পড়তে হয়।
+- দ্রুত disk মানে database-এর query দ্রুত।
+- সব একই machine-এ, তাই অংশগুলোর মধ্যে network-এর দেরি নেই।
+
+এক machine-এ সব CPU একই RAM আর disk ব্যবহার করে, সব এক OS-এর নিচে। একে বলে **shared-memory** ব্যবস্থা। Vertical scaling মানে এই এক machine-কেই বড় করা।
+
+খুব বড় machine-এ অবশ্য প্রতিটা CPU-র পাশে নিজের কাছের একটা memory থাকে। দূরের memory-তে যেতে বেশি সময় লাগে (এর নাম NUMA)। তাই এক machine-এর ভেতরেও কাজ এমনভাবে ভাগ করতে হয়, যাতে প্রতিটা CPU মূলত কাছের memory ব্যবহার করে। মানে বড় machine-ও পুরোপুরি "একটা জিনিস" না।
+
+<Callout kind="warning" title="Node.js-এ বাড়তি core এমনি কাজে লাগে না">
+একটা Node.js process তোমার JavaScript একটা thread-এ চালায়। 16 vCPU machine-এ একটা process চালালে সে মূলত একটা core ব্যবহার করবে, বাকিগুলো প্রায় বসে থাকবে। Core কাজে লাগাতে core-প্রতি একটা process চালাতে হয় (`node:cluster` বা PM2)। নিচে কোডে দেখাচ্ছি। বিস্তারিত <LessonLink id="m09-l06-node-cluster-worker-threads" />-এ।
+</Callout>
+
+**Vertical scaling-এর চারটা সীমা:**
+
+1. **একটা ceiling আছে।** সবচেয়ে বড় machine-এর পরে আর কিছু নেই। Traffic তার চেয়ে বেশি হলে এই রাস্তা শেষ।
+2. **খরচ যত বাড়ে, লাভ তত বাড়ে না।** Cloud-এ দাম সাধারণত vCPU-র সাথে প্রায় সমান হারে বাড়ে, কিন্তু capacity তত বাড়ে না। কারণ core-গুলো কিছু জিনিস ভাগ করে ব্যবহার করে: একই memory-র রাস্তা, একই lock, code-এর এমন অংশ যা একবারে একজনই চালাতে পারে। 8 গুণ core দিলে capacity হয়তো 7 গুণের মতো হয় (নিচের simulation-এ 2 থেকে 16 vCPU-তে 500 থেকে 3,600 req/s)। তাই একেবারে উপরের দিকে প্রতি request-এর খরচ বেড়ে যায়। আর নিজের data center-এর জন্য hardware কিনলে খুব বড় machine-এর দাম সাধারণত দ্বিগুণ size-এ দ্বিগুণের চেয়ে অনেক বেশি।
+3. **Machine একটাই।** এটা একটা <Term name="Single Point of Failure">যে একটা অংশ বন্ধ হলে পুরো system বন্ধ হয়ে যায়</Term>। Disk নষ্ট হলো, OS update-এ restart লাগল, বা ভুল deploy-এ process crash করল: যেকোনোটায় পুরো দোকান বন্ধ। দামি server-এ চালু অবস্থায় disk বা RAM বদলানোর ব্যবস্থা থাকে, কিন্তু machine-টা তবু এক জায়গায়: সেই data center-এ বিদ্যুৎ বা network গেলে সব গেল।
+4. **Size বদলাতে সাধারণত downtime লাগে।** বেশিরভাগ cloud-এ machine বন্ধ করে নতুন size-এ চালু করতে হয়। কয়েক মিনিট app বন্ধ, আর ঠিক sale-এর সময় সেটা করা যায় না।
+
+### 3. Horizontal scaling: আরও machine যোগ করো
+
+<Term name="Horizontal Scaling">একই রকম আরও machine যোগ করে কাজ তাদের মধ্যে ভাগ করে দেওয়া</Term>। এর আরেক নাম **scale out**।
+
+ধরো তুমি 2 vCPU-র একই রকম কয়েকটা server চালালে, প্রতিটায় হুবহু একই code। এখন browser কার কাছে যাবে? সামনে বসে একটা <Term name="Load Balancer">যে component আসা request-গুলো কয়েকটা server-এর মধ্যে ভাগ করে দেয়</Term>। Browser শুধু load balancer-এর ঠিকানা জানে। Load balancer পালা করে request পাঠায় server 1, 2, 3-এ। এটা কীভাবে কাজ করে, তা পুরো M04-এ আছে (<LessonLink id="m04-l01-why-load-balancer" />)।
+
+এই ব্যবস্থার নাম <Term name="Shared-nothing Architecture">প্রতিটা machine-এর নিজের CPU, RAM আর disk; machine-গুলো শুধু network দিয়ে কথা বলে</Term>। কেউ কারও RAM বা disk ব্যবহার করে না। কোনো বিশেষ hardware লাগে না, তাই দাম আর ক্ষমতার হিসাবে যে machine সবচেয়ে লাভজনক, সেটাই যোগ করা যায়।
+
+মাঝামাঝি আরেকটা ব্যবস্থাও আছে: **shared-disk**। Machine আলাদা, CPU আর RAM আলাদা, কিন্তু data থাকে সবার ভাগের একটা disk array-তে, দ্রুত network দিয়ে যুক্ত। কিছু data warehouse এভাবে চলে। কিন্তু সবাই একই disk-এ লিখতে চাইলে কে কখন লিখবে তা ঠিক করতে lock লাগে। সেই lock নিয়ে কাড়াকাড়িই এই ব্যবস্থার বাড়ার সীমা টেনে দেয়।
+
+**কী কী ভালো হয়:**
+
+- **Ceiling প্রায় নেই।** 500 req/s-এর machine 4টায় 2,000, 20টায় 10,000।
+- **একটা বন্ধ হলেও app চলে।** Load balancer বুঝতে পারে কোন server সাড়া দিচ্ছে না, আর তাকে request পাঠানো বন্ধ করে। একে বলে <Term name="Failover">একটা machine বন্ধ হলে তার কাজ আরেকটা machine-এ চলে যাওয়া</Term>।
+- **ধীরে ধীরে বাড়ানো যায়।** দরকার হলে একটা একটা করে machine যোগ বা বাদ।
+- **Downtime ছাড়া update।** একবারে একটা server update করো, বাকিরা request নিতে থাকে।
+- **আলাদা জায়গায় রাখা যায়।** Machine-গুলো আলাদা data center, এমনকি আলাদা দেশে রাখা যায়। User-এর কাছে থাকলে latency কমে, আর একটা পুরো data center বন্ধ হলেও app চলতে পারে (multi-region, M12-এ)।
+
+**কিন্তু এর দামও আছে:**
+
+- **App-কে <Term name="Stateless">যে server নিজের কাছে user-এর কোনো data রাখে না, তাই যেকোনো copy যেকোনো request নিতে পারে</Term> হতে হবে।** User server 1-এ login করল, পরের request গেল server 2-এ। Session যদি server 1-এর memory-তে থাকে, server 2 তাকে চেনে না। পুরো সমাধান পরের lesson-এ।
+- **বাড়তি অংশ।** Load balancer লাগে, আর সেটা নিজেও একটা single point of failure হতে পারে।
+- **বেশি machine চালানো।** বেশি machine-এ deploy, monitor আর log দেখতে হয়। একটা bug খুঁজতে কয়েকটা machine-এর log দেখতে হয়।
+- **Database এখনো একটাই।** সব app server একই database-এ যায়। App server 10 গুণ করলে database-এ query-ও প্রায় 10 গুণ।
+- **বেশি machine মানেই বেশি গতি না।** Machine-দের মধ্যে প্রতিটা সমন্বয়ে network-এর সময় লাগে। ভালো করে লেখা একটা single-threaded program কখনো কখনো একশো core-এর cluster-এর চেয়েও আগে কাজ শেষ করে, কারণ তাকে কারও সাথে সমন্বয় করতে হয় না।
+
+### 4. App server বাড়ানো আর database বাড়ানো এক জিনিস না
+
+App server stateless হলে তার copy বানানো কম ঝামেলার: সব copy একই, যেকোনোটা মরে গেলে আরেকটা চালু করো।
+
+Database-এ data থাকে। Data কয়েক machine-এ রাখলে নতুন প্রশ্ন আসে: সব copy কীভাবে মিল রাখবে? Machine-দের মধ্যে network কেটে গেলে কোনটা ঠিক? এক order-এর data এক machine-এ আর customer-এর data আরেক machine-এ থাকলে query কীভাবে চলবে?
+
+এসব সামলাতে অনেক জটিলতা লাগে। তাই বহুদিনের প্রচলিত নিয়ম: **database-কে একটা machine-এ রাখো, আর দরকার হলে সেটাকে বড় করো (scale up)।** যখন খরচ বা availability-র দাবি আর এক machine-এ মেটে না, তখন database ভাগ করো। এর ধাপগুলো (replica, তারপর sharding) M05-এ আসবে: <LessonLink id="m05-l19-leader-follower-replication" /> আর <LessonLink id="m05-l24-partitioning-sharding" />।
+
+আজকাল managed আর distributed database-এর কারণে এই নিয়ম কিছুটা বদলাচ্ছে। কিন্তু trade-off-টা এখনো আছে: data কয়েক machine-এ গেলে জটিলতা বাড়ে।
+
+### 5. বাস্তবে দুটো মিশিয়ে
+
+Vertical আর horizontal দুটোর মধ্যে একটা বেছে নিতে হবে, এমন না। ভালো system সাধারণত মিশিয়ে চলে।
+
+অনেক ছোট machine-এর চেয়ে কয়েকটা মাঝারি-বড় machine প্রায়ই ভালো: কম machine দেখাশোনা করতে হয়, কম network hop, আর প্রতিটা machine-এর OS আর monitoring-এর বাড়তি খরচ কম। যেমন 40টা 1-vCPU machine-এর বদলে 5টা 8-vCPU machine।
+
+একটা সাধারণ ছোট-মাঝারি startup-এর চেহারা: load balancer-এর পেছনে 2-4টা মাঝারি app server, আর একটা বড় database machine।
+
+### 6. Elastic না manual
+
+কে ঠিক করবে কখন machine বাড়বে?
+
+- **Manual scaling:** একজন মানুষ capacity দেখে, হিসাব করে, machine যোগ করে। যেমন sale-এর আগের রাতে 7টা server চালু করে রাখা।
+- <Term name="Elastic Scaling">Load দেখে system নিজে থেকেই machine যোগ করে বা কমায়</Term>। যেমন "CPU 70% পেরোলে একটা server যোগ করো, 30%-এর নিচে নামলে একটা বন্ধ করো"।
+
+Load আগে থেকে বোঝা না গেলে elastic কাজের, আর রাতে machine কমিয়ে খরচও বাঁচায়। কিন্তু manual system-এ অবাক হওয়ার মতো ঘটনা কম ঘটে। Elastic system ভুল নিয়মে ভুল সময়ে machine বাড়াতে বা কমাতে পারে। আর নতুন machine চালু হতে কয়েক মিনিট লাগে, তাই হঠাৎ spike-এর প্রথম মিনিটগুলো সামলাতে হাতে বাড়তি জায়গা রাখতে হয়। এটা নিয়ে পুরো lesson আছে: <LessonLink id="m09-l09-auto-scaling" />।
+
+### 7. প্রতি 10 গুণে নতুন করে ভাবো
+
+যে design 2,000 req/s-এ ঠিক চলে, সেটা 20,000-এ সাধারণত চলবে না। দ্রুত বাড়তে থাকা product-এ প্রতিবার load 10 গুণ হলে architecture আবার ভাবতে হয়, কখনো তার আগেই।
+
+আর সব system-এ খাটে এমন কোনো একটা scaling recipe নেই। কোনটা bottleneck হবে, তা নির্ভর করে workload-এর ধরনের ওপর: কতগুলো read, কতগুলো write, কতটা data, latency কত কম লাগবে।
+
+দুটো system ভাবো, দুটোতেই প্রতি সেকেন্ডে 100 MB data আসে:
+
+- A: প্রতি সেকেন্ডে 50,000টা ছোট API request, প্রতিটা 2 KB। 50,000 × 2 KB = 100,000 KB ≈ 100 MB।
+- B: প্রতি সেকেন্ডে একটা 100 MB-এর video upload।
+
+A-তে চাপ CPU আর request সামলানোয়, অনেক app server লাগবে। B-তে চাপ network আর storage-এ, কম server কিন্তু বড় bandwidth আর file storage লাগবে। Byte একই, design একদম আলাদা।
+
+## নিজে চালিয়ে দেখো
+
+নিচের diagram-এ Play চাপো। এক server থেকে scale up, তারপর scale out, আর failure-এ কী হয়, ধাপে ধাপে দেখবে। যেকোনো component-এ চাপ দিলে দেখবে সে কী করে, কেন আছে, আর বন্ধ হলে কী হয়।
+
+<ScalingDiagram />
+
+এবার নিজে সিদ্ধান্ত নাও। Traffic 2,000-এ রেখে প্রথমে vertical-এ machine-এর size বাড়াও। তারপর "একটা machine বন্ধ করো" চালু করো। একই কাজ horizontal-এ করো। শেষে traffic 12,000-এ নিয়ে vertical-এ সবচেয়ে বড় machine বেছে দেখো।
+
+<ScalingLab />
+
+যা দেখার কথা:
+
+- কম traffic-এ vertical সস্তা: 500 req/s-এ একটা Medium machine $80, horizontal-এ 3টা server আর load balancer $140।
+- 2,000 req/s-এ একটা XL machine সব সামলায়, কিন্তু machine বন্ধ করলে সব request ব্যর্থ।
+- 4টা Small server-এ 2,000 চলে, কিন্তু একটা বন্ধ হলে 3টায় capacity 1,500, তখন আবার লাইন।
+- Chart-এ vertical-এর রেখা 7,500-এর পরে থেমে যায়। সবচেয়ে বড় machine-ও 70%-এর নিচে থেকে এর বেশি নিতে পারে না।
+
+## Video
+
+<LessonVideo title="Video: Scale up না scale out" />
+
+## হিসাব করে দেখি
+
+Eid sale-এর জন্য কয়টা server লাগবে, হিসাব করি। সংখ্যাগুলো ধরে নেওয়া, কিন্তু পদ্ধতি বাস্তবেরটাই।
+
+**যা জানি:**
+
+- প্রত্যাশিত peak: 2,000 req/s।
+- এক Small server (2 vCPU) load test-এ p95 300 ms-এর নিচে রেখে নেয় 500 req/s।
+- কোনো server 70%-এর বেশি ব্যস্ত রাখব না। বাকি 30% হলো <Term name="Headroom">Capacity-র যে অংশ ইচ্ছা করে খালি রাখা হয়, হঠাৎ বাড়তি traffic বা failure সামলাতে</Term>।
+- একটা server বন্ধ হলেও চলতে হবে।
+
+<Calc
+  title="Horizontal: কয়টা Small server"
+  steps={[
+    { label: 'এক server থেকে নিরাপদে কত নেব', expression: '500 × 0.7', result: '350 req/s' },
+    { label: 'কয়টা server লাগবে', expression: '2,000 / 350', result: '5.71' },
+    { label: 'ভগ্নাংশ server হয় না, উপরে round করো', expression: 'ceil(5.71)', result: '6টা' },
+    { label: 'একটা বন্ধ হলেও চলার জন্য একটা বাড়তি (N+1)', expression: '6 + 1', result: '7টা' },
+    { label: 'যাচাই: একটা বন্ধ হলে বাকি capacity', expression: '6 × 500', result: '3,000 req/s' },
+    { label: 'তখন utilization', expression: '2,000 / 3,000', result: '67% (70%-এর নিচে)' },
+    { label: 'মাসিক খরচ (server $40, load balancer $20 ধরে)', expression: '7 × 40 + 20', result: '$300' },
+  ]}
+/>
+
+এখানে একটা বাড়তি server রাখার নিয়মের নাম <Term name="N+1 Redundancy">যতগুলো machine দরকার, তার চেয়ে একটা বেশি রাখা, যাতে একটা বন্ধ হলেও চলে</Term>।
+
+<Calc
+  title="Vertical: কোন size-এর একটা machine"
+  steps={[
+    { label: '70%-এর নিচে থাকতে কত capacity লাগবে', expression: '2,000 / 0.7', result: '2,857 req/s' },
+    { label: 'এর চেয়ে বড় প্রথম size', expression: 'XL, 16 vCPU', result: '3,600 req/s' },
+    { label: 'তখন utilization', expression: '2,000 / 3,600', result: '56%' },
+    { label: 'মাসিক খরচ', expression: 'একটা XL', result: '$320' },
+    { label: 'Failure-এর জন্য একটা standby XL আর load balancer যোগ করলে', expression: '2 × 320 + 20', result: '$660' },
+  ]}
+/>
+
+**ফল:** শুধু একটা XL machine $320-এ চলে, কিন্তু backup নেই। একই রকম ভরসা চাইলে vertical-এ খরচ $660, horizontal-এ $300।
+
+**পরের bottleneck-এর হিসাবও করে রাখো।** প্রতিটা Node.js server database-এর সাথে একটা connection pool খোলে। `pg` library-র `Pool`-এ default সর্বোচ্চ 10টা connection। PostgreSQL-এর `max_connections` সাধারণত default 100।
+
+<Calc
+  steps={[
+    { label: '7টা server-এ মোট connection', expression: '7 × 10', result: '70 (100-এর নিচে)' },
+    { label: 'Traffic বেড়ে 12টা server হলে', expression: '12 × 10', result: '120 (100 পেরিয়ে গেল)' },
+  ]}
+/>
+
+12টা server-এ নতুন connection database নেবে না, আর request error দেবে। App server বাড়ানোর সময় database-এর সীমাও হিসাবে রাখতে হয়। এর সমাধান আসবে <LessonLink id="m05-l18-connection-pooling" />-এ।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Vertical: Node.js-কে সব core ব্যবহার করানো"
+  code={clusterCode}
+  python={clusterPython}
+  input={clusterInput}
+  output={clusterOutput}
+>
+
+চারটা worker process একই port 3000-এ শোনে। `node:cluster` নতুন connection-গুলো worker-দের মধ্যে ভাগ করে দেয় (Windows ছাড়া বাকি সব OS-এ পালা করে, round robin)।
+
+এটা ছাড়া 16 vCPU-র machine কিনে লাভ প্রায় নেই, কারণ একটা Node process মূলত একটা core-এই চলে। Production-এ অনেকে নিজে এই code না লিখে PM2-এর cluster mode ব্যবহার করে। কাজ একই।
+
+খেয়াল করো: worker-রা আলাদা process, তারা memory ভাগ করে না। এক worker-এর memory-তে রাখা session আরেক worker দেখবে না। মানে এক machine-এর ভেতরেই horizontal-এর সমস্যা শুরু হয়ে গেল।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Horizontal-এর জন্য তৈরি app: health check আর কে উত্তর দিল"
+  code={statelessCode}
+  python={statelessPython}
+  input={statelessInput}
+  output={statelessOutput}
+>
+
+তিনবার একই URL-এ request, তিনটা আলাদা server উত্তর দিল। মানে load balancer কাজ ভাগ করছে।
+
+`/health` endpoint দিয়ে load balancer জানে কোন copy সুস্থ। কোনো copy উত্তর না দিলে load balancer তাকে বাদ দেয়। এটাই failover-এর ভিত্তি।
+
+সবচেয়ে গুরুত্বপূর্ণ লাইন হলো comment-টা: data আসে database থেকে। কোনো copy নিজের memory-তে cart বা session রাখলে horizontal scaling ভেঙে যায়।
+
+</CodeSample>
+
+<CodeSample
+  title="3. কয়টা server লাগবে, code দিয়ে"
+  code={serversCode}
+  python={serversPython}
+  output={serversOutput}
+>
+
+উপরের হিসাবটাই code-এ। Sale-এর আগে capacity plan করতে বা auto scaling-এর নিয়ম ঠিক করতে এমন একটা function কাজে লাগে।
+
+সাধারণ দিনেও 2টা: একটা server-এই 300 চলে, কিন্তু সেটা বন্ধ হলে দোকান বন্ধ। তাই বাড়তি একটা।
+
+`perServerRps` অনুমান করে বসিও না। নিজের app-এ load test করে মাপো (<LessonLink id="m09-l11-load-testing" />)।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কোন scaling, কখন"
+  rows={[
+    {
+      option: 'Vertical (scale up)',
+      benefits: 'Code বদলায় না। দেখাশোনা করার machine একটা। অংশগুলোর মধ্যে network-এর দেরি নেই। Database-এর মতো stateful অংশে সবচেয়ে কম জটিল।',
+      costs: 'সবচেয়ে বড় machine-এ ceiling। উপরের দিকে প্রতি request-এর খরচ বাড়ে। Single point of failure। Size বদলাতে সাধারণত restart আর downtime।',
+      chooseWhen: 'শুরুতে, যখন traffic এক machine-এ 70%-এর নিচে আঁটে। Database-এর জন্য প্রথম ধাপ হিসেবে।',
+    },
+    {
+      option: 'Horizontal (scale out)',
+      benefits: 'Ceiling প্রায় নেই। একটা machine বন্ধ হলেও চলে। ধীরে ধীরে বাড়ানো-কমানো যায়। Downtime ছাড়া update।',
+      costs: 'Load balancer লাগে। App stateless হতে হয়। বেশি machine-এ deploy আর monitoring। Database-এ চাপ বাড়ে।',
+      chooseWhen: 'Traffic এক machine-এ আর আঁটে না, অথবা downtime মেনে নেওয়া যায় না।',
+    },
+    {
+      option: 'মিশ্র (কয়েকটা বড় machine)',
+      benefits: 'Failure সামলায়, আবার machine-এর সংখ্যা কম রাখে। কম network hop।',
+      costs: 'প্রতিটা machine বড় বলে একটা বন্ধ হলে বেশি capacity একসাথে হারায়।',
+      chooseWhen: 'বেশিরভাগ বাস্তব system: 2-4টা মাঝারি app server, একটা বড় database।',
+    },
+    {
+      option: 'Elastic (নিজে থেকে)',
+      benefits: 'অপ্রত্যাশিত load সামলায়। কম traffic-এ machine কমিয়ে খরচ বাঁচায়।',
+      costs: 'নতুন machine চালু হতে কয়েক মিনিট। ভুল নিয়মে অপ্রত্যাশিত আচরণ। App stateless হওয়া আবশ্যক।',
+      chooseWhen: 'Load অনেক ওঠানামা করে আর আগে থেকে বোঝা যায় না।',
+    },
+    {
+      option: 'Manual (হাতে)',
+      benefits: 'কী হবে আগে থেকে জানা। অবাক হওয়ার মতো ঘটনা কম।',
+      costs: 'কাউকে নজর রাখতে হয়। নিরাপদ থাকতে প্রায়ই বেশি machine চালু রাখতে হয়।',
+      chooseWhen: 'Load নিয়মিত আর আগে থেকে জানা, যেমন ঘোষণা দেওয়া sale।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **ছোট app (কয়েকশো থেকে কয়েক হাজার user):** একটা machine যথেষ্ট। CPU বা RAM ফুরালে আগে size বাড়াও। তবে app বন্ধ থাকলে যদি টাকার ক্ষতি হয় (যেমন দোকান), তাহলে শুরু থেকেই দুটো ছোট server আর একটা load balancer রাখা যুক্তিসঙ্গত। Scale-এর জন্য না, availability-র জন্য।
+- **Node.js production:** এক machine-এ PM2 cluster mode বা `node:cluster` (vertical, সব core কাজে লাগানো)। কয়েক machine বা container-এ একই image চালিয়ে load balancer-এর পেছনে রাখা (horizontal)। Container আর Kubernetes আসবে M15-এ।
+- **PostgreSQL আর MongoDB:** প্রায় সব team আগে বড় machine নেয়। তারপর read বাড়লে read replica, শেষে write বা data এক machine-এ না আঁটলে sharding।
+- **Redis:** command মূলত একটা thread-এ চালায়, তাই বেশি core দিলে CPU-র দিক থেকে লাভ সীমিত। বেশি RAM দিলে বেশি data রাখা যায়। এর পরে Redis Cluster দিয়ে horizontal (M06)।
+- **Sale বা event-এর আগে:** আগের রাতে হাতে server বাড়ানো (manual), আর সাথে auto scaling চালু রাখা নিরাপত্তার জন্য। সবচেয়ে বেশি ব্যবহার হয় এই মিশ্রণটাই।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Horizontal scaling লাগবে না, যদি না downtime তোমার জন্য বড় ক্ষতি হয়। কিন্তু app-কে এখন থেকেই stateless লেখো: session Redis বা database-এ, file object storage-এ। তাহলে যেদিন দরকার হবে, সেদিন শুধু machine যোগ করলেই চলবে।
+
+## সাধারণ ভুল
+
+1. **না মেপে machine বাড়ানো।** CPU না database, কোনটা ফুরাচ্ছে না জেনে app server বাড়ালে টাকা যায়, গতি আসে না।
+2. **বড় machine-এ একটা Node process।** 16 vCPU-র দাম দিয়ে একটা core ব্যবহার করা। Cluster বা PM2 ছাড়া বাড়তি core বসে থাকে।
+3. **Session বা upload server-এর memory বা disk-এ রেখে server যোগ করা।** User বারবার logout হয়, ছবি কখনো দেখা যায় কখনো যায় না।
+4. **100% পর্যন্ত চালানোর plan।** 2,000 req/s-এর জন্য ঠিক 4টা 500-এর server নিলে একটু বাড়তি traffic বা একটা failure-এই লাইন। Headroom আর একটা বাড়তি server রাখো।
+5. **Database-এর কথা ভুলে যাওয়া।** App server 3 থেকে 15 করলে database connection আর query-ও প্রায় 5 গুণ। Database ভরে গেলে সব server একসাথে ধীর হয়।
+6. **Auto scaling-কে সাথে সাথে কাজ করে ভাবা।** নতুন machine চালু হতে কয়েক মিনিট লাগে। Sale-এর প্রথম মিনিটের ধাক্কা আগে থেকে চালু রাখা machine দিয়েই সামলাতে হয়।
+7. **Sale চলাকালীন machine-এর size বদলানো।** Vertical resize-এ সাধারণত restart লাগে। Traffic-এর চূড়ায় কয়েক মিনিট দোকান বন্ধ।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Vertical scaling (scale up) মানে machine বড় করা। Code বদলায় না, তাই শুরুতে এটাই কম ঝামেলার।',
+    'Vertical-এর সীমা: সবচেয়ে বড় machine-এর পরে কিছু নেই, উপরের দিকে খরচ বনাম লাভ কমে, আর machine একটা মানে single point of failure।',
+    'Horizontal scaling (scale out) মানে একই রকম আরও machine, সামনে load balancer। Ceiling প্রায় নেই, একটা বন্ধ হলেও চলে।',
+    'Horizontal-এর শর্ত: app stateless, আর database এখনো একটাই। Database সাধারণত অনেকদিন scale up করেই চলে।',
+    'হিসাব: ceil(peak / (প্রতি server-এর capacity × 0.7)) + 1। Capacity load test করে মাপো, অনুমান করো না।',
+    'Node.js-এ বড় machine-এর পুরো সুবিধা পেতে core-প্রতি একটা process চালাও।',
+  ]}
+/>
+
+## এরপর কী
+
+তুমি এখন 7টা app server চালাচ্ছ। Sale শুরু হলো, আর কয়েক মিনিটের মধ্যে support-এ অভিযোগ আসতে লাগল: "Cart-এ জিনিস রাখলাম, page reload করলাম, cart খালি!" আর "বারবার login করতে বলছে!"
+
+কারণ: login session আর cart রাখা ছিল server-এর memory-তে। প্রথম request গেল server 1-এ, পরেরটা server 4-এ। Server 4 এই user-কে চেনে না।
+
+Server কিছুই মনে না রাখলে নতুন server যোগ করতে কোনো বাধা থাকত না। কোন data কোথায় রাখলে যেকোনো server যেকোনো request নিতে পারে, সেটাই পরের lesson: <LessonLink id="m01-l12-stateless-stateful" />।

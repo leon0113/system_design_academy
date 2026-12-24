@@ -1,0 +1,355 @@
+import { ChangeCostLab, IncidentLab, PaymentAbstractionDiagram } from './diagrams';
+import { flagCode, flagInput, flagOutput, flagPython, logsCode, logsInput, logsOutput, logsPython, paymentCode, paymentInput, paymentOutput, paymentPython } from './code';
+
+## আজকের সমস্যা
+
+এখন পর্যন্ত তুমি ভেবেছ system ঠিকমতো চলে কি না (reliability), load বাড়লে কী হয় (scalability), আর কতক্ষণ চালু থাকে (availability)। কিন্তু দোকানের বয়স দেড় বছর হতেই অন্য রকম তিনটা কষ্ট শুরু হলো:
+
+1. নতুন একজন developer এলেন। Order কীভাবে তৈরি হয় বুঝতেই দুই সপ্তাহ গেল।
+2. Nagad যোগ করতে তিন সপ্তাহ লাগল। Payment-এর code সাতটা file-এ ছড়ানো ছিল, একটা মিস হওয়ায় refund ভেঙে গেল।
+3. রাত 3টায় checkout বন্ধ। Worker কীভাবে আবার চালু করতে হয়, জানতেন শুধু একজন, যিনি তখন ঘুমিয়ে। 85 মিনিট বন্ধ।
+
+কোনো fault-এর কারণে না, load-এর কারণেও না। সমস্যা হলো system-টাকে বোঝা, চালানো আর বদলানো কঠিন হয়ে গেছে।
+
+প্রশ্ন: **কীভাবে এমন system বানাবে, যেটা অনেক মানুষ অনেক বছর ধরে চালাতে, বুঝতে আর বদলাতে পারে?**
+
+## এক লাইনে উত্তর
+
+<Term name="Maintainability">অনেক মানুষ অনেক বছর ধরে system-টাকে চালু রাখতে, বুঝতে আর বদলাতে পারে কি না।</Term> এর তিনটা অংশ: চালানোর কষ্ট কমানো (operability), অদরকারি জটিলতা সরিয়ে system বোঝার মতো রাখা (simplicity), আর ভবিষ্যতের বদলের পথ খোলা রাখা (evolvability)।
+
+## সহজ উদাহরণ
+
+একটা বাড়ির বিদ্যুতের লাইনের কথা ভাবো।
+
+- **ভালো breaker box:** প্রতিটা switch-এর গায়ে লেখা কোন ঘরের। কোথাও short হলে একটা switch নামিয়ে ঠিক করা যায়, পুরো বাড়ি অন্ধকার না করে। এটা operability।
+- **গোছানো তার:** প্রতিটা তার pipe-এর ভেতর দিয়ে, রঙ দেখে বোঝা যায় কোনটা কী। নতুন মিস্ত্রি এসেই বুঝতে পারেন। জট পাকানো তারে একটা ঠিক করতে গিয়ে আরেকটা কাটে। এটা simplicity।
+- **ফাঁকা pipe রাখা:** দেয়ালে আগে থেকে একটা খালি pipe, যাতে পরে AC-র লাইন টানতে দেয়াল ভাঙতে না হয়। এটা evolvability।
+
+**এই তুলনা কোথায় মেলে না:** বাড়ির লাইন বছরে একবার বদলায়, একজন মিস্ত্রি করেন। Software সপ্তাহে কয়েকবার বদলায়, একসাথে অনেকজন। আর software-এর "তার" চোখে দেখা যায় না: জটটা ধরা পড়ে তখনই, যখন একটা বদল আরেক জায়গায় কিছু ভাঙে। তাই এখানে গোছানো রাখার দাম আরও বেশি।
+
+## ধাপে ধাপে
+
+### 1. খরচ কোথায় যায়
+
+Software বানানো শুরু, শেষ না। Launch-এর পর বছরের পর বছর কাজ চলে:
+
+- bug ঠিক করা
+- system চালু রাখা, সমস্যা হলে কারণ খোঁজা
+- নতুন platform-এ নেওয়া (নতুন Node.js version, নতুন cloud)
+- নতুন প্রয়োজনে বদলানো, নতুন feature যোগ
+- আগের শর্টকাটগুলোর দাম মেটানো
+
+শেষেরটার একটা নাম আছে: <Term name="Technical Debt">আজ দ্রুত কাজ শেষ করতে নেওয়া শর্টকাট, যার দাম পরে প্রতিটা বদলে একটু একটু করে দিতে হয়।</Term> ঋণের মতোই: অল্প নেওয়া কাজের, কিন্তু সুদ জমতে থাকলে প্রতিটা নতুন feature ধীর হয়।
+
+বেশিরভাগ developer পুরনো ("legacy") system-এ কাজ করতে পছন্দ করেন না: অন্যের ভুল, পুরনো tool, এমন কাজে লাগানো যার জন্য বানানো হয়নি। প্রতিটা legacy system নিজের মতো করে কষ্টের। তাই লক্ষ্য হলো আজ এমনভাবে বানানো, যাতে আমাদের system নিজেই কাল legacy-র কষ্ট না হয়ে ওঠে।
+
+### 2. তিনটা নীতি
+
+- **Operability:** যারা system চালায়, তাদের প্রতিদিনের কাজ যেন মসৃণ হয়।
+- **Simplicity:** নতুন engineer যেন system বুঝতে পারে। এটা user interface-এর সরলতা না, ভেতরের গঠনের।
+- **Evolvability:** প্রয়োজন বদলালে system যেন কম খরচে আর কম ঝুঁকিতে বদলানো যায়।
+
+Reliability আর scalability-র মতো এখানেও কোনো এক-লাইনের সমাধান নেই। এগুলো ভাবনার দিক, যেগুলো প্রতিটা design সিদ্ধান্তে মনে রাখতে হয়।
+
+### 3. Operability: চালু রাখার কাজ
+
+<Term name="Operability">System-কে প্রতিদিন চালু রাখার কাজ (monitoring, deploy, সমস্যা সারানো) কতটা কম ঝামেলায় করা যায়।</Term>
+
+ছোট team-এ এই কাজ developer-রাই করে। কাজগুলো:
+
+- system-এর অবস্থা দেখা, খারাপ হলে দ্রুত ঠিক করা
+- সমস্যার কারণ খোঁজা: crash, ধীরতা
+- software আর platform update রাখা, বিশেষ করে security patch
+- এক system-এর বদল আরেকটায় কী প্রভাব ফেলে, তার খেয়াল রাখা
+- ভবিষ্যতের সমস্যা আগে দেখা: disk কবে ভরবে, Eid-এ কত capacity লাগবে
+- deploy আর config-এর নিয়ম আর tool ঠিক করা
+- বড় কাজ: এক cloud থেকে আরেকটায় নেওয়া
+- config বদলালেও security ঠিক রাখা
+- system সম্পর্কে জ্ঞান ধরে রাখা, মানুষ চলে গেলেও
+
+শেষেরটা প্রায়ই ভুলে যাওয়া হয়। রাত 3টার ঘটনার আসল কারণ: worker চালু করার জ্ঞান ছিল একজনের মাথায়, কোথাও লেখা ছিল না।
+
+একটা কথা মনে রাখার মতো: ভালো operations খারাপ software-এর অনেক দুর্বলতা সামলে নিতে পারে, কিন্তু ভালো software-ও খারাপ operations-এ নির্ভরযোগ্যভাবে চলে না। কিছু কাজ স্বয়ংক্রিয় করা যায় আর করা উচিত। কিন্তু সেই স্বয়ংক্রিয় ব্যবস্থা বানানো আর ঠিক আছে কি না দেখা, সেটা মানুষেরই কাজ।
+
+### 4. System নিজে কীভাবে চালানোর ঝামেলা কমায়
+
+ভালো system রুটিন কাজগুলো হালকা করে, যাতে মানুষ বড় কাজে সময় দিতে পারে:
+
+1. **ভেতরটা দেখা যায়:** Metric, dashboard, আর এমন log যেখানে একটা request-এর সব লাইন একসাথে খোঁজা যায়।
+2. **স্বয়ংক্রিয় করা যায়:** Deploy, rollback, backup সব script বা pipeline দিয়ে, প্রচলিত tool-এর সাথে মেলে।
+3. **কোনো একটা machine-এর ওপর নির্ভর না:** যেকোনো machine maintenance-এ নামানো যায়, বাকিরা চালায়।
+4. **লেখা জ্ঞান আর পরিষ্কার নিয়ম:** "X করলে Y হবে", এটা জানা। জানা সমস্যার জন্য <Term name="Runbook">জানা কোনো সমস্যা হলে কী কী ধাপে সারাতে হবে, তার লেখা নির্দেশ।</Term>
+5. **ভালো default, কিন্তু বদলানোর স্বাধীনতা:** Timeout 2 সেকেন্ড default, কিন্তু একটা ধীর partner-এর জন্য বাড়ানো যায়।
+6. **নিজে সেরে ওঠে, কিন্তু মানুষ নিয়ন্ত্রণ নিতে পারে:** Crash করলে নিজে restart। কিন্তু বারবার crash হলে alert, আর দরকার হলে মানুষ হাতে থামাতে পারে।
+7. **অবাক করে না:** একই কাজে একই ফল। Deploy-এর সময় অদ্ভুত আচরণ না।
+
+### 5. Simplicity: জটিলতা কীভাবে জমে
+
+ছোট project-এ code পরিষ্কার আর পড়তে আরাম। Project বড় হতে থাকলে প্রায়ই জট পাকে। চরম অবস্থাকে বলা হয় "big ball of mud": সব কিছু সবকিছুর সাথে জড়ানো, কোথা থেকে শুরু বোঝা যায় না।
+
+জটিলতার লক্ষণ:
+
+- অবস্থার সংখ্যা বিস্ফোরণ: order-এর তিনটা status field, যেগুলোর মিলিয়ে 8 রকম অবস্থা, তার অর্ধেক অর্থহীন
+- module-গুলো শক্ত করে জড়ানো: cart বদলালে invoice ভাঙে
+- জট পাকানো নির্ভরতা: A ডাকে B-কে, B ডাকে C-কে, C আবার A-কে
+- একই জিনিসের নানা নাম: কোথাও `customer`, কোথাও `user`, কোথাও `buyer`
+- গতির জন্য করা কৌশল যা কেউ আর বোঝে না
+- অন্য জায়গার ভুল ঢাকতে বিশেষ নিয়ম: "যদি order id 4,000-এর কম হয়, তাহলে…"
+
+জটিলতা সবাইকে ধীর করে। আর বড় বিপদ: বোঝা কঠিন হলে লুকানো ধারণা আর অপ্রত্যাশিত প্রভাব চোখ এড়ায়। Nagad যোগ করতে গিয়ে refund ভাঙা ঠিক এমনই। <LessonLink id="m01-l03-reliability" section="5. মানুষের ভুল: সবচেয়ে বড় কারণ">মানুষের ভুল</LessonLink> সবচেয়ে বড় কারণ, আর জটিল system-এ ভুল করার সুযোগ অনেক বেশি।
+
+### 6. দুই রকম জটিলতা
+
+সব জটিলতা খারাপ না। কিছু জটিলতা সমস্যারই অংশ:
+
+- একটা order-এ অনেক product, প্রতিটার আলাদা দাম, discount, VAT
+- payment ব্যর্থ হলে customer-কে জানানো, stock ফেরত দেওয়া
+
+এগুলো সরানো যায় না, কারণ ব্যবসাই এমন। বাকিটা আসে শুধু আমাদের বানানোর ধরন থেকে: <Term name="Accidental Complexity">যে জটিলতা সমস্যা থেকে আসে না, শুধু আমাদের বানানোর ধরন থেকে আসে।</Term>
+
+তিনটা status field যেগুলো একে অপরের সাথে মেলে না, accidental। Business-এর দরকার একটাই status: `pending → paid → shipped → delivered`। Simplicity মানে feature কমানো না। মানে এই accidental অংশ সরানো।
+
+### 7. Abstraction: জটিলতা লুকানোর সেরা উপায়
+
+<Term name="Abstraction">অনেক খুঁটিনাটি একটা পরিষ্কার interface-এর পেছনে লুকানো, যাতে ব্যবহারকারীকে ভেতরের কথা ভাবতে না হয়।</Term>
+
+তুমি প্রতিদিন abstraction ব্যবহার করো:
+
+- **TypeScript বা Python:** CPU register, machine code, system call লুকিয়ে রাখে। নিচে সেগুলোই চলে, তুমি সরাসরি ভাবো না।
+- **SQL:** Disk-এ data কীভাবে সাজানো, একসাথে অনেকে লিখলে কী হয়, crash-এর পর কী অবস্থা, সব লুকানো। তুমি শুধু লেখো `SELECT … WHERE …`।
+
+নিজের code-এও একই কাজ করা যায়। সাতটা feature-এ ছড়ানো "bKash হলে এটা, Nagad হলে ওটা" না লিখে একটা `PaymentProvider` interface: `charge()`, `refund()`। প্রতিটা provider-এর সব খুঁটিনাটি তার নিজের একটা file-এ।
+
+ভালো abstraction-এর দুটো লাভ: জটিলতা এক জায়গায় আটকে থাকে, আর সেটা অনেক জায়গায় আবার ব্যবহার হয়। একটা adapter-এর bug ঠিক করলে সব feature উপকার পায়।
+
+কিন্তু দুটো সতর্কতা:
+
+- **ভালো abstraction খুঁজে পাওয়া কঠিন।** ভুল আকারের interface বানালে প্রতিটা নতুন provider-এ সেটাকে বাঁকাতে হয়, আর জটিলতা বাড়ে। বিশেষ করে distributed system-এ ভালো abstraction খুব কম।
+- **আগেভাগে abstraction নিজেই জটিলতা।** একটা provider-এ interface আর adapter মানে একটা অদরকারি স্তর। সাধারণ নিয়ম: দ্বিতীয়টা সত্যিই আসছে, এটা স্পষ্ট হলে তখন বানাও।
+
+### 8. Evolvability: বদলের জন্য তৈরি থাকা
+
+প্রয়োজন কখনো স্থির থাকে না: নতুন তথ্য জানা যায়, অপ্রত্যাশিত ব্যবহার আসে, ব্যবসার অগ্রাধিকার বদলায়, user নতুন feature চায়, নতুন platform আসে, আইন বদলায়, আর system বড় হলে architecture বদলাতে হয়।
+
+<Term name="Evolvability">নতুন প্রয়োজন এলে system-কে কতটা কম খরচে আর কম ঝুঁকিতে বদলানো যায়।</Term>
+
+ছোট পরিসরে (কয়েকটা file) এর tool পরিচিত: ভালো test, আর <Term name="Refactoring">বাইরের আচরণ না বদলে code-এর ভেতরের গঠন পরিষ্কার করা।</Term> Test থাকলে refactor-এর পর নিশ্চিত হওয়া যায় কিছু ভাঙেনি। Agile-এর মতো কাজের ধরন ছোট ছোট ধাপে বদলানোকে স্বাভাবিক করে।
+
+বড় পরিসরে প্রশ্নটা কঠিন। <LessonLink id="m01-l04-describing-load" />-এর feed মনে করো: pull থেকে push-এ নিতে হবে, দোকান চালু রেখে, লাখ customer-এর জন্য। এক রাতে সব বদলানো বিপজ্জনক। পথ হলো:
+
+1. নতুন push-feed পুরনোটার পাশে বানাও, পুরনোটা চালু রেখে।
+2. <Term name="Feature Flag">Deploy ছাড়াই config বদলে কোনো feature কার জন্য চালু বা বন্ধ, তা ঠিক করার ব্যবস্থা।</Term> দিয়ে আগে 1% customer-কে নতুনটা দাও।
+3. Error rate আর latency দেখো। ঠিক থাকলে 10%, 50%, 100%।
+4. সমস্যা হলে config বদলে সাথে সাথে 0%। নতুন deploy লাগে না।
+5. সবাই নতুনটায় চলে গেলে পুরনো code সরাও।
+
+Evolvability simplicity-র সাথে জড়ানো: যে system বোঝা যায়, সেটাই বদলানো যায়।
+
+### 9. Maintainability কীভাবে মাপবে
+
+"আমাদের code maintainable" কথাটাও scalability-র মতো একা কিছু বলে না। কয়েকটা সংখ্যা ভালো ইঙ্গিত দেয়:
+
+- **একটা বদল code-এ ঢোকা থেকে production-এ যেতে কত সময়:** দিন না সপ্তাহ?
+- **কত ঘন ঘন deploy হয়:** ছোট আর ঘন deploy মানে প্রতিটার ঝুঁকি কম।
+- **কত শতাংশ deploy সমস্যা ঘটায়।**
+- **সমস্যা হলে সারাতে কত সময় (MTTR):** <LessonLink id="m01-l06-availability-nines" />-এ দেখেছ এটা availability-তে কতটা প্রভাব ফেলে।
+
+DORA নামের একটা গবেষণা দল এই চারটা সংখ্যাকে software team-এর কাজের মান মাপার মূল সূচক হিসেবে জনপ্রিয় করেছে। এর বাইরে, একজন নতুন developer কত দিনে প্রথম বদল production-এ পাঠাতে পারে, সেটাও খুব কাজের প্রশ্ন।
+
+## নিজে চালিয়ে দেখো
+
+আগে দেখো payment code ছড়ানো থাকলে আর এক জায়গায় থাকলে বদল কেমন দেখায়।
+
+<PaymentAbstractionDiagram />
+
+এবার রাত 3টার ঘটনা নিজে চালাও।
+
+<IncidentLab />
+
+যা দেখার কথা:
+
+- **কিছু ছাড়া, ভুল deploy:** টের পেতে 30, কারণ খুঁজতে 30, ঠিক করতে 25, মোট 85 মিনিট। মাসের পুরো 99.9% budget একটা ঘটনাতেই শেষ।
+- **শুধু alert:** 57 মিনিট। সবচেয়ে বড় একক লাভ, কারণ সবচেয়ে বেশি সময় যাচ্ছিল কেউ না জানায়।
+- **সব চালু:** 8.5 মিনিট। 10 গুণ কম, একটা লাইন নতুন feature code ছাড়াই।
+- **Worker crash + Auto restart:** 1 মিনিট, নিজে থেকে সেরে ওঠে। কিন্তু কারণ খোঁজা বাকি।
+
+তারপর বদলের খরচ।
+
+<ChangeCostLab />
+
+- **1টা provider:** ছড়ানো design-এ 7টা test, abstraction-এ 8টা। শুরুতে abstraction-এর কোনো লাভ নেই।
+- **4টা provider:** 28 বনাম 11 test। নতুন provider-এ 7টা file বনাম 2টা।
+- **6টা provider:** 42 বনাম 13। পার্থক্য প্রতিটা provider-এ বাড়তে থাকে।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: operability থেকে availability।** মাসে 3টা ঘটনা।
+
+<Calc
+  title="Tool ছাড়া বনাম সব tool সহ"
+  steps={[
+    { label: 'Tool ছাড়া: মাসে বন্ধ', expression: '3 × 85 মিনিট', result: '255 মিনিট' },
+    { label: 'Availability', expression: '1 − 255 / 43,200', result: 'প্রায় 99.41%' },
+    { label: 'সব tool সহ: মাসে বন্ধ', expression: '3 × 8.5 মিনিট', result: '25.5 মিনিট' },
+    { label: 'Availability', expression: '1 − 25.5 / 43,200', result: 'প্রায় 99.94%' },
+  ]}
+/>
+
+একই সংখ্যক fault, একই code। শুধু চালানোর ব্যবস্থা বদলে 99.41% থেকে 99.94%। <LessonLink id="m01-l06-availability-nines" />-এর lab-এ দ্বিতীয় server আর replica দিয়ে যে লাভ পেয়েছিলে, এখানে প্রায় একই লাভ machine কেনা ছাড়াই।
+
+**হিসাব 2: নতুন payment provider-এর খরচ।** 7টা feature, এখন 4টা provider। প্রতিটা বদল-আর-test জায়গায় গড়ে 30 মিনিট ধরি।
+
+<Calc
+  title="সব feature × সব provider test করতে"
+  steps={[
+    { label: 'ছড়ানো: test-এর সংখ্যা', expression: '7 × 4', result: '28টা' },
+    { label: 'ছড়ানো: সময়', expression: '28 × 30 মিনিট', result: '14 ঘণ্টা' },
+    { label: 'Abstraction: test-এর সংখ্যা', expression: '7 + 4', result: '11টা' },
+    { label: 'Abstraction: সময়', expression: '11 × 30 মিনিট', result: '5.5 ঘণ্টা' },
+    { label: '5ম provider যোগ করলে বাড়তি test', expression: 'ছড়ানো 7 বনাম abstraction 1', result: '7 গুণ কম কাজ' },
+  ]}
+/>
+
+**হিসাব 3: feature flag কতটা ঝুঁকি কমায়।** প্রতি সেকেন্ডে 3,000 বার feed খোলা হয়। নতুন feed-এ একটা bug আছে, ধরা পড়তে 10 মিনিট লাগে।
+
+<Calc
+  title="10 মিনিটে কতগুলো feed খোলা ভুল দেখল"
+  steps={[
+    { label: '10 মিনিটে মোট feed খোলা', expression: '3,000 × 600 সেকেন্ড', result: '18,00,000' },
+    { label: 'সবাইকে একসাথে দিলে (100%)', expression: '18,00,000 × 1.00', result: '18,00,000' },
+    { label: 'আগে 1%-কে দিলে', expression: '18,00,000 × 0.01', result: '18,000' },
+  ]}
+/>
+
+একই bug, 100 গুণ কম মানুষ ভোগে। আর বন্ধ করতে config-এ একটা সংখ্যা বদলানো, deploy না।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Operability: request id সহ structured log"
+  code={logsCode}
+  input={logsInput}
+  output={logsOutput}
+  python={logsPython}
+>
+
+প্রতিটা request ঢোকার সময় একটা id পায় (বাইরে থেকে `x-request-id` এলে সেটাই)। সেই request-এর প্রতিটা log লাইনে id আর route থাকে। Log লেখা হয় JSON-এ, তাই পরে search tool-এ `requestId = "5f0c…e2"` খুঁজলেই একটা ব্যর্থ checkout-এর পুরো গল্প পাওয়া যায়।
+
+Error response-এও `requestId` ফেরত যায়। Customer support-এ অভিযোগ এলে সেই id দিয়ে সরাসরি log খোঁজা যায়, "আনুমানিক রাত 3টার দিকে" দিয়ে হাতড়াতে হয় না।
+
+এটাই রাত 3টার "কারণ খোঁজা" ধাপকে 30 থেকে 15 মিনিটে নামায়। Node.js-এ pino খুব প্রচলিত দ্রুত JSON logger। পুরো logging, metric আর trace-এর কাঠামো আসবে <LessonLink id="m15-l05-logs-metrics-traces" />-এ।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Simplicity: payment-এর জন্য একটা abstraction"
+  code={paymentCode}
+  input={paymentInput}
+  output={paymentOutput}
+  python={paymentPython}
+>
+
+`PaymentProvider` interface-এ শুধু দুটো কাজ: `charge` আর `refund`, ফল একই আকারে (`ChargeResult`)। bKash-এর নিজস্ব error code, signature, URL, সব `BkashProvider`-এর ভেতরে। Checkout জানে না কোন provider।
+
+নতুন provider মানে: একটা নতুন class, আর registry-তে এক লাইন। কোনো feature-এর code ছুঁতে হয় না।
+
+অচেনা provider চাইলে পরিষ্কার error, নীরবে ভুল কিছু না। এটাও operability: সমস্যা হলে কী হলো সেটা স্পষ্ট।
+
+এই একই নকশা এই app-এর voice script-এও আছে: Fish Audio আর ElevenLabs একটা `VoiceProvider` interface-এর পেছনে। একটার credit শেষ হলে আরেকটায় যাওয়ার code কোনো provider-এর খুঁটিনাটি জানে না।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Evolvability: percentage feature flag"
+  code={flagCode}
+  input={flagInput}
+  output={flagOutput}
+  python={flagPython}
+>
+
+প্রতিটা customer-এর id আর flag-এর নাম মিলিয়ে hash করে 0 থেকে 99-এর মধ্যে একটা সংখ্যা। সংখ্যাটা flag-এর percentage-এর কম হলে নতুন feed।
+
+Hash ব্যবহারের কারণ: একই customer প্রতিবার একই উত্তর পায় (output-এ customer-42 দুবারই false)। এলোমেলো `Math.random()` দিলে একজন customer একবার নতুন, একবার পুরনো feed দেখত, যা বিভ্রান্তিকর আর মাপাও কঠিন।
+
+10,000 customer-এ 1,970 জন পেল, প্রায় ঠিক 20%। Percentage 20 থেকে 0 করলে সবাই সাথে সাথে পুরনো feed-এ। বাস্তবে `flags` object-টা code-এ না রেখে database বা config service-এ রাখা হয়, যাতে বদলাতে deploy লাগে না।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Maintainability-র কয়েকটা সাধারণ সিদ্ধান্ত"
+  rows={[
+    {
+      option: 'দ্রুত শর্টকাট (technical debt নেওয়া)',
+      benefits: 'আজকের deadline ধরা যায়। Idea যাচাইয়ের সময় খুব কাজের।',
+      costs: 'প্রতিটা পরের বদল ধীর আর ঝুঁকির। সুদ জমতে থাকে।',
+      chooseWhen: 'সচেতনভাবে, লিখে রেখে, আর কবে শোধ হবে তা ঠিক করে।',
+    },
+    {
+      option: 'আগেভাগে abstraction',
+      benefits: 'ভবিষ্যৎ যদি আন্দাজমতো আসে, তখন বদল দ্রুত।',
+      costs: 'আজ একটা বাড়তি স্তর। আন্দাজ ভুল হলে interface-টাও ভুল আকারের।',
+      chooseWhen: 'দ্বিতীয় ব্যবহার সত্যিই আসছে, বা বাইরের একটা service-কে আলাদা রাখা দরকার।',
+    },
+    {
+      option: 'Self-healing (auto restart, auto failover)',
+      benefits: 'অনেক সমস্যা মানুষ জাগার আগেই মেটে। MTTR অনেক কম।',
+      costs: 'কারণ লুকিয়ে যেতে পারে। ভুল স্বয়ংক্রিয়তা নিজেই সমস্যা বাড়াতে পারে।',
+      chooseWhen: 'সাথে alert আর মানুষের হাতে নিয়ন্ত্রণ নেওয়ার পথ থাকলে।',
+    },
+    {
+      option: 'পুরো rewrite বনাম ধাপে ধাপে refactor',
+      benefits: 'Rewrite: পরিষ্কার শুরু। Refactor: প্রতিটা ধাপ ছোট, চালু system-এ।',
+      costs: 'Rewrite: মাসের পর মাস দুটো system, পুরনোটার লুকানো নিয়ম হারায়। Refactor: ধৈর্য লাগে।',
+      chooseWhen: 'প্রায় সবসময় ধাপে ধাপে। Rewrite শুধু খুব ছোট অংশে, বা platform-ই বদলাতে হলে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Node.js-এ:** pino দিয়ে JSON log, PM2 বা systemd দিয়ে auto restart, GitHub Actions-এ test পাস না হলে deploy না।
+- **FastAPI-তে:** Pydantic model দিয়ে স্পষ্ট data-র আকার, যা নিজেই documentation। `structlog` বা নিজের JSON formatter দিয়ে log।
+- **Runbook:** Repo-তে একটা `docs/runbook.md`: "disk ভরে গেলে", "payment gateway বন্ধ হলে", "rollback কীভাবে"। রাত 3টায় যে-কেউ পড়ে কাজ করতে পারে।
+- **Feature flag:** ছোট app-এ database-এর একটা table যথেষ্ট। বড় team-এ আলাদা flag service।
+- **Code review:** দ্বিতীয় একজন code পড়তে পারছে কি না, সেটাই simplicity-র সবচেয়ে সরাসরি পরীক্ষা।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** তিনটা এখনই: JSON log-এ request id, একটা runbook file যেখানে deploy, rollback আর সাধারণ সমস্যার ধাপ লেখা, আর একই জিনিসের একটাই নাম পুরো code-এ। Abstraction আর feature flag আসবে যখন দ্বিতীয় provider বা ঝুঁকির বড় বদল আসবে।
+
+## সাধারণ ভুল
+
+1. **জ্ঞান একজনের মাথায় রাখা।** তিনি ছুটিতে বা ঘুমে থাকলে পুরো system অসহায়। লিখে রাখো।
+2. **Log আছে, কিন্তু খোঁজা যায় না।** সাধারণ text log, request id নেই, প্রতিটা server-এ আলাদা। রাত 3টায় এগুলো প্রায় অকেজো।
+3. **সব কিছুর আগেভাগে abstraction।** একটা provider-এর জন্য তিন স্তর interface, factory, adapter। নতুন developer-এর জন্য বাড়তি জট।
+4. **একই জিনিসের অনেক নাম, একই তথ্যের অনেক copy।** `user`, `customer`, `buyer`; তিনটা status field। এগুলোই accidental complexity-র বড় উৎস।
+5. **বড় rewrite-এর স্বপ্ন।** মাসের পর মাস দুটো system চালাতে হয়, আর পুরনোটার শেখা নিয়মগুলো হারিয়ে যায়।
+6. **Self-healing দিয়ে কারণ ঢেকে ফেলা।** Worker দিনে 50 বার restart হচ্ছে, কেউ জানে না।
+7. **Test ছাড়া refactor।** কিছু ভাঙল কি না জানার উপায় নেই, তাই কেউ পরিষ্কার করতে সাহস পায় না, আর জট বাড়তে থাকে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Software-এর বেশিরভাগ খরচ launch-এর পরে: চালু রাখা, সারানো, বদলানো। Maintainability মানে অনেক মানুষ অনেক বছর ধরে এগুলো করতে পারে।',
+    'Operability: ভেতরটা দেখা যায়, কাজ স্বয়ংক্রিয়, কোনো একটা machine বা মানুষের ওপর নির্ভর না, লেখা runbook, আর নিজে সেরে ওঠে কিন্তু মানুষ নিয়ন্ত্রণ নিতে পারে।',
+    'Simplicity মানে feature কমানো না, accidental complexity সরানো: যে জটিলতা শুধু আমাদের বানানোর ধরন থেকে এসেছে।',
+    'Abstraction জটিলতা এক জায়গায় আটকে রাখে (যেমন PaymentProvider)। কিন্তু আগেভাগে বানানো abstraction নিজেই জটিলতা।',
+    'Evolvability: ছোট, ফেরানো যায় এমন ধাপে বদল। Test, refactoring আর feature flag এর মূল tool।',
+    'Alert, log আর rollback-এর মতো চালানোর tool প্রায়ই বাড়তি machine-এর মতোই availability বাড়ায়।',
+  ]}
+/>
+
+## এরপর কী
+
+M01-এর প্রথম অংশ শেষ: তুমি জানো system-এর কাছে কী চাইতে হয় (requirement), আর ভালো system-এর চারটা গুণ কীভাবে মাপে: reliability, scalability, availability, maintainability।
+
+এবার সংখ্যা নিয়ে আরও সাহসী হওয়ার পালা। Interview-এ বা নতুন feature-এর আগে প্রায়ই প্রশ্ন আসে: "এর জন্য কতগুলো server লাগবে? কত storage? কত bandwidth?" এর উত্তর দিতে কিছু সংখ্যা মুখস্থ থাকা দরকার: memory থেকে পড়তে কত সময়, disk থেকে কত, network-এ এক দেশ থেকে আরেক দেশে কত, আর 2-এর ঘাত দিয়ে KB, MB, GB, TB। পরের lesson: <LessonLink id="m01-l08-estimation-numbers" />।
