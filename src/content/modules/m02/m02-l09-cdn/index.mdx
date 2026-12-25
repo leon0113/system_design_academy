@@ -1,0 +1,345 @@
+import { CdnFlowDiagram, CdnLab } from './diagrams';
+import { edgeCode, edgeInput, edgeOutput, edgePython, fallbackCode, fallbackInput, fallbackOutput, fallbackPython, realcdnCode, realcdnInput, realcdnOutput, realcdnPython } from './code';
+
+## আজকের সমস্যা
+
+<LessonLink id="m02-l08-nginx" />-এর পরে তোমার দোকান ভালো অবস্থায়। Nginx static file দিচ্ছে, gzip করছে, hash করা file-এ এক বছরের cache বলছে। Server আছে Singapore-এ।
+
+এখন দোকানের customer আসছে Dhaka, Chattogram, আর প্রবাসী বাংলাদেশিরা London আর New York থেকে।
+
+- Dhaka থেকে Singapore-এর round trip ধরো 60 ms। নতুন connection-এ TCP + TLS + request: 3 × 60 = 180 ms, প্রথম byte আসার আগেই।
+- London থেকে ধরো 170 ms। 3 × 170 = 510 ms, প্রায় আধা সেকেন্ড, শুধু একটা ছবির প্রথম byte-এর জন্য।
+
+File যত ছোটই করো, এই সময় কমে না। দেরিটা server-এ না, **দূরত্বে**। Fiber-এর ভেতরে আলোর গতির একটা সীমা আছে।
+
+আর ঈদের sale-এ একসাথে 50,000 জন home page খুললে প্রতিটা ছবি, প্রতিটা JS file Singapore-এর একটা server থেকেই যাচ্ছে।
+
+প্রশ্ন: **File-গুলোকে customer-এর কাছে কীভাবে নেওয়া যায়, আর origin-এর চাপ কীভাবে কমানো যায়?**
+
+## এক লাইনে উত্তর
+
+CDN হলো পৃথিবীর অনেক শহরে ছড়ানো server-এর জাল। Customer সবচেয়ে কাছের edge-এ যায়; edge-এ file থাকলে সেখান থেকেই দেয় (hit), না থাকলে একবার তোমার origin থেকে এনে TTL পর্যন্ত রাখে (miss)। ফলে round trip ছোট, আর origin শুধু miss-গুলো দেখে।
+
+## সহজ উদাহরণ
+
+একটা বই-প্রকাশনী, ছাপাখানা Dhaka-য়। প্রতিটা বই Dhaka থেকে courier করলে Sylhet বা Rajshahi-র পাঠক দিনের পর দিন অপেক্ষা করে। তাই প্রকাশনী প্রতিটা জেলায় একটা দোকান রাখে। জনপ্রিয় বই দোকানে মজুত থাকে, পাঠক সেদিনই পায়। কেউ কম-চলা বই চাইলে দোকান একবার Dhaka থেকে আনিয়ে নেয়, আর কিছুদিন তাকে রাখে।
+
+- ছাপাখানা = **origin**, জেলার দোকান = **edge**, তাকে রাখার মেয়াদ = **TTL**।
+
+উদাহরণ কোথায় মেলে না:
+
+- বই বদলায় না, কিন্তু তোমার file বদলায়। নতুন edition এলে দোকানে পুরোনোটা থাকলে সমস্যা। এর সমাধান (purge আর নতুন নাম) এই lesson-এর বড় অংশ।
+- দোকানের মজুত সবার জন্য একই। কিন্তু কিছু উত্তর একজন customer-এর নিজের (তার cart, তার address)। সেগুলো edge-এ রাখলে ভয়ানক ভুল।
+
+## ধাপে ধাপে
+
+### 1. CDN, edge আর origin
+
+<Term name="CDN">Content Delivery Network: পৃথিবীর নানা শহরে ছড়ানো server-এর জাল, যা তোমার file-এর copy রেখে user-কে সবচেয়ে কাছেরটা থেকে দেয়।</Term>
+
+<Term name="Edge Server">CDN-এর যে server user-এর কাছাকাছি শহরে বসে, user-এর request নেয় আর cache থেকে উত্তর দেয়।</Term> এক শহরের edge-গুলোর দলকে প্রায়ই PoP (point of presence) বলে।
+
+<Term name="Origin Server">তোমার নিজের যে server বা storage-এ file-এর মূল copy থাকে; CDN না পেলে এখান থেকে আনে।</Term> Origin হতে পারে তোমার Nginx, অথবা S3-এর মতো object storage (<LessonLink id="m13-l01-object-storage" />)।
+
+CDN সবচেয়ে ভালো কাজ করে <Term name="Static Content">যে file সবার জন্য একই আর প্রতি request-এ বানাতে হয় না, যেমন ছবি, JS, CSS, font।</Term> উপর। Video-ও, যেটা আসলে অনেক ছোট ছোট file।
+
+আসলে CDN একটা বিশাল, সারা পৃথিবীতে ছড়ানো reverse proxy, cache সহ (<LessonLink id="m02-l07-forward-reverse-proxy" section="8. এক পরিবার: LB, API gateway, CDN" />)।
+
+### 2. Customer কাছের edge-এ যায় কীভাবে
+
+দুই উপায়, অনেক CDN দুটোই মেলায়:
+
+- **DNS দিয়ে:** তুমি `cdn.shop.example.com`-কে CNAME দিয়ে CDN-এর নামে পাঠাও। CDN-এর DNS প্রশ্নকর্তার অবস্থান দেখে কাছের edge-এর IP দেয় (<LessonLink id="m02-l02-dns" section="7. DNS দিয়ে traffic ভাগ" />)।
+- **Anycast দিয়ে:** সব edge একই IP ঘোষণা করে; internet-এর routing নিজেই packet সবচেয়ে কাছের edge-এ নেয়। একটা edge বন্ধ হলে packet পরের কাছেরটায় যায়।
+
+### 3. Pull CDN: miss, hit আর TTL
+
+প্রচলিত CDN "pull" ধরনের: edge নিজে origin থেকে টেনে আনে, যখন দরকার।
+
+1. Customer চাইল `/img/shoe-42.webp`। Edge-এ নেই: <Term name="Cache Miss">চাওয়া জিনিস cache-এ নেই বা মেয়াদ শেষ, তাই মূল উৎস থেকে আনতে হলো।</Term>
+2. Edge origin থেকে আনল। Origin-এর header বলল কতক্ষণ রাখা যাবে।
+3. Edge রাখল আর customer-কে দিল।
+4. পরের customer একই file চাইল, মেয়াদ আছে: <Term name="Cache Hit">চাওয়া জিনিস cache-এ পাওয়া গেল, তাই মূল উৎসে যেতে হলো না।</Term> Origin জানলই না।
+5. TTL শেষ হলে পরের request আবার miss। (অনেক CDN তখন `ETag` দিয়ে জিজ্ঞেস করে "বদলেছে?"; না বদলালে origin শুধু 304 দেয়, body না।)
+
+মোট request-এর কত ভাগ hit, সেটা <Term name="Hit Ratio">মোট request-এর কত ভাগ cache থেকে উত্তর পেল।</Term> CDN-এর সবচেয়ে গুরুত্বপূর্ণ সংখ্যা।
+
+**Push CDN:** তুমি নিজে আগে থেকে file upload করো, edge টানে না। বড় video-র মতো জিনিস, যা আগে থেকে জানা আর অনেক বড়, সেখানে কাজে লাগে। কিন্তু কী কোথায় রাখবে আর কখন মুছবে, সেটা তোমার দায়িত্ব।
+
+মনে রেখো: প্রতিটা edge-এর cache আলাদা। Dhaka-র edge-এ থাকলেও London-এর edge-এ প্রথমবার miss। অনেক CDN মাঝখানে একটা স্তর (origin shield বা tiered cache) রাখে: edge-এর miss আগে সেই মাঝের server-এ যায়, সেখানেও না থাকলে origin-এ। ফলে origin একটা file প্রায় একবারই দেয়।
+
+### 4. Cache-Control: কে কতক্ষণ রাখবে
+
+Edge নিজে ঠিক করে না কতক্ষণ রাখবে; সাধারণত origin-এর header মানে।
+
+<Term name="Cache-Control">Response-এর header, যা বলে কে (browser, CDN) কতক্ষণ এই উত্তর রাখতে পারবে, বা একদম রাখবে না।</Term>
+
+| Header | মানে | কোথায় |
+|---|---|---|
+| `public, max-age=31536000, immutable` | সবাই এক বছর রাখো, কখনো জিজ্ঞেস কোরো না | Hash করা JS, CSS |
+| `public, max-age=86400` | সবাই 1 দিন রাখো | Product-এর ছবি |
+| `public, max-age=0, s-maxage=10` | Browser রেখো না, CDN 10 সেকেন্ড রাখো | Public API, যেমন দাম |
+| `private, no-store` | কোনো shared cache রাখবে না | Login করা user-এর data |
+| `no-cache` | রাখতে পারো, কিন্তু প্রতিবার আগে জিজ্ঞেস করো | `index.html` |
+
+`s-maxage` শুধু shared cache-এর (CDN) জন্য, `max-age` সবার। আরও দুটো কাজের নির্দেশ:
+
+- `stale-while-revalidate=60`: মেয়াদ শেষ হলেও 60 সেকেন্ড পর্যন্ত পুরোনোটা সাথে সাথে দাও, পেছনে নতুনটা আনো। Customer অপেক্ষা করে না।
+- `stale-if-error=86400`: origin error দিলে বা বন্ধ থাকলে 1 দিন পর্যন্ত পুরোনো copy দাও।
+
+সব CDN সব নির্দেশ মানে না, আর অনেক CDN-এ dashboard থেকে নিজের নিয়মও দেওয়া যায়। Browser-এর নিজের cache আর `ETag`-এর পুরো গল্প <LessonLink id="m06-l02-browser-cdn-cache" />-এ।
+
+### 5. Cache key আর ব্যক্তিগত data-র বিপদ
+
+<Term name="Cache Key">Cache যে পরিচয় দিয়ে একটা উত্তর খোঁজে, সাধারণত host, path আর query; key আলাদা হলে cache-এর কাছে আলাদা জিনিস।</Term>
+
+- `/logo.png?v=1` আর `/logo.png?v=2` দুটো আলাদা জিনিস।
+- Tracking-এর জন্য `?utm_source=facebook` যোগ হলে প্রতিটা আলাদা key, hit ratio কমে। অনেক CDN-এ এমন query key থেকে বাদ দেওয়া যায়।
+- `Vary: Accept-Encoding` বলে: gzip আর gzip ছাড়া আলাদা রাখো।
+
+**সবচেয়ে বড় বিপদ:** cookie সাধারণত key-তে থাকে না। Origin যদি ভুল করে একজন customer-এর `/api/me`-তে `public` বলে, edge সেটা রাখবে আর পরের customer-রা **অন্য মানুষের নাম আর address** দেখবে। বাস্তবে এমন ঘটনা ঘটেছে। নিয়ম:
+
+- ব্যক্তিগত response-এ সবসময় `Cache-Control: private, no-store`।
+- CDN-এ API path-এ cache শুধু জেনে-বুঝে চালু করো।
+
+### 6. TTL কত রাখবে
+
+TTL দুই দিকে টানে:
+
+- **লম্বা:** hit ratio বেশি, origin-এ চাপ কম। কিন্তু বদলালে customer পুরোনোটা দেখে।
+- **ছোট:** তাজা, কিন্তু বেশি miss, origin-এ বেশি request।
+
+নিয়ম: **data কতক্ষণ পুরোনো চলতে পারে, TTL তার চেয়ে কম; তার মধ্যে যত লম্বা সম্ভব।** Flash sale-এর দামের মতো ঘন ঘন বদলানো জিনিসেও কয়েক সেকেন্ডের TTL বিশাল লাভ দেয়, কারণ জনপ্রিয় জিনিসে কয়েক সেকেন্ডেই শত শত request আসে। নিচের হিসাব 2 দেখো।
+
+### 7. পুরোনো file সরানো: purge আর নতুন নাম
+
+ছবি বদলালে কিন্তু একই নামে রাখলে edge TTL পর্যন্ত পুরোনোটাই দেবে। দুই উপায়:
+
+- <Term name="Purge">মেয়াদ শেষের আগেই CDN-এর সব edge থেকে একটা file-এর copy মুছে ফেলা, যাতে পরের request নতুনটা আনে।</Term> CDN-এর API বা dashboard দিয়ে। সমস্যা: সব edge-এ পৌঁছাতে কিছু সময় লাগে, browser-এর নিজের cache মোছে না, আর purge-এর পরেই সব edge একসাথে origin-এ ছোটে।
+- **নতুন নাম (versioning):** `shoe-42.webp` → `shoe-42.v2.webp`, বা build-এ content-এর hash: `app.3f9a1c.js`। নতুন নাম মানে নতুন cache key, purge লাগে না। পুরোনো file-ও থাকে, তাই যাদের কাছে পুরোনো HTML, তাদের page ভাঙে না।
+
+`?v=2`-এর মতো query দিয়েও হয়, কিন্তু কিছু CDN বা proxy query উপেক্ষা করে। নামের ভেতরে hash সবচেয়ে নিরাপদ, আর Vite নিজেই সেটা করে।
+
+### 8. যখন কিছু বন্ধ হয়
+
+**CDN বন্ধ বা ধীর:** বড় CDN-এরও outage হয়, আর তখন একসাথে হাজারো site-এ প্রভাব। তোমার JS আর CSS CDN-এ থাকলে পুরো app চালু হবে না। প্রস্তুতি:
+
+- Origin যেন সরাসরি সব file দিতে পারে।
+- DNS-এর TTL ছোট রাখো, যাতে দ্রুত origin বা দ্বিতীয় CDN-এ সরানো যায়।
+- জরুরি file-এর জন্য client ছোট timeout দিয়ে CDN চেষ্টা করে, না পেলে origin থেকে আনে (নিচে code 2)।
+- বড় site একাধিক CDN রাখে।
+
+আর মনে রেখো: CDN সরালে origin-এ হঠাৎ পুরো চাপ। Origin সেটা নিতে পারবে কি না, আগে হিসাব করো।
+
+**Origin বন্ধ:** edge-এ যা আছে তা চলতে থাকে। `stale-if-error` থাকলে মেয়াদ শেষ হওয়া copy-ও। Customer ছবি আর page দেখে; শুধু নতুন file আর API কাজ করে না।
+
+### 9. Cache ছাড়াও CDN-এর লাভ
+
+- **কাছে TLS:** customer-এর handshake 10 ms দূরের edge-এর সাথে, 170 ms দূরের origin-এর সাথে না। Edge আর origin-এর মাঝে connection আগে থেকে খোলা থাকে। তাই cache না হওয়া API-ও দ্রুত লাগে।
+- **HTTP/2, HTTP/3, compression:** প্রায় সব CDN নিজে দেয় (<LessonLink id="m02-l05-http2-http3" />)।
+- **DDoS থেকে রক্ষা:** আক্রমণের traffic শত শহরে ছড়ানো edge-এ ভাগ হয়ে যায়, origin পর্যন্ত পৌঁছায় না (<LessonLink id="m14-l11-ddos-protection" />)।
+- **Origin লুকানো:** origin-এর আসল IP গোপন রেখে শুধু CDN থেকে traffic নিলে, আক্রমণকারী সরাসরি origin-এ আসতে পারে না।
+
+### 10. খরচ
+
+CDN provider সাধারণত edge থেকে customer-এর কাছে যাওয়া data-র জন্য টাকা নেয়, কিছু ক্ষেত্রে request সংখ্যার জন্যও; কিছু provider-এর বিনা খরচের plan আছে। দাম provider আর অঞ্চল অনুযায়ী আলাদা আর বদলায়, তাই এখানে সংখ্যা দেওয়া হলো না; ব্যবহারের আগে provider-এর দামের page দেখো।
+
+ভাবার বিষয়:
+
+- CDN মোট transfer কমায় না, origin-এর transfer কমায়। লাভ মূলত origin-এর ক্ষমতায়, গতিতে আর নিরাপত্তায়।
+- খুব কম-দেখা file (long tail) প্রায় প্রতিবার miss, তাই CDN-এ রেখে লাভ কম।
+- Cloud-এ origin থেকে CDN-এ data পাঠানোরও খরচ থাকতে পারে; একই provider-এর ভেতরে প্রায়ই কম।
+
+## নিজে চালিয়ে দেখো
+
+তিন customer, দুই edge, এক origin। Miss, hit, purge আর origin বন্ধ হওয়া ধাপে ধাপে দেখো।
+
+<CdnFlowDiagram />
+
+এবার নিজে TTL, file-এর সংখ্যা আর traffic বদলাও। লক্ষ করো: বিশাল catalog-এ (10 লাখ file) একই TTL-এ hit ratio কতটা কমে যায়।
+
+<CdnLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: প্রথম byte কখন।** নতুন connection মানে TCP + TLS 1.3 + request = 3 round trip (<LessonLink id="m02-l06-tls-https" />)। উদাহরণ সংখ্যা: London থেকে Singapore 170 ms, London-এর edge 10 ms।
+
+<Calc
+  title="London-এর customer, একটা ছবি"
+  steps={[
+    { label: 'CDN ছাড়া: তিনটাই Singapore পর্যন্ত', expression: '3 × 170', result: '510 ms' },
+    { label: 'CDN hit: তিনটাই কাছের edge পর্যন্ত', expression: '3 × 10', result: '30 ms' },
+    { label: 'CDN miss: edge থেকে origin-এ একটা বাড়তি trip', expression: '3 × 10 + 170', result: '200 ms' },
+    { label: '90% hit হলে গড়', expression: '0.9 × 30 + 0.1 × 200', result: '47 ms' },
+  ]}
+/>
+
+510 থেকে 47: দশ গুণের বেশি। Miss-ও CDN ছাড়ার চেয়ে দ্রুত, কারণ handshake কাছের edge-এর সাথে আর edge-এর origin connection আগে থেকে খোলা।
+
+**হিসাব 2: TTL কতটা hit দেয়।** একটা edge-এ একটা file-এর request গড়ে r টা প্রতি সেকেন্ডে, এলোমেলো সময়ে। একটা miss-এর পরে T সেকেন্ড সব request hit; গড়ে r × T টা। তারপর আবার একটা miss। তাই hit ratio = rT ÷ (1 + rT)। (Lab-এর model এই সূত্রেই চলে; এলোমেলো request দিয়ে আলাদা করে simulation চালিয়েও একই সংখ্যা এসেছে।)
+
+<Calc
+  title="জনপ্রিয় আর কম-দেখা ছবি, ছোট আর লম্বা TTL"
+  steps={[
+    { label: 'জনপ্রিয় (প্রতি 10 সেকেন্ডে 1টা, r = 0.1), TTL 60 s', expression: '6 ÷ (1 + 6)', result: '≈ 85.7% hit' },
+    { label: 'ওই ছবির দিনে origin-এ যাওয়া', expression: '86,400 × 0.1 × (1 − 0.857)', result: '≈ 1,234 request' },
+    { label: 'একই ছবি, TTL 1 দিন', expression: '8,640 ÷ 8,641', result: '≈ 99.99%, দিনে প্রায় 1 request' },
+    { label: 'কম-দেখা (ঘণ্টায় 1টা), TTL 1 দিন', expression: '24 ÷ (1 + 24)', result: '96% hit' },
+    { label: 'কম-দেখা, TTL 1 মিনিট', expression: '(1/60) ÷ (1 + 1/60)', result: '≈ 1.6% hit' },
+  ]}
+/>
+
+কম-দেখা file-এ ছোট TTL প্রায় কোনো কাজেই আসে না। Lab-এ 100 req/s, 10,000 file, TTL 1 ঘণ্টায় hit ratio প্রায় 97.5%; একই অবস্থায় 10 লাখ file হলে প্রায় 74%।
+
+**হিসাব 3: origin থেকে কত data।** দিনে 100,000 page view, প্রতি page-এ 2 MB static file, hit ratio 95%।
+
+<Calc
+  title="Origin-এর দিনের transfer"
+  steps={[
+    { label: 'মোট static traffic', expression: '100,000 × 2 MB', result: '200 GB' },
+    { label: 'CDN ছাড়া origin থেকে', expression: '200 GB', result: '200 GB' },
+    { label: 'CDN-এ, শুধু miss origin থেকে', expression: '200 × (1 − 0.95)', result: '10 GB' },
+  ]}
+/>
+
+Origin-এর কাজ বিশ ভাগের এক ভাগ। ঈদের sale-এর মতো হঠাৎ চাপে এই পার্থক্যই ঠিক করে origin টিকবে কি না।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. ছোট একটা CDN edge: MISS, HIT, BYPASS, PURGE"
+  code={edgeCode}
+  input={edgeInput}
+  output={edgeOutput}
+  python={edgePython}
+>
+
+Origin চার রকম header দেয়, আর edge সেগুলো মেনে চলে:
+
+- `app.3f9a1c.js` (এক বছর): প্রথমবার MISS, তারপর HIT।
+- `/api/flash-price` (2 সেকেন্ড): MISS, HIT, তারপর 2.1 সেকেন্ড অপেক্ষার পরে আবার MISS।
+- `/api/me` (`private, no-store`): দুবারই BYPASS, কখনো রাখা হয় না। এই নিয়ম না থাকলে Rahim-এর নাম সবাই দেখত।
+- `/logo.png?v=1` আর `?v=2`: আলাদা cache key, তাই দুটোই MISS।
+- PURGE-এর পরে `app.3f9a1c.js` আবার MISS।
+
+শেষে: 10টা GET-এর মধ্যে origin পেল 8টা, কারণ এখানে প্রায় সব প্রথমবারের request। আসল দোকানে একই file হাজারবার চাওয়া হয়, তাই hit ratio অনেক বেশি।
+
+কোথায় লাগে: নিজে CDN লেখার দরকার নেই। কিন্তু origin-এ ঠিক `Cache-Control` দেওয়া তোমার কাজ, আর এই code দেখায় সেই header-এর ওপর সব কিছু নির্ভর করে। CDN dashboard-এ বা response-এর `x-cache` / `cf-cache-status` header-এ HIT আর MISS দেখে ঠিক আছে কি না বোঝা যায়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. CDN বিপদে পড়লে origin থেকে আনা"
+  code={fallbackCode}
+  input={fallbackInput}
+  output={fallbackOutput}
+  python={fallbackPython}
+>
+
+তিন অবস্থা:
+
+- **CDN ঠিক:** CDN থেকে, সাথে সাথে।
+- **CDN 503 দিচ্ছে:** সাথে সাথে origin থেকে।
+- **CDN আটকে (উত্তরই দিচ্ছে না):** 300 ms অপেক্ষা করে origin থেকে। Timeout না থাকলে customer অনির্দিষ্ট সময় খালি পর্দা দেখত।
+
+কোথায় লাগে: mobile app বা frontend-এ জরুরি data (যেমন product catalog-এর JSON) CDN থেকে আনলে। Browser-এর `<script>` tag-এর জন্য এই কৌশল আলাদাভাবে করতে হয়; বেশিরভাগ ক্ষেত্রে DNS বদলে পুরো CDN সরানোই সাধারণ পথ। আর timeout-এর সংখ্যা মেপে ঠিক করো: খুব ছোট হলে ধীর network-এর customer অকারণে origin-এ যাবে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. আসল CDN-এর header পড়া"
+  code={realcdnCode}
+  input={realcdnInput}
+  output={realcdnOutput}
+  python={realcdnPython}
+>
+
+একটা public CDN (jsDelivr) থেকে React-এর একটা file দুবার চাওয়া হলো:
+
+- **cache status: HIT:** edge-এ আগে থেকেই ছিল। এত জনপ্রিয় file প্রায় সবসময় hit।
+- **age:** edge-এর কাছে copy-টা কত সেকেন্ড ধরে আছে। এখানে 32 লাখ সেকেন্ডের বেশি, মানে মাস খানেক।
+- **cache-control:** `max-age=31536000, s-maxage=31536000, immutable`। Version-যুক্ত URL (`react@18.3.1`) কখনো বদলায় না, তাই এক বছর।
+- **সময়:** প্রথম request-এ TCP আর TLS handshake, তাই বেশি; দ্বিতীয়টায় একই connection, তাই কয়েক ms।
+
+তুমি চালালে সংখ্যা আলাদা আসবে। কোথায় লাগে: নিজের site-এর CDN ঠিকমতো cache করছে কি না যাচাই করতে। Browser-এর DevTools-এর Network tab-এও এই header দেখা যায়।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Static file কীভাবে দেবে"
+  rows={[
+    {
+      option: 'শুধু নিজের server (Nginx)',
+      benefits: 'সবচেয়ে কম অংশ, বাড়তি খরচ বা নির্ভরতা নেই; পুরো নিয়ন্ত্রণ।',
+      costs: 'দূরের customer-এর জন্য ধীর; সব traffic এক জায়গায়; হঠাৎ চাপ বা DDoS সরাসরি server-এ।',
+      chooseWhen: 'প্রায় সব customer server-এর কাছের শহরে, traffic কম।',
+    },
+    {
+      option: 'Pull CDN, origin-এ ঠিক Cache-Control',
+      benefits: 'কাছে থেকে দ্রুত; origin-এ চাপ অনেক কম; TLS, HTTP/3, DDoS সুরক্ষা সাথে আসে।',
+      costs: 'আরেকটা নির্ভরতা আর খরচ; ভুল header-এ ব্যক্তিগত data ফাঁস বা পুরোনো file; কম-দেখা file-এ লাভ কম।',
+      chooseWhen: 'বেশিরভাগ public site-এর default; customer ছড়িয়ে আছে বা traffic হঠাৎ বাড়ে।',
+    },
+    {
+      option: 'Push CDN বা আগে থেকে ভরে রাখা',
+      benefits: 'প্রথম customer-ও hit পায়; বড় file-এ origin-এর চাপ প্রায় শূন্য।',
+      costs: 'কী কোথায় রাখবে আর কখন মুছবে তোমার দায়িত্ব; ছোট আর ঘন ঘন বদলানো file-এ ঝামেলা।',
+      chooseWhen: 'বড় video বা download, যা আগে থেকে জানা।',
+    },
+    {
+      option: 'একাধিক CDN',
+      benefits: 'একটা CDN বন্ধ হলেও site চালু; অঞ্চল অনুযায়ী ভালোটা বাছা যায়।',
+      costs: 'দুই জায়গায় setting, purge আর খরচ; DNS-এ traffic ভাগের বাড়তি ব্যবস্থা।',
+      chooseWhen: 'বড় আকার, যেখানে কয়েক মিনিটের outage-ও অনেক টাকার।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Vercel, Netlify, Cloudflare Pages:** deploy করলেই static file তাদের CDN-এ যায়। Hash করা file-এ লম্বা cache কিছু framework-এ নিজেই বসে, না হলে platform-এর config-এ header দিতে হয়; response header দেখে যাচাই করো।
+- **AWS CloudFront + S3:** product-এর ছবি S3-এ, সামনে CloudFront। Origin-এর আসল bucket সরাসরি খোলা থাকে না।
+- **Cloudflare নিজের server-এর সামনে:** DNS Cloudflare-এ দিলে traffic তাদের edge দিয়ে আসে: cache, TLS আর DDoS সুরক্ষা একসাথে।
+- **Video:** YouTube বা Netflix-এর মতো service-এর traffic-এর বড় অংশ CDN আর ISP-এর ভেতরে বসানো cache থেকে আসে।
+- **npm package, font:** jsDelivr, unpkg, Google Fonts।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** প্রায় সবসময় হ্যাঁ, কারণ এখন প্রায় বিনা চেষ্টায় পাওয়া যায়: Vercel বা Netlify-তে React app দিলে CDN আগে থেকেই আছে। নিজের VPS হলে সামনে Cloudflare-এর বিনা খরচের plan বা CloudFront বসানো যায়। তোমার আসল কাজ তিনটা: hash করা file-এ লম্বা cache আর `index.html`-এ ছোট, ব্যক্তিগত API-তে `private, no-store`, আর origin সরাসরি চলে কি না জানা।
+
+## সাধারণ ভুল
+
+1. **ব্যক্তিগত response-এ `public` বা কোনো Cache-Control না দেওয়া।** CDN-এর নিয়মে সেটা রাখা হলে অন্যের data অন্যজন দেখে।
+2. **File-এর নাম না বদলে লম্বা TTL।** নতুন deploy কেউ দেখে না; purge-এ ছুটতে হয়।
+3. **`index.html`-এ লম্বা cache।** পুরোনো HTML পুরোনো JS-এর নাম ধরে রাখে।
+4. **কম-দেখা জিনিসে ছোট TTL দিয়ে hit আশা করা।** প্রায় প্রতিবার miss।
+5. **Tracking query (`utm_*`) cache key-তে রেখে দেওয়া।** একই file শত key-তে ভাগ।
+6. **CDN বন্ধ হলে কী হবে না ভাবা।** Origin সরাসরি চলে কি না, DNS কত দ্রুত বদলানো যায়।
+7. **Origin-এর IP খোলা রেখে দেওয়া।** আক্রমণকারী CDN পাশ কাটিয়ে সরাসরি origin-এ আসে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'দূরের customer-এর দেরি দূরত্বের round trip-এ; বড় server তা কমায় না। CDN file রাখে customer-এর কাছের edge-এ।',
+    'Pull CDN: প্রথম request-এ miss → origin থেকে আনা → TTL পর্যন্ত রাখা → পরেরগুলো hit। প্রতিটা edge-এর cache আলাদা; origin shield miss কমায়।',
+    'কতক্ষণ রাখবে বলে origin-এর Cache-Control। Hash করা asset-এ এক বছর immutable, index.html-এ no-cache, ব্যক্তিগত data-তে private, no-store।',
+    'TTL: data যতটা পুরোনো চলে তার চেয়ে কম, তার মধ্যে যত লম্বা সম্ভব। Hit ratio = rT ÷ (1 + rT): কম-দেখা file-এ ছোট TTL প্রায় অকেজো।',
+    'পুরোনো file সরাতে purge, কিন্তু নামের ভেতরে hash দিয়ে নতুন cache key সবচেয়ে নিরাপদ।',
+    'CDN-ও বন্ধ হতে পারে: origin সরাসরি চলা, DNS-এর ছোট TTL, client-এ fallback। Origin বন্ধ হলে stale-if-error। সাথে কাছে TLS আর DDoS সুরক্ষা।',
+  ]}
+/>
+
+## এরপর কী
+
+M02-তে এখন সব টুকরো হাতে: IP আর port, DNS, TCP, HTTP-র তিন version, TLS, proxy, Nginx আর CDN।
+
+কিন্তু এগুলো আলাদা আলাদা শিখেছ। Customer যখন browser-এ `shop.example.com` লিখে Enter চাপে, তখন ঠিক কোন ক্রমে কী ঘটে? কোথায় কত ms যায়? কোন ধাপ cache থেকে আসে, কোনটা প্রতিবার হয়? পরের lesson-এ পুরো যাত্রাটা একটা video-তে আর ধাপে ধাপে জুড়ে দেখব: <LessonLink id="m02-l10-request-journey" />।

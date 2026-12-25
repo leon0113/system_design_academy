@@ -1,0 +1,326 @@
+import { ProxyMapDiagram, ReverseProxyLab } from './diagrams';
+import { errorsCode, errorsInput, errorsOutput, errorsPython, forwardCode, forwardInput, forwardOutput, forwardPython, reverseCode, reverseInput, reverseOutput, reversePython } from './code';
+
+## আজকের সমস্যা
+
+<LessonLink id="m02-l06-tls-https" />-এর শেষে একটা server বারবার এসেছে, যার ভেতরটা দেখিনি। সে browser-এর TLS খোলে, `X-Forwarded-Proto` যোগ করে, তারপর request তোমার Node.js app-এ পাঠায়।
+
+এখন তোমার দোকানের অবস্থা দেখো। Node.js app সরাসরি internet-এ খোলা, port 3000-এ। কাজ বাড়ছে, আর প্রতিটা নতুন চাহিদা app-এর ঘাড়ে পড়ছে:
+
+- HTTPS চাই: certificate আর renewal app-এর ভেতরে।
+- React build-এর 40টা JS, CSS আর ছবির file: প্রতিটা Node.js process থেকে যাচ্ছে।
+- দ্বিতীয় একটা app server আনতে চাও, কিন্তু customer-এর কাছে ঠিকানা একটাই।
+- কেউ ধীর mobile network থেকে ছবি upload করছে, app-এর একটা connection 16 সেকেন্ড ধরে আটকে।
+
+অন্য দিকে, একটা অফিসের IT team চায় কর্মীরা কোন site-এ যায় তা নিয়ন্ত্রণ করতে।
+
+দুটো সমস্যার সমাধান একই ধারণা থেকে আসে। প্রশ্ন: **মাঝখানে একটা server বসিয়ে কী কী করা যায়, আর কোন দিকে বসালে কী হয়?**
+
+## এক লাইনে উত্তর
+
+Proxy হলো মাঝখানে বসা একটা server, যে request নিয়ে নিজের নামে সামনে পাঠায়। Forward proxy বসে client-দের পাশে আর তাদের লুকায়; reverse proxy বসে তোমার server-দের সামনে আর তাদের লুকায়: TLS, routing, static file, buffering সব সে সামলায়, app শুধু business logic।
+
+## সহজ উদাহরণ
+
+- **Forward proxy:** একটা অফিসের কেনাকাটা বিভাগ। কর্মীরা নিজে দোকানে যায় না; বিভাগকে বলে, বিভাগ কিনে আনে। দোকান দেখে শুধু বিভাগের লোককে, কোন কর্মী চেয়েছে জানে না। আর বিভাগ ঠিক করতে পারে কোন দোকান থেকে কেনা যাবে না।
+- **Reverse proxy:** একটা বড় রেস্তোরাঁর সামনের counter। Customer counter-এ অর্ডার দেয়। ভেতরে কয়জন রাঁধুনি, কে কোনটা রাঁধছে, customer জানে না। পানি বা রুটির মতো তৈরি জিনিস counter নিজেই দিয়ে দেয়, রান্নাঘরে যায় না।
+
+উদাহরণ কোথায় মেলে না: counter-এর লোক ধীর customer-এর জন্য রান্নাঘর আটকে রাখে না, এটা মেলে (buffering)। কিন্তু আসল proxy প্রতি সেকেন্ডে হাজারো অর্ডার এক ms-এরও কম সময়ে পার করে, আর রান্নাঘরে না গিয়ে "রাঁধুনি নেই" (502) বা "রান্না অনেক দেরি" (504) বলে দেয়।
+
+## ধাপে ধাপে
+
+### 1. Proxy কী
+
+<Term name="Proxy">মাঝখানে বসা একটা server, যে একপাশ থেকে request নিয়ে নিজের নামে অন্যপাশে পাঠায়, তারপর উত্তর ফেরত দেয়।</Term>
+
+```text
+Client ──TCP 1──▶ Proxy ──TCP 2──▶ Server
+       ◀─────────       ◀─────────
+```
+
+দুটো আলাদা TCP connection। Server-এর চোখে connection এসেছে proxy থেকে; client-এর চোখে সে কথা বলছে proxy-র সাথে। এই সরল তথ্য থেকেই দুই রকম proxy-র সব সুবিধা আর সব সমস্যা আসে।
+
+Proxy-র পেছনের server-কে বলে <Term name="Upstream">Proxy-র পেছনের যে server-এ সে request পাঠায়, যেমন Node.js app।</Term>
+
+### 2. Forward proxy: client-দের পক্ষে
+
+<Term name="Forward Proxy">Client-দের পাশে বসা proxy, যা তাদের হয়ে বাইরের server-এ যায়; client নিজে তাকে বেছে নেয়, আর server দেখে শুধু proxy-কে।</Term>
+
+Client-কে জানতে হয় proxy আছে। Browser-এর proxy setting-এ, OS-এ, বা command line-এ `HTTP_PROXY` আর `HTTPS_PROXY` environment variable দিয়ে বসানো হয়।
+
+**কোথায় লাগে:**
+
+- **অফিস বা স্কুল:** কোন site খোলা যাবে তার নিয়ম, আর কে কোথায় গেল তার log।
+- **তোমার server থেকে বাইরে যাওয়া (egress):** কিছু payment বা SMS gateway শুধু নির্দিষ্ট IP থেকে request নেয় (IP allowlist)। দশটা app server থাকলে দশটা IP দেওয়ার বদলে সব বাইরের call একটা proxy (বা cloud-এর NAT gateway) দিয়ে পাঠাও, gateway-কে একটাই IP দাও। সাথে নিয়ম: server শুধু অনুমোদিত domain-এ যেতে পারবে। কেউ server hack করলেও যেখানে খুশি data পাঠাতে পারবে না।
+- **গোপনীয়তা:** site দেখে proxy-র IP, তোমার না। VPN-ও একই ধারণার একটা রূপ।
+
+**HTTPS-এ forward proxy কী দেখে?** Plain HTTP-তে browser proxy-কে পুরো URL পাঠায়: `GET http://shop.example.com/orders?coupon=EID50`, cookie সহ। Proxy সব পড়ে।
+
+HTTPS-এ browser শুধু বলে `CONNECT bank.example.com:443`: "এই ঠিকানায় একটা সুড়ঙ্গ খুলে দাও"। Proxy TCP connection খোলে, তারপর শুধু byte এদিক-ওদিক পার করে। TLS চলে browser আর bank-এর মধ্যে, তাই proxy দেখে শুধু domain, কত byte আর কখন। <LessonLink id="m02-l06-tls-https" />-এর certificate যাচাই নিশ্চিত করে যে proxy মাঝে বসে নকল bank সাজতে পারে না।
+
+ব্যতিক্রম: কিছু কোম্পানি সব laptop-এ নিজের একটা root certificate বসায়। তখন proxy নিজেই যেকোনো site-এর certificate বানিয়ে TLS খুলে পড়তে পারে। এটা করতে device-এর মালিকের অনুমতি লাগে, পথের অচেনা লোক পারে না।
+
+### 3. Reverse proxy: server-এর পক্ষে
+
+<Term name="Reverse Proxy">Server-দের সামনে বসা proxy, যা customer-দের request নিয়ে ভেতরের ঠিক server-এ পাঠায়; client জানেই না পেছনে কী আছে।</Term>
+
+DNS-এ `shop.example.com` দেখায় proxy-র IP-তে (203.0.113.10)। Customer ভাবে এটাই দোকান। App server-গুলো থাকে private network-এ, internet থেকে সরাসরি পৌঁছানো যায় না।
+
+Reverse proxy যা যা করে:
+
+1. **TLS termination:** certificate এক জায়গায়, app সাধারণ HTTP পায় (<LessonLink id="m02-l06-tls-https" section="10. TLS কোথায় শেষ হয়: termination" />)।
+2. **Path দেখে routing:** `/api/*` → Node.js app, `/admin/*` → আলাদা admin service, বাকি সব → static file। পরে একটা অংশ আলাদা service-এ সরালে customer কিছু টের পায় না।
+3. **Static file:** React build আর ছবি proxy নিজের disk থেকে দেয়। Node.js-কে জাগাতে হয় না।
+4. **Compression:** response gzip বা brotli করে ছোট করা।
+5. **ভেতরের server লুকানো:** কয়টা server, কোন port, কোন technology, বাইরে থেকে বোঝা যায় না। আক্রমণের জায়গা কমে।
+6. **একাধিক app server:** একটা public ঠিকানার পেছনে কয়েকটা Node.js process, একটা একটা করে restart করা যায় downtime ছাড়া। কাকে কোন request দেবে, সেটা <LessonLink id="m04-l01-why-load-balancer" />-এ।
+7. **Timeout আর সীমা:** কত বড় body নেবে, কতক্ষণ অপেক্ষা করবে, প্রতি IP-তে কত request।
+8. **ধীর client-এর buffering:** নিচে আলাদা করে।
+
+### 4. Buffering: ধীর customer-এর অপেক্ষা কে নেবে
+
+একজন customer দুর্বল network-এ 2 MB-র একটা review-এর ছবি upload করছে, 16 সেকেন্ড লাগছে।
+
+- **Proxy ছাড়া:** app-এর একটা connection 16 সেকেন্ড ধরে আটকে, অল্প অল্প byte আসছে। Python-এর মতো server-এ, যেখানে প্রতি request একটা worker নেয়, 4টা worker থাকলে এমন 4টা upload পুরো app থামিয়ে দেয়। Node.js অনেক connection ধরতে পারে, তবু প্রতিটা memory আর socket খায়। আর ইচ্ছা করে খুব ধীরে byte পাঠানো একটা পরিচিত আক্রমণ।
+- **Proxy-তে buffering:** proxy পুরো body নিজে জমায়। হাজারো ধীর connection ধরে রাখতে তার খরচ খুব কম। পুরোটা এলে data center-এর দ্রুত পথে কয়েক ms-এ app-কে দেয়।
+
+Response-এর দিকেও একই: app proxy-কে দ্রুত উত্তর দিয়ে মুক্ত, proxy ধীরে ধীরে customer-কে পাঠায়।
+
+ব্যতিক্রম: streaming response (যেমন Server-Sent Events বা AI-এর টোকেন একটা একটা করে পাঠানো)। Proxy-র buffering, বিশেষ করে compression-এর সাথে মিলে, পুরো stream জমিয়ে রাখতে পারে, আর customer সব একসাথে শেষে পায়। তাই streaming path-এ proxy-র buffering বন্ধ করা হয়। Nginx-এ এটা মেপে দেখবে <LessonLink id="m02-l08-nginx" />-এ।
+
+### 5. App-এর চোখে client কে: X-Forwarded-For
+
+Reverse proxy থাকলে app-এর TCP connection সবসময় proxy থেকে। `req.socket.remoteAddress` সবার জন্য একই: proxy-র IP। Rate limit করলে সব customer একসাথে আটকে যাবে।
+
+সমাধান <Term name="X-Forwarded-For">Proxy-র যোগ করা header, যাতে request-টা আসলে কোন client IP থেকে এসেছিল তা লেখা থাকে; প্রতিটা proxy নিজের দেখা IP শেষে যোগ করে।</Term>
+
+```text
+Customer 198.51.100.23 ──▶ CDN 192.0.2.10 ──▶ LB 10.0.0.2 ──▶ App
+App পায়: X-Forwarded-For: 198.51.100.23, 192.0.2.10
+         TCP connection from: 10.0.0.2
+```
+
+সাথে প্রায়ই `X-Forwarded-Proto` (http না https) আর `X-Forwarded-Host` (customer কোন domain চেয়েছিল)। এগুলোর একটা standard রূপও আছে: `Forwarded: for=198.51.100.23;proto=https`। দুটোই চলে।
+
+**বিপদ:** header যে কেউ লিখতে পারে। Customer নিজে `X-Forwarded-For: 192.0.2.66` পাঠালে proxy সেটা মোছে না, শেষে আসল IP যোগ করে: `192.0.2.66, 198.51.100.23`। বাঁদিকের প্রথমটা বিশ্বাস করলে attacker প্রতি request-এ নতুন IP বানিয়ে rate limit পার হয়ে যাবে।
+
+নিয়ম: **ডান দিক থেকে পড়ো, নিজের proxy-গুলোর IP বাদ দাও, প্রথম অচেনা IP-টাই client।** Express-এ `app.set('trust proxy', ...)`-এ তোমার proxy-র IP বা সংখ্যা দাও, Uvicorn-এ `--forwarded-allow-ips`। `true` বা `*` দিয়ে সবাইকে বিশ্বাস কোরো না।
+
+### 6. Proxy-র দুই error: 502 আর 504
+
+এখন একটা নতুন জিনিস ব্যর্থ হতে পারে: proxy আর app-এর মাঝের পথ। দুটো status code এটা জানায়, দুটোই proxy থেকে আসে, app থেকে না।
+
+- <Term name="Bad Gateway">Status 502: proxy upstream-এর কাছে পৌঁছাতে পারেনি বা অর্থহীন উত্তর পেয়েছে, যেমন app crash করলে।</Term> খোঁজো: process চালু কি না, port ঠিক কি না, app-এর log-এ crash।
+- <Term name="Gateway Timeout">Status 504: proxy upstream-এর কাছে পৌঁছেছে, কিন্তু নির্দিষ্ট সময়ের মধ্যে উত্তর পায়নি।</Term> খোঁজো: ধীর database query, বাইরের API-র দেরি, app-এর p99 latency।
+
+504-এর একটা ফাঁদ: proxy অপেক্ষা ছেড়ে দিলেও app থামে না। Order লেখার কাজ হয়তো 1.2 সেকেন্ডে শেষ হলো, কিন্তু proxy-র timeout ছিল 1 সেকেন্ড। Customer দেখল error, আবার চাপ দিল: দুটো order। এর সমাধান <LessonLink id="m03-l08-idempotency" />-এ।
+
+Timeout কত রাখবে? App-এর স্বাভাবিক ধীরতম উত্তরের (p99) চেয়ে বেশি, কিন্তু এত বেশি না যে আটকে থাকা request জমে proxy ভরে যায়। নিচে হিসাব আছে।
+
+### 7. খরচ আর ঝুঁকি
+
+- **একটা hop বেশি:** একই data center-এ সাধারণত এক ms-এরও কম। Customer-এর 70 ms RTT-র তুলনায় প্রায় কিছু না।
+- **Single point of failure:** সব traffic proxy দিয়ে। Proxy বন্ধ মানে দোকান বন্ধ, পেছনের সব server চালু থাকলেও (<LessonLink id="m01-l13-single-point-of-failure" />)। সমাধান দুটো proxy, অথবা managed cloud load balancer, যা নিজেই একাধিক machine-এ চলে।
+- **আরেকটা config:** ভুল timeout, ভুল trust, ভুল buffering: নতুন ধরনের bug।
+- **Debug কঠিন:** একটা error-এর উৎস proxy না app, বুঝতে দুই জায়গার log লাগে। Request-এ একটা ID (`X-Request-Id`) যোগ করে দুই log মেলানো যায়।
+
+### 8. এক পরিবার: LB, API gateway, CDN
+
+এরা সবাই reverse proxy, কাজের ঝোঁক আলাদা:
+
+| নাম | মূল কাজ | কোথায় শিখবে |
+|---|---|---|
+| Reverse proxy (Nginx, Caddy) | TLS, routing, static, buffering | <LessonLink id="m02-l08-nginx" /> |
+| Load balancer | অনেক server-এ traffic ভাগ, অসুস্থটা বাদ | <LessonLink id="m04-l01-why-load-balancer" /> |
+| API gateway | Auth, client-প্রতি rate limit, API-র হিসাব | <LessonLink id="m03-l10-api-gateway" /> |
+| CDN | সারা পৃথিবীতে ছড়ানো, cache সহ, user-এর কাছে | <LessonLink id="m02-l09-cdn" /> |
+
+বাস্তবে এরা স্তরে স্তরে বসে: CDN → cloud load balancer → (কখনো Nginx বা gateway) → app। প্রতিটা স্তর X-Forwarded-For ঠিকভাবে পাঠাতে হয়, আর app-কে জানতে হয় কয়টা স্তর বিশ্বাস করবে।
+
+## নিজে চালিয়ে দেখো
+
+দুই ধরনের proxy একই ছবিতে। প্রতিটা component-এ click করে দেখো সে কী করে আর বন্ধ হলে কী হয়।
+
+<ProxyMapDiagram />
+
+এবার নিজে দোকানের reverse proxy চালাও। App crash করিয়ে দেখো ছবি তবু খোলে কি না, আর মিথ্যা X-Forwarded-For কখন কাজ করে।
+
+<ReverseProxyLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: static file সরালে Node.js-এর কত কাজ কমে।** একটা page খুললে 1টা HTML, 40টা static file (JS, CSS, ছবি) আর 5টা API call। মিনিটে 2,000 page view।
+
+<Calc
+  title="Node.js-এর কাছে প্রতি সেকেন্ডে কত request"
+  steps={[
+    { label: 'Proxy ছাড়া: প্রতি page-এ সব request', expression: '1 + 40 + 5', result: '46' },
+    { label: 'প্রতি মিনিটে', expression: '46 × 2,000', result: '92,000' },
+    { label: 'প্রতি সেকেন্ডে', expression: '92,000 ÷ 60', result: '≈ 1,533' },
+    { label: 'Proxy static দিলে: শুধু API', expression: '5 × 2,000 ÷ 60', result: '≈ 167' },
+    { label: 'কমল', expression: '1 − 167 ÷ 1,533', result: '≈ 89%' },
+  ]}
+/>
+
+Node.js-এর কাজ প্রায় দশ ভাগের এক ভাগ। একই machine আরও অনেক বেশি customer সামলাতে পারবে। (Browser cache থাকলে static request এমনিতেই কম আসে; সেটা Cache module-এ।)
+
+**হিসাব 2: ধীর upload, buffering সহ আর ছাড়া।** ছবি 2 MB, customer-এর upload গতি 1 Mbps, proxy থেকে app-এর পথ 1 Gbps।
+
+<Calc
+  title="App-এর connection কতক্ষণ আটকে থাকে"
+  steps={[
+    { label: '2 MB bit-এ', expression: '2 × 8', result: '16 Mbit' },
+    { label: 'Buffering ছাড়া: customer-এর গতিতে', expression: '16 Mbit ÷ 1 Mbps', result: '16 সেকেন্ড' },
+    { label: 'Buffering সহ: proxy থেকে app-এ', expression: '16 Mbit ÷ 1,000 Mbps', result: '0.016 সেকেন্ড = 16 ms' },
+  ]}
+/>
+
+4টা worker-এর একটা Python app-এ, buffering ছাড়া একসাথে 4টা ধীর upload মানে 16 সেকেন্ড অন্য কেউ সেবা পাবে না।
+
+**হিসাব 3: timeout কত রাখবে।** Database আটকে গেল, app কাউকে উত্তর দিচ্ছে না। API request আসছে সেকেন্ডে 50টা।
+
+<Calc
+  title="আটকে থাকার সময় proxy-তে কতগুলো request ঝুলে থাকে"
+  steps={[
+    { label: 'Timeout 60 সেকেন্ড', expression: '50 × 60', result: '3,000 request, প্রত্যেকে এক মিনিট অপেক্ষা' },
+    { label: 'Timeout 5 সেকেন্ড', expression: '50 × 5', result: '250 request, 5 সেকেন্ডে 504' },
+  ]}
+/>
+
+লম্বা timeout মানে customer অনেকক্ষণ খালি পর্দা দেখে আর proxy-তে হাজারো connection জমে। ছোট timeout মানে দ্রুত error, যা frontend সুন্দর করে দেখাতে পারে। কিন্তু app-এর স্বাভাবিক p99-এর চেয়ে ছোট হলে সুস্থ অবস্থাতেই 504 আসবে। তাই আগে p99 মাপো (<LessonLink id="m01-l05-latency-throughput-percentiles" />), তার কয়েক গুণ রাখো।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. ছোট একটা reverse proxy, হাতে লেখা"
+  code={reverseCode}
+  input={reverseInput}
+  output={reverseOutput}
+  python={reversePython}
+>
+
+Proxy port 4710-এ, app 4711-এ (শুধু `127.0.0.1`-এ, বাইরে থেকে পৌঁছানো যায় না)। Customer আসছে `127.0.0.5` থেকে, proxy app-এর দিকে যায় `127.0.0.9` থেকে, যাতে দুটো ঠিকানা আলাদা দেখা যায়।
+
+- `/` আর `/images/shoe.jpg`: proxy নিজে দিল, app জানলই না।
+- `/api/products`: app-এর চোখে connection এসেছে `127.0.0.9` (proxy) থেকে; আসল customer `127.0.0.5` আছে শুধু `X-Forwarded-For`-এ।
+- `/admin`: কোনো নিয়ম নেই, proxy নিজেই 404।
+
+লক্ষ করো proxy `X-Forwarded-For` **শেষে যোগ করে**, আগেরটা মোছে না। এটাই নিয়ম।
+
+কোথায় লাগে: নিজে proxy লেখা প্রায় কখনো লাগে না; Nginx, Caddy বা cloud load balancer এই কাজ করে। কিন্তু ভেতরে কী হয় বুঝলে config পড়া আর ভুল ধরা অনেক পরিষ্কার হয়। বিশেষ করে app-এ "IP সবার একই কেন" প্রশ্নের উত্তর এখানে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. 502 আর 504 নিজের চোখে"
+  code={errorsCode}
+  input={errorsInput}
+  output={errorsOutput}
+  python={errorsPython}
+>
+
+Proxy-র timeout 1 সেকেন্ড। পেছনে তিন অবস্থা:
+
+- **/healthy:** উত্তর সাথে সাথে, 200।
+- **/crashed:** port-এ কেউ নেই। Connect ব্যর্থ (`ECONNREFUSED`), proxy দিল 502।
+- **/slow:** app 2 সেকেন্ড নেয়। Proxy ঠিক 1 সেকেন্ড অপেক্ষা করে 504 দিল। App কিন্তু তখনো কাজ করছে, 1 সেকেন্ড পরে শেষ করবে, শোনার কেউ থাকবে না।
+
+কোথায় লাগে: production-এ 502 আর 504-এর ঢেউ দেখলে প্রথম প্রশ্ন: "app মৃত, না ধীর?" এই পার্থক্যই উত্তর দেয়। আর তোমার নিজের Node.js server যখন অন্য service-কে call করে, তখন সে-ও এক রকম proxy: প্রতিটা বাইরের call-এ timeout দাও, নইলে একটা ধীর service তোমার সব request আটকে দেবে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Forward proxy: HTTP-তে সব দেখে, HTTPS-এ শুধু domain"
+  code={forwardCode}
+  input={forwardInput}
+  output={forwardOutput}
+  python={forwardPython}
+>
+
+একটা অফিসের forward proxy, দুটো request:
+
+1. **Plain HTTP:** client proxy-কে পুরো URL পাঠায়। Proxy-র log-এ path, query (`coupon=EID50`) আর cookie, সব।
+2. **HTTPS:** client শুধু `CONNECT example.com:443` বলে। তারপর tunnel-এর ভেতরে TLS। Proxy-র log-এ শুধু domain আর port; `/secret-page?token=xyz` আর cookie কোথাও নেই। Client certificate যাচাই করেছে (`TLS checked: true`), মানে proxy মাঝে বসে নকল সাজেনি। (Page-টা আসলে নেই, তাই 404; এখানে সেটা জরুরি না।)
+
+কোথায় লাগে: তোমার server থেকে payment gateway-তে যেতে company-র proxy লাগলে Node.js-এ সাধারণত `HTTPS_PROXY` environment variable আর একটা proxy agent, Python-এ httpx-এ `proxy=`। Server-এর log-এ যদি দেখো বাইরের call অদ্ভুতভাবে আটকে আছে, প্রথমে দেখো কোনো proxy variable বসানো আছে কি না।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Node.js app-এর সামনে কী রাখবে"
+  rows={[
+    {
+      option: 'কিছু না, app সরাসরি internet-এ',
+      benefits: 'সবচেয়ে কম অংশ; শেখার আর debug-এর জন্য পরিষ্কার।',
+      costs: 'TLS, static file, compression সব app-এ; একটা process-এর বেশি রাখা কঠিন; ধীর client সরাসরি app-এ; app-এর port আর technology খোলা।',
+      chooseWhen: 'শুধু local development বা খুব ছোট, ভেতরের tool।',
+    },
+    {
+      option: 'নিজের VPS-এ Nginx বা Caddy',
+      benefits: 'TLS, routing, static, buffering, timeout সব এক জায়গায়; বিনা খরচে; পুরো নিয়ন্ত্রণ।',
+      costs: 'নিজে চালাতে, update আর monitor করতে হয়; একটা machine হলে single point of failure।',
+      chooseWhen: 'একটা বা কয়েকটা VPS-এ চলা app; বেশিরভাগ ছোট আর মাঝারি project।',
+    },
+    {
+      option: 'Managed cloud load balancer বা platform',
+      benefits: 'একাধিক machine-এ চলে, নিজে থেকে বড় হয়; certificate নিজে renew করে; চালানোর ঝামেলা নেই।',
+      costs: 'ঘণ্টা আর traffic অনুযায়ী খরচ; setting-এ সীমা; ভেতরে কী হচ্ছে কম দেখা যায়।',
+      chooseWhen: 'Cloud-এ একাধিক server, বা নিজে proxy চালানোর সময় নেই।',
+    },
+    {
+      option: 'বাইরে যাওয়ার forward proxy বা NAT gateway',
+      benefits: 'বাইরে একটা নির্দিষ্ট IP (allowlist-এর জন্য); কোন domain-এ যাওয়া যাবে তার নিয়ম; বাইরের call-এর log।',
+      costs: 'আরেকটা অংশ যা বন্ধ হলে সব বাইরের call বন্ধ; cloud NAT-এর data খরচ।',
+      chooseWhen: 'Payment বা SMS gateway IP allowlist চায়, বা নিয়ম মেনে বাইরের traffic নিয়ন্ত্রণ করতে হয়।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **প্রায় সব production web app:** সামনে Nginx, Caddy, cloud load balancer বা CDN; Node.js বা FastAPI পেছনে private port-এ।
+- **Vercel, Netlify, Render:** তুমি দেখো না, কিন্তু তাদের edge একটা reverse proxy; static file সেখান থেকেই যায়।
+- **Kubernetes:** Ingress controller একটা reverse proxy (প্রায়ই Nginx বা Envoy)।
+- **Microservice:** প্রতিটা service-এর পাশে একটা ছোট proxy (sidecar) বসানো যায়, যে retry, timeout আর mTLS সামলায়। একে service mesh বলে।
+- **Payment আর SMS gateway integration:** কিছু gateway server-এর IP allowlist চায়; একাধিক server থেকে একটা নির্দিষ্ট বাইরের IP দিতে NAT gateway বা forward proxy।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** একটা VPS-এ deploy করলে হ্যাঁ: সামনে Nginx বা Caddy রাখো, আজই। TLS, static file আর buffering একসাথে পাবে, বিনা খরচে। Platform-এ (Vercel, Render) deploy করলে এটা আগে থেকেই আছে; তোমার কাজ শুধু app-এ `trust proxy` ঠিক করা। Forward proxy লাগবে শুধু যখন কোনো বাইরের service IP allowlist চায়।
+
+## সাধারণ ভুল
+
+1. **App-এ `trust proxy` না দেওয়া।** সব customer একই IP, rate limit সবাইকে একসাথে আটকায়, log অকেজো।
+2. **`trust proxy: true` দিয়ে সবাইকে বিশ্বাস করা।** Customer নিজের IP বানিয়ে rate limit পার হয়।
+3. **App-এর port-ও internet-এ খোলা রাখা।** Proxy-র সব নিয়ম পাশ কাটিয়ে সরাসরি app-এ আসা যায়। App শুধু `127.0.0.1` বা private network-এ শুনুক, firewall-এ port বন্ধ।
+4. **502 আর 504 গুলিয়ে ফেলা।** একটা মানে app মৃত বা ভুল port, অন্যটা মানে app ধীর। খোঁজার জায়গা আলাদা।
+5. **Streaming path-এ proxy-র buffering চালু রাখা।** Compression-এর সাথে মিলে SSE বা AI-এর টোকেন stream customer-এর কাছে একবারে শেষে পৌঁছাতে পারে।
+6. **একটাই proxy, কোনো বিকল্প নেই।** নতুন single point of failure।
+7. **Proxy-র timeout app-এর p99-এর চেয়ে কম।** সুস্থ অবস্থাতেই কিছু customer 504 পায়, আর app কাজটা ঠিকই করে ফেলে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Proxy মানে দুটো আলাদা connection: client → proxy → server। Server দেখে proxy-কে, client দেখে proxy-কে।',
+    'Forward proxy client-দের পাশে, তাদের হয়ে কাজ করে, client বেছে নেয়: অফিসের filter, বাইরে একটা নির্দিষ্ট IP। HTTPS-এ CONNECT tunnel, তাই শুধু domain দেখে।',
+    'Reverse proxy server-দের সামনে, client জানে না: TLS termination, path দেখে routing, static file, compression, ভেতরের server লুকানো, ধীর client-এর buffering।',
+    'App আসল client IP পায় X-Forwarded-For থেকে। ডান দিক থেকে পড়ো, শুধু নিজের proxy বাদ দাও; সবাইকে বিশ্বাস কোরো না।',
+    '502 = proxy upstream-এ পৌঁছাতে পারেনি (crash, ভুল port); 504 = পৌঁছেছে কিন্তু সময়মতো উত্তর পায়নি, আর app হয়তো কাজটা শেষ করে ফেলে।',
+    'Load balancer, API gateway, CDN সবাই reverse proxy, ঝোঁক আলাদা। একটা proxy নিজেই single point of failure, তাই বিকল্প রাখো।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ reverse proxy-কে একটা ধারণা হিসেবে দেখলে, আর হাতে একটা খেলনা proxy লিখলে। বাস্তবে এই কাজ করে Nginx: পৃথিবীর অনেক বড় অংশের website-এর সামনে এটাই বসে।
+
+কিন্তু Nginx-এর config file দেখতে কেমন? `location /api/` আর `proxy_pass` আসলে কী করে? Certificate, static file, gzip, timeout আর buffering কোন লাইনে বসে? আর তোমার Node.js app-এর জন্য একটা পুরো, production-ready config কেমন হয়? পরের lesson: <LessonLink id="m02-l08-nginx" />।

@@ -176,6 +176,7 @@ body {
     border: 1px solid var(--border);
     border-radius: 4px;
     padding: 0.05em 0.35em;
+    overflow-wrap: anywhere; /* long paths and hostnames must not push the page wider at 375px */
   }
   .prose-lesson table {
     width: 100%;

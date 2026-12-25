@@ -1,0 +1,311 @@
+import { LayerFlowDiagram, SplitLab, VisibilityLab } from './diagrams';
+import { imbalanceCode, imbalanceInput, imbalanceOutput, imbalancePython, l4Code, l4Input, l4Output, l4Python, l7Code, l7Input, l7Output, l7Python } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ দোকানের সামনে load balancer বসল, পেছনে তিনটা app server (<LessonLink id="m04-l01-why-load-balancer" section="5. Load balancer কী কী করে" />)। Website ঠিকঠাক চলছে। কিন্তু দুটো অদ্ভুত জিনিস চোখে পড়ল।
+
+প্রথমত, mobile app আসার পর server-দের ব্যস্ততা আর সমান না: app-1 80%, app-3 25%। Load balancer তো পালা করে দিচ্ছে, তাহলে?
+
+দ্বিতীয়ত, দোকান product-এর ছবি আলাদা কয়েকটা server থেকে দিতে চায়, যারা বড় file পাঠাতে দক্ষ। `/images/*` সেখানে, বাকি সব app server-এ। Cloud-এ load balancer বানাতে গিয়ে দেখা গেল দুই রকম: "Network" আর "Application"। একটায় path দিয়ে নিয়ম লেখার জায়গাই নেই।
+
+প্রশ্ন: **"Request পাঠানো" বলতে load balancer আসলে কতটা দেখে, আর সেটা কেন ভাগের সমতা, ক্ষমতা আর খরচ সব বদলে দেয়?**
+
+## এক লাইনে উত্তর
+
+<Term name="L4 Load Balancer">যে load balancer শুধু IP আর port দেখে, প্রতিটা TCP বা UDP connection-এর জন্য একবার server বাছে, তারপর ভেতরের byte না পড়ে পার করে দেয়।</Term> দ্রুত, সস্তা আর যেকোনো protocol চালায়, কিন্তু এক connection-এর সব request এক server-এ ফেলে। <Term name="L7 Load Balancer">যে load balancer client-এর connection আর TLS নিজে শেষ করে, প্রতিটা HTTP request পড়ে, আর path, header বা cookie দেখে request ধরে ধরে server বাছে।</Term> বেশি কাজ করে, কিন্তু path দিয়ে route, request ধরে সমান ভাগ আর error দেখে আবার চেষ্টা করতে পারে।
+
+## সহজ উদাহরণ
+
+একটা অফিসে চিঠি আসে খামে। এক রকম কর্মী শুধু খামের ওপরের ঠিকানা দেখে: "3 তলা"। একটা বস্তা ভর্তি চিঠি এলে পুরো বস্তাটা একজনের টেবিলে রাখে। আরেক রকম কর্মী খাম খুলে প্রতিটা চিঠি পড়ে: "এটা হিসাব বিভাগের, এটা ছবি বিভাগের", আর একেকটা একেক টেবিলে দেয়।
+
+প্রথমজন দ্রুত, যেকোনো ভাষার চিঠি নিতে পারে, কারণ ভেতর পড়েই না। দ্বিতীয়জন ধীর, কিন্তু বুদ্ধিমান ভাগ করে। উদাহরণ কোথায় মেলে না: অফিসে খাম খুললে চিঠি গোপন থাকে না, এটা মেনে নেওয়া হয়। HTTPS-এ খাম খুলতে L7-এর কাছে চাবি (certificate) থাকতে হয়, আর সেটা একটা সচেতন নিরাপত্তার সিদ্ধান্ত (অংশ 5)।
+
+## ধাপে ধাপে
+
+### 1. "Layer 4" আর "Layer 7" নাম কোথা থেকে
+
+IP lesson-এ দেখেছ, network খামের ভেতরে খাম: ওপরে application (HTTP), তার নিচে transport (TCP বা UDP), তার নিচে IP (<LessonLink id="m02-l01-ip-ports-packets" section="7. খামের ভেতরে খাম: layer" />)। Load balancer-এর নাম আসে একটা পুরোনো 7-ধাপের তালিকা থেকে, যাকে বলে <Term name="OSI Model">Network-এর কাজকে 7টা স্তরে ভাগ করা একটা পুরোনো তালিকা; আজ মূলত নাম হিসেবে টিকে আছে, যেমন layer 4 মানে transport আর layer 7 মানে application।</Term>। সেই তালিকায় transport-এর নম্বর 4, application-এর 7।
+
+তাই নামের মানে সরল: load balancer কোন খাম পর্যন্ত খোলে। L4 TCP বা UDP-র খাম পর্যন্ত; L7 একেবারে ভেতরের HTTP পর্যন্ত।
+
+### 2. L4: connection একবার বাছাই, তারপর শুধু পার করা
+
+Client একটা TCP connection খোলে। L4 load balancer দেখে: কোথা থেকে (IP, port), কোথায় (IP, port), TCP না UDP। একটা server বাছে, তারপর ঐ connection-এর সব packet সেই server-এ পাঠায়, উত্তরও ফেরত আনে। ভেতরে HTTP আছে না PostgreSQL-এর query, জানে না, জানতে চায়ও না।
+
+ভেতরে দুই রকম কৌশল চলে:
+
+- **ঠিকানা বদলে পাঠানো (<Term name="NAT">Network Address Translation: router অনেক private device-এর packet একটা public IP দিয়ে বাইরে পাঠায়, আর উত্তর ঠিক device-এ ফেরায়।</Term>-এর মতো):** packet-এর গন্তব্য ঠিকানা server-এর private IP করে দেয়, উত্তর এলে আবার নিজের ঠিকানা বসায়।
+- **Proxy-র মতো:** নিজেই client-এর connection নেয়, server-এর সাথে আলাদা TCP connection খোলে, আর দুইয়ের মাঝে byte কপি করে। Code sample 1 ঠিক এটা করে: `client.pipe(upstream).pipe(client)`।
+
+কিছু L4 আরও এক ধাপ যায়: request load balancer দিয়ে ঢোকে, কিন্তু server উত্তর সরাসরি client-কে পাঠায় (direct server return)। উত্তর সাধারণত অনেক বড়, তাই load balancer-এর ওপর চাপ অনেক কমে।
+
+L4-এর শক্তি:
+
+- **প্রতি connection-এ খুব কম কাজ:** HTTP পার্স নেই, TLS নেই। লাখ লাখ connection সামলায়।
+- **যেকোনো protocol:** database, Redis, MQTT, game-এর UDP, DNS।
+- **Encryption না খুলেই** পাঠাতে পারে (অংশ 5)।
+
+### 3. L4-এর অন্ধ জায়গা: এক connection, এক server
+
+TCP lesson-এ দেখেছ connection খোলা দামি, তাই client <Term name="Keep-Alive">একটা TCP connection একটা request-এর পরে বন্ধ না করে পরের request-এর জন্য খোলা রাখা।</Term> দিয়ে connection রেখে দেয় (<LessonLink id="m02-l03-tcp-udp" section="9. বাস্তবে: connection একটা দামি জিনিস" />)। HTTP/2-তে তো একটা connection-এই সব request একসাথে চলে।
+
+L4 সিদ্ধান্ত নেয় শুধু connection খোলার মুহূর্তে। ফলে:
+
+- একটা app একটা connection-এ 600টা request পাঠালে **600টাই** একটা server-এ। Code sample 1: একটা keep-alive connection-এ ছয়টাই app-1-এ; নতুন connection-প্রতি request-এ পালা করে।
+- কয়েকটা ভারী client (partner-এর integration, gRPC service) থাকলে ভাগ connection সংখ্যায় সমান, কিন্তু কাজে না। Code sample 3: 500, 350, 150, অথচ সমান ভাগ 333।
+- নতুন server যোগ করলে সে কিছুই পায় না, যতক্ষণ না client-রা আবার connect করে। gRPC lesson-এ এই ফাঁদটাই দেখেছিলে (<LessonLink id="m03-l03-rpc-grpc" />)।
+
+Browser-এর সাধারণ traffic-এ এটা কম চোখে পড়ে: হাজার হাজার ছোট client, ঘন ঘন নতুন connection, তাই গড়ে সমান হয়ে যায়। সমস্যা হয় কম সংখ্যক ভারী, দীর্ঘজীবী connection-এ।
+
+<SplitLab />
+
+### 4. L7: connection শেষ, প্রতিটা request আলাদা
+
+L7 load balancer client-এর TCP connection নিজে শেষ করে, TLS নিজে খোলে, আর প্রতিটা HTTP request পড়ে। তারপর server বাছে **request ধরে**, আর server-এর সাথে নিজের connection-এ (সাধারণত আগে থেকে খোলা কয়েকটার একটা) পাঠায়। মানে আসলে দুটো আলাদা connection: client থেকে load balancer, আর load balancer থেকে server।
+
+এতে যা পাওয়া যায়:
+
+- **Path আর host দিয়ে route:** `/images/*` image pool-এ, `/api/*` API pool-এ, `admin.shop.example.com` আলাদা দলে। Code sample 2-এ একই connection-এর request দুই pool-এ গেছে।
+- **Request ধরে সমান ভাগ:** এক connection-এর ছয়টা request ছয়বার পালা করে। HTTP/2 আর gRPC-তে প্রতিটা call আলাদা।
+- **Header পড়া আর লেখা:** আসল client IP `X-Forwarded-For`-এ, request id যোগ, cookie দেখে একই user-কে একই server-এ (<LessonLink id="m04-l05-sticky-sessions" />)।
+- **Response দেখা:** server 502 বা 503 দিলে নিরাপদ request অন্য server-এ আবার পাঠানো; প্রতিটা route-এর latency মাপা।
+
+দাম:
+
+- **বেশি CPU আর memory:** TLS, HTTP পার্স, দুই দিকের buffer। প্রতি request-এ সামান্য বাড়তি সময়।
+- **শুধু যে protocol সে বোঝে:** সাধারণত HTTP/1.1, HTTP/2, gRPC, WebSocket। PostgreSQL-এর protocol না।
+- **Certificate তার কাছে থাকতে হয়,** মানে plaintext সে দেখে।
+
+এক কথায়: আগের lesson-এর reverse proxy, API gateway আর Nginx, সবাই আসলে L7।
+
+<LayerFlowDiagram />
+
+### 5. TLS কোথায় খুলবে: তিনটা পথ
+
+HTTPS-এ path, header, body সব encrypted; খোলা থাকে শুধু domain নাম, <Term name="SNI">Server Name Indication: TLS handshake-এর শুরুতে client জানায় কোন domain চায়, যাতে এক IP-তে অনেক site থাকলে server সঠিক certificate দিতে পারে।</Term> হিসেবে।
+
+| পথ | কোথায় খোলে | কী পাও | কী হারাও |
+|---|---|---|---|
+| Load balancer-এ শেষ (<Term name="TLS Termination">Load balancer, CDN বা Nginx-এ TLS খুলে ফেলা, তারপর ভেতরের app-এর কাছে সাধারণ HTTP-তে পাঠানো।</Term>) | L7 | সব L7 সুবিধা; certificate এক জায়গায়; server-এর CPU বাঁচে | ভেতরের network-এ plaintext |
+| শেষ করে আবার encrypt | L7, তারপর ভেতরের certificate দিয়ে আবার | সব L7 সুবিধা, ভেতরেও encrypted | দুইবার encryption-এর খরচ, ভেতরের certificate চালানো |
+| Passthrough | Server নিজে | Load balancer কখনো plaintext দেখে না | সব L7 সুবিধা; শুধু SNI দেখে domain-এ route |
+
+বেশিরভাগ web app প্রথম বা দ্বিতীয় পথে চলে। Payment-এর মতো কঠোর নিয়মের জায়গায় দ্বিতীয়টা, বা ভেতরে <LessonLink id="m02-l06-tls-https" /> lesson-এর mTLS।
+
+### 6. আসল client IP কে জানায়
+
+L7 নিজের connection খোলে, তাই server দেখে সব request আসছে load balancer-এর IP থেকে। সমাধান reverse proxy lesson-এর `X-Forwarded-For` header (<LessonLink id="m02-l07-forward-reverse-proxy" />)।
+
+L4 HTTP-র header লিখতে পারে না। দুটো উপায়:
+
+- **Client IP অক্ষত রাখা:** কিছু L4 packet-এর উৎস ঠিকানা বদলায় না, server সরাসরি আসল IP দেখে। তখন উত্তরও load balancer দিয়েই ফিরতে হয়, বা direct server return।
+- **PROXY protocol:** L4 connection-এর একেবারে শুরুতে একটা ছোট লাইন জুড়ে দেয়, যাতে আসল client-এর ঠিকানা লেখা। Server (যেমন Nginx) সেটা পড়তে জানলে পায়, নইলে তার কাছে সেটা আবর্জনা byte।
+
+### 7. দুটো একসাথে: সামনে L4, পেছনে L7
+
+বড় system-এ প্রায়ই দুটোই থাকে:
+
+```text
+Internet ──▶ L4 (স্থির IP, অনেক connection) ──▶ L7 proxy-র দল (TLS, route) ──▶ service-গুলো
+```
+
+L4 সস্তায় বিপুল connection সামলায়, স্থির IP দেয় (যা partner firewall-এ allowlist করতে পারে), আর কাজ L7 proxy-দের মধ্যে ভাগ করে। L7 দল দামি কাজগুলো করে। L7 proxy বাড়াতে শুধু L4-এর pool-এ আরেকটা যোগ।
+
+Cloud-এ একই ছবি:
+
+| | AWS | Google Cloud |
+|---|---|---|
+| L4 | Network Load Balancer (TCP, UDP, TLS; প্রতি zone-এ স্থির IP; client IP রাখতে পারে) | Network Load Balancer (passthrough বা proxy) |
+| L7 | Application Load Balancer (HTTP, HTTPS, gRPC; path আর host route) | Application Load Balancer |
+
+আর নিজে চালালে: HAProxy-র `mode tcp` আর `mode http`; Nginx-এর `stream` (L4) আর `http` (L7) block; Envoy দুটোই।
+
+নিচের lab-এ তিনটা সাজানো পাশাপাশি দেখো।
+
+<VisibilityLab />
+
+### 8. কখন কোনটা
+
+- **সাধারণ website বা REST API:** L7। Path route, request-প্রতি ভাগ, retry, log সবই কাজে লাগে।
+- **gRPC বা HTTP/2-এর ভারী service-to-service traffic:** L7 যে HTTP/2 বোঝে, বা client-side balancing।
+- **HTTP না এমন protocol (database, Redis, MQTT, game, DNS):** L4।
+- **খুব বেশি connection, স্থির IP দরকার, বা encryption server পর্যন্ত অক্ষত:** L4, দরকারে পেছনে L7।
+- **WebSocket:** দুটোই চলে। L7 upgrade বোঝে আর path দিয়ে route করতে পারে; দুই ক্ষেত্রেই connection লম্বা, তাই ভাগ connection ধরে (<LessonLink id="m08-l04-scaling-websockets" />)।
+
+## নিজে চালিয়ে দেখো
+
+1. Split lab-এ বড় client-দের scenario, server 3: L4 আর L7-এর ভাগ তুলনা করো।
+2. Server 5 করো, toggle বন্ধ রেখে: নতুন দুটো কত পায়? এবার "Client-রা আবার connect করেছে" চালু করো: এখন সমান?
+3. Browser-এর scenario-তে L4 কতটা অসমান?
+4. Visibility lab-এ "L4, HTTPS সোজা server পর্যন্ত" বেছে দেখো কোন কোন কাজ যায়।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: একটা ভারী partner L4-এ কী করে।** 10,000 mobile user, প্রতিটার একটা HTTP/2 connection, প্রত্যেকে গড়ে সেকেন্ডে 0.3টা request। আর একটা partner, একটা connection-এ সেকেন্ডে 2,000টা request। 3টা server।
+
+<Calc
+  title="L4 বনাম L7"
+  steps={[
+    { label: 'Mobile-এর মোট', expression: '10,000 × 0.3', result: '3,000 request/s' },
+    { label: 'মোট', expression: '3,000 + 2,000', result: '5,000 request/s' },
+    { label: 'ন্যায্য ভাগ', expression: '5,000 ÷ 3', result: '≈ 1,667 request/s' },
+    { label: 'L4: partner যে server-এ', expression: '3,000 ÷ 3 + 2,000', result: '3,000 request/s' },
+    { label: 'L4: বাকি দুটোর প্রতিটায়', expression: '3,000 ÷ 3', result: '1,000 request/s' },
+    { label: 'L4-এ সবচেয়ে ব্যস্তটা', expression: '3,000 ÷ 1,667', result: '1.8 গুণ' },
+    { label: 'L7: প্রতিটায়', expression: '5,000 ÷ 3', result: '≈ 1,667 request/s' },
+  ]}
+/>
+
+L4-এ টিকতে হলে প্রতিটা server-কে 3,000 request/s-এর জন্য তৈরি রাখতে হয়, যদিও গড় 1,667। মানে প্রায় 1.8 গুণ বেশি machine, শুধু একজন partner-এর জন্য।
+
+**হিসাব 2: L7 server-এর connection কমায়।** একই 10,001টা client connection। L4 (proxy ধরনের) প্রতিটা client connection-এর জন্য server-এর দিকে একটা connection রাখে। L7 server-প্রতি ধরো 32টা আগে-খোলা connection রাখে আর সব request তাতে চালায়। প্রতিটা অলস connection-এ server-এর memory ধরো 10 KB (অনুমান; runtime আর setting অনুযায়ী বদলায়)।
+
+<Calc
+  title="প্রতিটা server-এ connection"
+  steps={[
+    { label: 'L4: প্রতিটা server-এ', expression: '10,001 ÷ 3', result: '≈ 3,334টা' },
+    { label: 'L4: memory', expression: '3,334 × 10 KB', result: '≈ 33 MB' },
+    { label: 'L7: প্রতিটা server-এ', expression: 'pool-এর আকার', result: '32টা' },
+    { label: 'L7: memory', expression: '32 × 10 KB', result: '320 KB' },
+  ]}
+/>
+
+হাজার হাজার ধীর mobile connection-এর অপেক্ষা L7 নিজের ঘাড়ে নেয় (reverse proxy lesson-এর buffering-এর মতো), server শুধু অল্প কয়েকটা দ্রুত connection দেখে।
+
+**হিসাব 3: connection-এর সর্বোচ্চ বয়স 5 মিনিট হলে নতুন server কবে ভাগ পায়।** L4, gRPC client-রা। প্রতিটা connection সর্বোচ্চ 5 মিনিট বাঁচে, শেষ হওয়ার সময় সমানভাবে ছড়ানো। 3টা server থেকে 4টা করা হলো; নতুন connection পালা করে 4টায় যায়।
+
+<Calc
+  title="নতুন server-এর ভাগ সময়ের সাথে"
+  steps={[
+    { label: '1 মিনিট পরে আবার connect করেছে', expression: '1 ÷ 5', result: '20% connection' },
+    { label: 'তাদের মধ্যে নতুন server-এ', expression: '0.2 × 1/4', result: '5% traffic' },
+    { label: '2.5 মিনিট পরে', expression: '0.5 × 1/4', result: '12.5% traffic' },
+    { label: '5 মিনিট পরে', expression: '1.0 × 1/4', result: '25%, ন্যায্য ভাগ' },
+  ]}
+/>
+
+Sale শুরুর মুহূর্তে server যোগ করলে প্রথম কয়েক মিনিট সে প্রায় অলস, পুরোনোরা চাপে। তাই হয় আগে থেকে যোগ, নয় L7। আর বয়সের সীমা খুব ছোট (যেমন 10 s) করলে বারবার handshake-এর খরচ।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. L4 proxy: connection ধরে বাছাই, byte পার"
+  code={l4Code}
+  input={l4Input}
+  output={l4Output}
+  python={l4Python}
+>
+
+- **এক keep-alive connection:** ছয়টা request, ছয়টাই app-1। L4 শুধু connection খোলার সময় বাছে।
+- **প্রতি request-এ নতুন connection:** app-2, 3, 1, ...: পালা করে।
+- Load balancer-এর code-এ HTTP-র একটা শব্দও নেই: `net` module, `pipe`।
+
+কোথায় লাগে: Nginx-এর `stream` block, HAProxy-র `mode tcp`, cloud-এর Network Load Balancer ভেতরে এটাই করে, অনেক দক্ষভাবে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. L7 proxy: request পড়ে path দিয়ে pool, request ধরে ভাগ"
+  code={l7Code}
+  input={l7Input}
+  output={l7Output}
+  python={l7Python}
+>
+
+- **একই connection, `/api/*`:** api-1, 2, 3, 1, 2, 3। Connection একটা, ভাগ request ধরে।
+- **একই connection, `/images/*`:** img-1-এ। Path দেখে আলাদা pool।
+- Load balancer server-এর দিকে নিজের connection খোলে আর `X-Forwarded-For` যোগ করে।
+
+কোথায় লাগে: Nginx-এর `http` block, Envoy, Traefik, cloud-এর Application Load Balancer, API gateway।
+
+</CodeSample>
+
+<CodeSample
+  title="3. লম্বা connection-এ অসমান ভাগ, আর নতুন server"
+  code={imbalanceCode}
+  input={imbalanceInput}
+  output={imbalanceOutput}
+  python={imbalancePython}
+>
+
+- **3 server, L4:** 500, 350, 150; L7: 333 করে।
+- **4 server, L4:** নতুনটা 0, যতক্ষণ না client আবার connect করে। L7: সাথে সাথে 250 করে।
+- **আবার connect-এর পরে:** 450, 350, 100, 100: তবু সবচেয়ে ব্যস্তটা ন্যায্য ভাগের 1.8 গুণ, কারণ connection সমান হলেও client-রা সমান না।
+
+কোথায় লাগে: gRPC service, partner API, IoT device-এর মতো কম সংখ্যক ভারী client-এর সামনে load balancer বাছতে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="L4 না L7"
+  rows={[
+    {
+      option: 'L4',
+      benefits: 'খুব দ্রুত আর সস্তা; লাখো connection; যেকোনো TCP বা UDP protocol; encryption না খুলে পাঠাতে পারে; স্থির IP দেওয়া যায়।',
+      costs: 'Connection ধরে ভাগ, তাই লম্বা connection-এ অসমান; path, header, cookie দেখে না; error দেখে আবার চেষ্টা করে না।',
+      chooseWhen: 'Database, Redis, game, DNS; সবার সামনের স্তর; TLS passthrough।',
+    },
+    {
+      option: 'L7',
+      benefits: 'Path আর host দিয়ে route; request ধরে ভাগ (HTTP/2, gRPC); header যোগ; retry; request-প্রতি log আর metric।',
+      costs: 'বেশি CPU আর memory; শুধু HTTP-জাতীয় protocol; certificate রাখতে হয়, plaintext দেখে।',
+      chooseWhen: 'Web app, REST আর gRPC API, কয়েকটা service একটা domain-এর পেছনে।',
+    },
+    {
+      option: 'সামনে L4, পেছনে L7-এর দল',
+      benefits: 'দুইয়ের সুবিধা: স্থির IP আর বিপুল connection সামনে, বুদ্ধিমান route পেছনে; L7 আলাদা করে scale।',
+      costs: 'দুটো স্তর চালানো আর বোঝা।',
+      chooseWhen: 'বড় traffic, partner-এর জন্য স্থির IP, বা নিজের data center।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cloud-এর web app:** প্রায় সবসময় L7 (AWS ALB, Google Cloud Application Load Balancer), যেটা TLS-ও শেষ করে।
+- **Kubernetes:** বাইরের দিকে প্রায়ই cloud-এর L4, ভেতরে Ingress বা Gateway controller (Nginx, Envoy) L7।
+- **Database আর Redis cluster:** সামনে L4, বা সেই protocol-এর নিজস্ব proxy (যেমন PostgreSQL-এর জন্য PgBouncer, যা connection-ও জমিয়ে রাখে)।
+- **Payment বা bank-এর partner integration:** partner-এর firewall-এ allowlist করার জন্য স্থির IP, তাই সামনে L4।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** প্রায় সব ক্ষেত্রে উত্তর একটাই: L7। একটা VPS-এ Nginx (`http` block), cloud-এ Application Load Balancer। L4 লাগবে যখন HTTP না এমন কিছু ভাগ করবে, বা পরে traffic এত বেশি হবে যে সামনে আরেকটা স্তর দরকার।
+
+## সাধারণ ভুল
+
+1. **gRPC বা HTTP/2 service-এর সামনে সাধারণ L4।** একটা server-এ সব, নতুন server অলস।
+2. **L4-কে path দিয়ে নিয়ম লিখতে বলা।** সে path দেখেই না।
+3. **L7-এর পেছনে app-এ client IP হিসেবে socket-এর IP ব্যবহার।** সবাই load balancer-এর IP; rate limit সবাইকে একসাথে আটকায়।
+4. **`X-Forwarded-For` যেকোনো জায়গা থেকে বিশ্বাস।** User নিজে নকল IP লিখে দেয়।
+5. **PROXY protocol এক দিকে চালু, অন্য দিকে না।** Server প্রথম লাইনটাকে ভাঙা request ভাবে, সব request ব্যর্থ।
+6. **Database-এর সামনে HTTP load balancer।** কাজই করে না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'L4 আর L7 নাম OSI তালিকা থেকে: load balancer কোন খাম পর্যন্ত খোলে, transport (TCP, UDP) না application (HTTP)।',
+    'L4: IP আর port দেখে connection-প্রতি একবার বাছে, তারপর byte পার। দ্রুত, সস্তা, যেকোনো protocol।',
+    'L4-এর অন্ধ জায়গা: keep-alive, HTTP/2, gRPC-তে এক connection-এর সব request এক server-এ; নতুন server আবার connect না হওয়া পর্যন্ত অলস।',
+    'L7: TCP আর TLS শেষ করে প্রতিটা request পড়ে। Path আর host দিয়ে route, request ধরে ভাগ, header, retry; দামে বেশি CPU।',
+    'TLS: load balancer-এ শেষ, শেষ করে আবার encrypt, বা passthrough (তখন L7 সুবিধা নেই)। Client IP: L7-এ X-Forwarded-For, L4-এ অক্ষত IP বা PROXY protocol।',
+    'বড় system-এ সামনে L4, পেছনে L7-এর দল। সাধারণ web app-এ L7।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ ধরে নিয়েছি load balancer "পালা করে" দেয়: 1, 2, 3। কিন্তু সব request সমান না। একটা product দেখা 20 ms, একটা invoice PDF বানানো 2 s। আর সব server-ও সমান না: একটা নতুন, বড় machine, দুটো পুরোনো।
+
+পালা করে দিলে ধীর request-গুলো একটা server-এ জমতে পারে, আর বড় machine তার ক্ষমতার অর্ধেক অলস থাকে। কম ব্যস্তটাকে দেওয়া, ক্ষমতা অনুযায়ী ভাগ, বা একই user-কে সবসময় একই server: কোন নিয়ম কখন জেতে?
+
+পরের lesson: <LessonLink id="m04-l03-lb-algorithms" />।

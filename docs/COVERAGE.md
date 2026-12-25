@@ -61,16 +61,16 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | DDIA | 3 Storage and Retrieval | Column-oriented storage, column compression, bitmap encoding, vectorized processing | `m13-l07-column-storage` | planned |
 | DDIA | 3 Storage and Retrieval | Sort order in column storage; writing to column storage | `m13-l07-column-storage` | planned |
 | DDIA | 3 Storage and Retrieval | Data cubes and materialized views | `m13-l07-column-storage` | planned |
-| DDIA | 4 Encoding and Evolution | Backward and forward compatibility; rolling upgrades | `m03-l05-schema-evolution` | planned |
-| DDIA | 4 Encoding and Evolution | Language-specific formats and their problems | `m03-l04-encoding-formats` | planned |
-| DDIA | 4 Encoding and Evolution | JSON, XML, CSV and binary variants (MessagePack) | `m03-l04-encoding-formats` | planned |
-| DDIA | 4 Encoding and Evolution | Thrift and Protocol Buffers; field tags; schema evolution rules | `m03-l04-encoding-formats` | planned |
-| DDIA | 4 Encoding and Evolution | Avro; writer's and reader's schema | `m03-l04-encoding-formats` | planned |
-| DDIA | 4 Encoding and Evolution | Merits of schemas | `m03-l05-schema-evolution` | planned |
-| DDIA | 4 Encoding and Evolution | Dataflow through databases ("data outlives code") | `m03-l05-schema-evolution` | planned |
-| DDIA | 4 Encoding and Evolution | Dataflow through services: REST vs SOAP vs RPC | `m03-l01-rest-api` | planned |
-| DDIA | 4 Encoding and Evolution | Problems with RPC (location transparency); gRPC; API evolution in RPC | `m03-l03-rpc-grpc` | planned |
-| DDIA | 4 Encoding and Evolution | Service API versioning | `m03-l07-api-versioning` | planned |
+| DDIA | 4 Encoding and Evolution | Backward and forward compatibility; rolling upgrades | `m03-l05-schema-evolution` | done |
+| DDIA | 4 Encoding and Evolution | Language-specific formats and their problems | `m03-l04-encoding-formats` | done |
+| DDIA | 4 Encoding and Evolution | JSON, XML, CSV and binary variants (MessagePack) | `m03-l04-encoding-formats` | done |
+| DDIA | 4 Encoding and Evolution | Thrift and Protocol Buffers; field tags; schema evolution rules | `m03-l04-encoding-formats` | done |
+| DDIA | 4 Encoding and Evolution | Avro; writer's and reader's schema | `m03-l04-encoding-formats` | done |
+| DDIA | 4 Encoding and Evolution | Merits of schemas | `m03-l05-schema-evolution` | done |
+| DDIA | 4 Encoding and Evolution | Dataflow through databases ("data outlives code") | `m03-l05-schema-evolution` | done |
+| DDIA | 4 Encoding and Evolution | Dataflow through services: REST vs SOAP vs RPC | `m03-l01-rest-api` | done |
+| DDIA | 4 Encoding and Evolution | Problems with RPC (location transparency); gRPC; API evolution in RPC | `m03-l03-rpc-grpc` | done |
+| DDIA | 4 Encoding and Evolution | Service API versioning | `m03-l07-api-versioning` | done |
 | DDIA | 4 Encoding and Evolution | Message-passing dataflow: brokers, actor model | `m07-l06-rabbitmq` | planned |
 | DDIA | Part II intro | Shared-memory (cost grows faster than size, NUMA, one location), shared-disk (lock contention), shared-nothing (no special hardware, multi-region, extra complexity) | `m01-l11-vertical-horizontal-scaling` | done |
 | DDIA | Part II intro | Replication vs partitioning as the two ways to distribute data | `m05-l19-leader-follower-replication` | planned |
@@ -112,6 +112,7 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | DDIA | 8 Trouble with Distributed Systems | Detecting faults | `m10-l02-unreliable-networks` | planned |
 | DDIA | 8 Trouble with Distributed Systems | Timeouts and unbounded delays; network congestion and queueing | `m12-l01-timeouts` | planned |
 | DDIA | 8 Trouble with Distributed Systems | Synchronous vs asynchronous networks | `m10-l02-unreliable-networks` | planned |
+| DDIA | 8 Trouble with Distributed Systems | TCP builds reliable delivery on unreliable IP (cannot remove delay); TCP vs UDP (reliability vs delay variability); refused (RST) vs no reply; TCP ack is not application success | `m02-l03-tcp-udp` | done |
 | DDIA | 8 Trouble with Distributed Systems | Monotonic vs time-of-day clocks; clock sync (NTP) and accuracy | `m10-l03-unreliable-clocks` | planned |
 | DDIA | 8 Trouble with Distributed Systems | Relying on synchronized clocks: ordering events, LWW danger, confidence intervals, global snapshots | `m10-l03-unreliable-clocks` | planned |
 | DDIA | 8 Trouble with Distributed Systems | Process pauses (GC, VM suspension); response time guarantees | `m10-l04-process-pauses-majority` | planned |
@@ -180,11 +181,12 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | SDI | 1 Scale from Zero to Millions | Separating web tier and data tier | `m01-l10-separate-database` | done |
 | SDI | 1 Scale from Zero to Millions | Which database to use (relational vs non-relational) | `m05-l01-sql-vs-nosql` | planned |
 | SDI | 1 Scale from Zero to Millions | Vertical vs horizontal scaling and their limits | `m01-l11-vertical-horizontal-scaling` | done |
-| SDI | 1 Scale from Zero to Millions | Load balancer, private IPs, failover between web servers | `m04-l01-why-load-balancer` | planned |
+| SDI | 1 Scale from Zero to Millions | Load balancer, private IPs, failover between web servers | `m04-l01-why-load-balancer` | done |
+| SDI | 1 Scale from Zero to Millions | Failover between web servers in depth: detecting a failed server (health checks), removing and returning it | `m04-l04-health-checks-failover` | done |
 | SDI | 1 Scale from Zero to Millions | Database replication (master/slave), its advantages, failover | `m05-l19-leader-follower-replication` | planned |
 | SDI | 1 Scale from Zero to Millions | Cache tier; read-through; considerations (when, expiration, consistency, SPOF, eviction) | `m06-l04-cache-aside` | planned |
 | SDI | 1 Scale from Zero to Millions | Eviction policies (LRU, LFU, FIFO) | `m06-l06-eviction-lru-lfu` | planned |
-| SDI | 1 Scale from Zero to Millions | CDN; TTL; cost, expiry, fallback, invalidation | `m02-l09-cdn` | planned |
+| SDI | 1 Scale from Zero to Millions | CDN; TTL; cost, expiry, fallback, invalidation | `m02-l09-cdn` | done |
 | SDI | 1 Scale from Zero to Millions | Stateful vs stateless web tier; shared session store | `m01-l12-stateless-stateful` | done |
 | SDI | 1 Scale from Zero to Millions | Data centers; geoDNS routing; data sync; multi-DC testing | `m12-l08-multi-region` | planned |
 | SDI | 1 Scale from Zero to Millions | Message queue; decoupling producers and consumers | `m07-l01-why-queue` | planned |

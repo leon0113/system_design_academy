@@ -1,0 +1,364 @@
+import { AggregationLab, GatewayFlowDiagram, PipelineLab } from './diagrams';
+import { aggregateCode, aggregateInput, aggregateOutput, aggregatePython, canaryCode, canaryInput, canaryOutput, canaryPython, gatewayCode, gatewayInput, gatewayOutput, gatewayPython } from './code';
+
+## আজকের সমস্যা
+
+এই module-এ দোকানের API অনেক রকম হয়েছে: website আর app-এর REST (<LessonLink id="m03-l01-rest-api" />), partner-দের version করা API, gateway থেকে আসা webhook, আর ভেতরে gRPC-তে payment service। Code-ও কয়েকটা service-এ ভাগ হয়েছে: catalog, orders, payment।
+
+এখন প্রতিটা service নিজে নিজে:
+
+- JWT যাচাই করে (তিনটা service-এ তিনটা আলাদা library version, একটায় মেয়াদ দেখা হয় না)।
+- Rate limit রাখে, নিজের মতো সংখ্যায়।
+- CORS, request log, request id: যে যার মতো, বা একেবারে নেই।
+
+আর mobile app-কে জানতে হয় catalog আছে `catalog.shop.example.com`-এ, orders আছে `orders.shop.example.com`-এ। কাল যদি orders দুই ভাগ হয়, app-এর নতুন version লাগবে, আর পুরোনো app মাসের পর মাস চলবে।
+
+Reverse proxy lesson-এ দেখেছ একটা server অন্যদের সামনে বসে request পৌঁছে দিতে পারে (<LessonLink id="m02-l07-forward-reverse-proxy" section="8. এক পরিবার: LB, API gateway, CDN" />)। প্রশ্ন: **সব service-এর এই সাধারণ কাজগুলো এক জায়গায়, সব request-এর একটাই দরজায় করা যায় কীভাবে, আর সেই দরজা নিজেই যেন নতুন বিপদ না হয়?**
+
+## এক লাইনে উত্তর
+
+<Term name="API Gateway">সব API request-এর একমাত্র দরজা: একটা reverse proxy, যা path দেখে ঠিক service-এ পাঠায়, আর পথে সব service-এর সাধারণ কাজ (token যাচাই, rate limit, timeout, log) একবার করে।</Term> Client একটাই ঠিকানা জানে; service-গুলো শুধু নিজের business জানে, আর থাকে ভেতরের network-এ, যাতে gateway এড়িয়ে কেউ পৌঁছাতে না পারে।
+
+## সহজ উদাহরণ
+
+বড় অফিসের reception। সব অতিথি এক দরজা দিয়ে ঢোকে। Reception পরিচয়পত্র দেখে, একটা visitor card দেয় (তাতে নাম আর কোন floor), খাতায় লেখে কে কখন এল, আর বলে দেয় কোন floor-এ যেতে হবে। ভেতরের প্রতিটা বিভাগকে আর পরিচয়পত্র দেখতে হয় না; card দেখলেই চলে।
+
+উদাহরণ কোথায় মেলে না: অফিসে কেউ পেছনের সিঁড়ি দিয়ে ঢুকলে চোখে পড়ে। Network-এ service-এর port খোলা থাকলে কেউ নিজেই একটা "visitor card" (header) লিখে সরাসরি ঢুকতে পারে, কেউ টের পায় না। তাই পেছনের সব দরজা বন্ধ রাখতে হয় (অংশ 4)। আর reception একজন মানুষ অসুস্থ হলে অফিস চলে; gateway-এর একটাই machine বন্ধ হলে পুরো API বন্ধ (অংশ 8)।
+
+## ধাপে ধাপে
+
+### 1. Gateway কী, আর কী না
+
+Gateway একটা <Term name="Reverse Proxy">Server-দের সামনে বসা proxy, যা customer-দের request নিয়ে ভেতরের ঠিক server-এ পাঠায়; client জানেই না পেছনে কী আছে।</Term>, তবে তার মনোযোগ API-র ওপর। এমন কাজ, যা প্রতিটা service-এ একই রকম লাগে আর কোনো একটা service-এর business না, সেগুলোকে বলে <Term name="Cross-cutting Concern">এমন কাজ যা প্রায় সব service-এ একই রকম লাগে কিন্তু কারও business-এর অংশ না, যেমন login যাচাই, log, rate limit।</Term>। Gateway-এর কাজ এগুলোই।
+
+| Gateway-তে থাকে | Gateway-তে থাকে না |
+|---|---|
+| Path বা host দেখে route | Discount, দাম, stock-এর নিয়ম |
+| TLS শেষ করা | Database-এ লেখা |
+| Token যাচাই, identity পাঠানো | "এই order কি এই user-এর" যাচাই |
+| Rate limit, timeout, body-র আকারের সীমা | কোনো একটা client-এর জন্য বিশেষ ব্যবসার কাজ |
+| Request id, log, metric | |
+
+ডান দিকের কলামটা গুরুত্বপূর্ণ। শেষের অংশ 9-এ দেখবে, business logic gateway-তে ঢুকলে কী হয়।
+
+### 2. Route: একটা ঠিকানা, অনেক service
+
+Gateway-এর একটা route table থাকে:
+
+| Path | Service | Token লাগে? |
+|---|---|---|
+| `/api/products/*` | catalog | না |
+| `/api/orders/*` | orders | হ্যাঁ |
+| `/api/payments/*` | (নেই: payment শুধু ভেতরের) | — |
+
+App শুধু জানে `https://api.shop.example.com`। Request এলে gateway সবচেয়ে লম্বা মিলে যাওয়া prefix বেছে নেয়, path থেকে `/api` বাদ দিয়ে service-কে পাঠায় (`/api/orders` থেকে `/orders`)। কোনো route না মিললে 404, gateway-তেই।
+
+লাভ দুটো। এক, ভেতরে service ভাগ বা নতুন নাম হলে শুধু route table বদলায়; app-এর update লাগে না। দুই, যা route table-এ নেই (payment), বাইরে থেকে তার কোনো পথই নেই। Route ঠিক কোন service-এর কোন copy-তে যাবে, সেটা load balancing (Module 4: <LessonLink id="m04-l01-why-load-balancer" />) আর service discovery-র কাজ (<LessonLink id="m11-l04-service-discovery" />)।
+
+### 3. Token একবার, এক জায়গায়
+
+<Term name="JWT">JSON Web Token: server-এর sign করা একটা token, যার ভেতরে user-এর তথ্য থাকে; যেকোনো server secret দিয়ে যাচাই করতে পারে, কোথাও খুঁজতে হয় না।</Term> আগে তিনটা service তিনবার যাচাই করত। এখন:
+
+1. Gateway token-এর signature আর মেয়াদ (`exp`) দেখে। ভুল বা মেয়াদোত্তীর্ণ হলে 401, service পর্যন্ত যায়ই না।
+2. ঠিক হলে token থেকে user বের করে নিজে একটা header বসায়: `X-User-Id: user_7`।
+3. Service সেই header পড়ে। তার code-এ token-এর কোনো library নেই।
+
+একটা ভাগ মনে রাখো। **কে** (authentication) gateway বলে দেয়। **এই user কি এই order দেখতে পারে** (authorization) সেটা orders service-ই জানে, কারণ data তার কাছে। Gateway বড়জোর মোটা দাগের নিয়ম দিতে পারে ("admin route-এ শুধু admin role")।
+
+JWT-র ভেতরের গঠন, মেয়াদ আর ফেরত নেওয়ার সমস্যা: <LessonLink id="m14-l02-jwt" />।
+
+### 4. বিশ্বাসের সীমানা: দুটো ফাঁক
+
+Service এখন `X-User-Id` header বিশ্বাস করে। তাহলে কেউ নিজে এই header লিখে পাঠালে? দুটো পথ, দুটোই বন্ধ করতে হয়:
+
+**ফাঁক 1: gateway দিয়ে, নিজে লেখা header।** User_7 নিজের ঠিক token দেয়, সাথে নিজে লেখে `X-User-Id: admin`। Gateway যদি শুধু নিজের header যোগ করে, service দুটো `X-User-Id` পায়, আর অনেক framework প্রথমটাই পড়ে: admin। উপায়: **বাইরে থেকে আসা সব identity header gateway প্রথমেই মুছে ফেলে।** Code sample 1-এ gateway service-এর জন্য header-এর তালিকা নতুন করে বানায়, client-এর কিছুই কপি করে না; তাই "forged X-User-Id"-এ catalog দেখে `seenUser: null`।
+
+**ফাঁক 2: gateway এড়িয়ে।** Orders service-এর port যদি internet থেকে খোলা থাকে, attacker সরাসরি সেখানে `X-User-Id: admin` পাঠায়। Gateway-এর সব যাচাই অর্থহীন। উপায়: service-গুলো শুধু ভেতরের network-এ (private subnet, firewall), যাতে শুধু gateway পৌঁছাতে পারে। আরও শক্ত করতে ভেতরেও পরিচয় যাচাই: gateway আর service-এর মধ্যে mutual TLS, বা gateway-এর sign করা ছোট ভেতরের token।
+
+Reverse proxy lesson-এ X-Forwarded-For-এর বেলায়ও ঠিক এই নিয়ম ছিল: বাইরের দাবি বিশ্বাস করো না, শুধু নিজের proxy-র লেখা বিশ্বাস করো।
+
+নিচের diagram-এ একটা পুরো request দেখো, তারপর lab-এ প্রতিটা ফাঁক নিজে খুলে দেখো।
+
+<GatewayFlowDiagram />
+
+### 5. Rate limit, timeout আর অন্য সীমা
+
+**Rate limit।** <Term name="Rate Limiting">একজন client নির্দিষ্ট সময়ে কতগুলো request পাঠাতে পারবে তার সীমা; সীমা পেরোলে request ফিরিয়ে দেওয়া হয়।</Term> Nginx lesson-এ IP ধরে সীমা দেখেছ। Gateway-এ সুবিধা হলো token যাচাইয়ের পরে সে **user বা API key** জানে, তাই সীমা দেওয়া যায় user-প্রতি বা partner-প্রতি: free partner মিনিটে 60, paid partner 600। সীমা পেরোলে 429, সাথে `Retry-After`। Gateway-এর কয়েকটা copy থাকলে গোনা হয় এক জায়গায় (Redis), নইলে প্রতিটা copy আলাদা সীমা দেবে। কোন algorithm দিয়ে গোনা হয় (token bucket, sliding window), সেটা Module 9-এ: <LessonLink id="m09-l01-rate-limiting-basics" />।
+
+**Timeout।** প্রতিটা route-এর একটা সীমা (code sample 1-এ 500 ms)। Service সময়মতো উত্তর না দিলে gateway অপেক্ষা ছেড়ে **504** দেয়; service-এ পৌঁছাতেই না পারলে **502** (<LessonLink id="m02-l07-forward-reverse-proxy" section="6. Proxy-র দুই error: 502 আর 504" />)। Timeout না থাকলে একটা ধীর service-এর জন্য gateway-এর connection আর memory আটকে যায়, আর তখন সুস্থ route-ও ধীর হয়।
+
+**Retry।** Gateway নিজে আবার চেষ্টা করতে পারে, কিন্তু শুধু idempotent request-এ (GET, PUT, বা idempotency key সহ POST): <LessonLink id="m03-l08-idempotency" />।
+
+**আরও সীমা:** body-র সর্বোচ্চ আকার, একটা partner-এর একসাথে কয়টা connection, কোন IP থেকে admin route।
+
+### 6. চোখ রাখা: request id, log আর metric
+
+সব request একই দরজা দিয়ে যায়, তাই gateway সবচেয়ে ভালো জায়গা দেখার জন্য:
+
+- **Request id:** gateway প্রতিটা request-কে একটা id দেয় (`req-5`), service-কে `X-Request-Id` header-এ পাঠায়, আর উত্তরেও ফেরত দেয়। Orders service payment-কে ডাকলে একই id পাঠায়। User যখন বলে "checkout ভাঙল", support id দিয়ে সব service-এর log এক সাথে খুঁজে পায়।
+- **Access log:** id, user, route, status, সময়।
+- **Metric:** route-প্রতি request সংখ্যা, error-এর হার, p95 আর p99 latency। কোন service ধীর হচ্ছে, gateway-এর dashboard-এ প্রথম চোখে পড়ে।
+
+এগুলোর পুরো ধারণা (log, metric, trace): <LessonLink id="m15-l05-logs-metrics-traces" />।
+
+এবার lab-এ request আর gateway-এর কাজগুলো মিলিয়ে দেখো।
+
+<PipelineLab />
+
+### 7. Aggregation আর protocol বদল
+
+**Aggregation।** Product page-এ চারটা জিনিস লাগে: product, stock, reviews, recommendations। App চারটা call করতে পারে, অথবা gateway-কে একটা call (`GET /app/product-page/42`), আর gateway ভেতরে চারটা service-কে ডেকে একটা উত্তর বানায়।
+
+কখন সময় বাঁচে? Mobile network-এ একটা round trip 300 ms, ভেতরের network-এ 2 ms। যদি stock-এর জন্য আগে product থেকে variant id লাগে, তাহলে দুটো ধাপ:
+
+- App নিজে: দুই ধাপ, প্রতিটায় mobile-এর 300 ms।
+- Gateway: mobile-এ একবার 300 ms, দ্বিতীয় ধাপ ভেতরে 2 ms-এ।
+
+Code sample 2-এ: 900 ms বনাম 604 ms। কিন্তু সব call যদি স্বাধীন হয় আর app HTTP/2-তে একসাথে পাঠায়, তাহলে দুই পথেই একটা round trip; gateway কোনো সময় বাঁচায় না (lab-এ toggle বন্ধ করে দেখো)। তখনো লাভ থাকে:
+
+- **ছোট উত্তর:** sample-এ 1,153 byte থেকে 175 byte। Mobile data-য় এটা টাকা।
+- **ভেতরের field গোপন:** app সরাসরি product service ডাকলে `supplierCost` (কেনা দাম) পর্যন্ত phone-এ যায়। Gateway শুধু দরকারি field বাছে।
+- **আংশিক page:** recommendations বন্ধ থাকলে gateway খালি তালিকা দিয়ে `degraded: true` বলে; page তবু খোলে।
+
+কোন client-এর জন্য কোন আকার, এই কাজ যখন বেড়ে যায়, তখন প্রতিটা client-এর নিজের ছোট gateway: BFF, Module 11-এ (<LessonLink id="m11-l05-bff" />)।
+
+<AggregationLab />
+
+**Protocol বদল।** বাইরে JSON আর REST, ভেতরে gRPC (<LessonLink id="m03-l03-rpc-grpc" />)। অনেক gateway বাইরের HTTP/JSON request-কে ভেতরের gRPC call-এ বদলে দিতে পারে। Browser বা partner-কে gRPC শিখতে হয় না, ভেতরের service-রা binary আর contract-এর সুবিধা রাখে।
+
+### 8. Version আর canary-তে route
+
+Versioning lesson-এ দেখেছ, `/v1/` আর `/v2/` route আলাদা করা যায় (<LessonLink id="m03-l07-api-versioning" />)। Gateway ঠিক এই route-টা করে: `/v1/*` পুরোনো service-এ, `/v2/*` নতুনটায়; বা header দেখে।
+
+একই ক্ষমতা দিয়ে নতুন version নিরাপদে ছাড়া যায়। Orders service-এর নতুন version প্রথমে 1% user-কে, তারপর 10%, তারপর 50%। ভাগটা random না করে user id-র hash দিয়ে: id থেকে 0-99 একটা সংখ্যা, 10-এর কম হলে নতুন version। তাতে:
+
+- একই user প্রতিটা request-এ একই version পায়।
+- 10% থেকে 50% করলে যারা আগে নতুনে ছিল তারা নতুনেই থাকে; শুধু আরও কিছু user যোগ হয়।
+- নতুনটায় error বাড়লে gateway-তে 0% করলেই সবাই পুরোনোয়, কোনো redeploy ছাড়া।
+
+Code sample 3-এ 10,000 user-এর ভাগ। Deployment-এর পুরো কৌশল (blue-green, canary, rolling): <LessonLink id="m15-l04-deployment-strategies" />।
+
+### 9. খরচ আর বিপদ
+
+**Single point of failure।** সব request এক জায়গা দিয়ে; gateway বন্ধ মানে সব বন্ধ (<LessonLink id="m01-l13-single-point-of-failure" />)। উপায়: gateway stateless রাখো, অন্তত দুটো copy, load balancer-এর পেছনে। Rate limit-এর counter-এর মতো state থাকে Redis-এ।
+
+**বাড়তি hop।** প্রতিটা request-এ একটা বাড়তি proxy: সাধারণত কয়েক ms। বেশিরভাগ app-এর জন্য সমস্যা না, তবু মাপো।
+
+**Bottleneck।** Gateway-এর CPU (TLS, JWT যাচাই) সব traffic-এর সাথে বাড়ে। Copy বাড়িয়ে horizontal scale।
+
+**Business logic ঢুকে পড়া।** "শুধু এই একটা discount-এর নিয়ম gateway-তে রাখি": এভাবে শুরু হয়। কিছুদিন পর gateway এমন একটা জিনিস, যা সব দলের, কিন্তু কারও না; একটা ভুল config সব service ভাঙে। নিয়ম: gateway-তে শুধু অংশ 1-এর বাম কলামের কাজ।
+
+**Config-ই code।** Route table-এর একটা ভুল লাইন পুরো API বন্ধ করতে পারে। তাই route-এর config git-এ, review সহ, ধীরে rollout।
+
+### 10. Load balancer, service mesh, BFF: কে কোথায়
+
+সবাই proxy, পার্থক্য মনোযোগে:
+
+| | কোথায় বসে | মূল কাজ |
+|---|---|---|
+| Load balancer | একটা service-এর copy-গুলোর সামনে | Copy-গুলোতে ভাগ, health check |
+| API gateway | বাইরের client আর সব service-এর মাঝে | Route, auth, client-প্রতি সীমা, API-র হিসাব |
+| BFF | একটা client-এর জন্য (mobile, web) | ঐ client-এর আকারে উত্তর বানানো |
+| <Term name="Service Mesh">প্রতিটা service-এর পাশে একটা ছোট proxy বসিয়ে ভেতরের সব service-to-service call-এ encryption, retry আর metric দেওয়ার ব্যবস্থা।</Term> | ভেতরে, প্রতিটা service-এর পাশে | Service থেকে service call: mutual TLS, retry, metric |
+
+বাস্তবে স্তরে স্তরে: CDN, তারপর cloud load balancer, তারপর gateway-এর কয়েকটা copy, তারপর service-গুলো (প্রতিটা নিজের copy-গুলোর সাথে)। একটা product (যেমন Nginx বা Envoy) একাধিক ভূমিকা নিতে পারে; নাম না, কাজ দেখো।
+
+### 11. কখন gateway লাগে না
+
+একটা Node.js monolith, একটা website: gateway product বাড়তি জটিলতা। Nginx বা cloud load balancer TLS আর route করে, app-এর middleware auth আর rate limit করে। Gateway-এর কথা ভাবো যখন:
+
+- কয়েকটা আলাদা service, আর তাদের সাধারণ কাজ আলাদা আলাদা লেখা হচ্ছে।
+- কয়েক রকম client (website, mobile, partner), আলাদা সীমা আর key।
+- Public বা partner API, যেখানে key, usage আর version-এর হিসাব রাখতে হয়।
+
+## নিজে চালিয়ে দেখো
+
+Gateway lab-এ ক্রমে:
+
+1. "user_7-এর token + নিজে লেখা X-User-Id: admin": সব চালু থাকলে কী? এবার শুধু "বাইরের identity header মোছা" বন্ধ।
+2. "Gateway এড়িয়ে সরাসরি": "Service-গুলো শুধু ভেতরের network-এ" বন্ধ করো। বাকি toggle কি কোনো কাজে আসে?
+3. "এক মিনিটে 10টা request" আর "Orders service আজ 30 s নিচ্ছে": rate limit আর timeout বন্ধ করে দেখো।
+
+Aggregation lab-এ round trip 20 ms (ভালো Wi-Fi) আর 600 ms (দুর্বল network) করে দেখো কত বাঁচে। তারপর "আগে product, তারপর বাকিরা" বন্ধ করো।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: aggregation-এ কত বাঁচে।** Code sample 2-এর সংখ্যা: mobile round trip 300 ms, ভেতরে 2 ms, service-এর সময় product 100, stock 150, reviews 200, recommendations 50 ms। Stock-এর জন্য product আগে লাগে।
+
+<Calc
+  title="App নিজে বনাম gateway"
+  steps={[
+    { label: 'App, ধাপ 1 (product)', expression: '300 + 100', result: '400 ms' },
+    { label: 'App, ধাপ 2 (তিনটা একসাথে, সবচেয়ে ধীর reviews)', expression: '300 + 200', result: '500 ms' },
+    { label: 'App মোট', expression: '400 + 500', result: '900 ms' },
+    { label: 'Gateway: mobile একবার + ভেতরে product', expression: '300 + 2 + 100', result: '402 ms' },
+    { label: 'Gateway: ভেতরে বাকি তিনটা একসাথে', expression: '2 + 200', result: '202 ms' },
+    { label: 'Gateway মোট', expression: '402 + 202', result: '604 ms' },
+    { label: 'বাঁচল', expression: '900 − 604', result: '296 ms, প্রায় একটা mobile round trip' },
+  ]}
+/>
+
+সব call স্বাধীন হলে: app = 300 + 200 = 500 ms, gateway = 300 + 2 + 200 = 502 ms। সময়ের লাভ শূন্য, বরং 2 ms বেশি।
+
+**হিসাব 2: Data কত কম।** একই page, দিনে 200,000 বার খোলা হয়।
+
+<Calc
+  title="Phone-এ যাওয়া byte"
+  steps={[
+    { label: 'প্রতি page-এ বাঁচে', expression: '1,153 − 175', result: '978 byte' },
+    { label: 'দিনে', expression: '978 × 200,000', result: '195,600,000 byte' },
+    { label: 'MB-তে', expression: '195,600,000 ÷ 1,000,000', result: '≈ 196 MB' },
+    { label: 'মাসে (30 দিন)', expression: '196 × 30', result: '≈ 5.9 GB' },
+  ]}
+/>
+
+প্রতি user-এর জন্য ছোট, কিন্তু দুর্বল network-এ প্রতিটা KB-এর সাথে সময়ও কমে, আর আমাদের egress-এর খরচও।
+
+**হিসাব 3: একটা gateway copy কি যথেষ্ট?** Peak-এ 2,400 request/s। ধরো (মাপা সংখ্যা না, অনুমান) একটা gateway copy TLS আর JWT যাচাই সহ আরামে 1,500 request/s সামলায়, আর আমরা চাই একটা copy বন্ধ হলেও চলুক।
+
+<Calc
+  title="কয়টা copy"
+  steps={[
+    { label: 'Load সামলাতে', expression: '2,400 ÷ 1,500 = 1.6', result: '2টা' },
+    { label: 'একটা বন্ধ হলেও চলতে (N + 1)', expression: '2 + 1', result: '3টা' },
+    { label: 'তিনটা চালু থাকলে প্রতিটায়', expression: '2,400 ÷ 3', result: '800 request/s' },
+    { label: 'একটা বন্ধ হলে বাকি দুটোয়', expression: '2,400 ÷ 2', result: '1,200 request/s, সীমার নিচে' },
+  ]}
+/>
+
+আসল সংখ্যা নিজের gateway-তে load test করে বের করতে হয় (<LessonLink id="m09-l11-load-testing" />)।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. ছোট একটা gateway: route, token, header মোছা, rate limit, timeout"
+  code={gatewayCode}
+  input={gatewayInput}
+  output={gatewayOutput}
+  python={gatewayPython}
+>
+
+- **public product:** token লাগে না, catalog-এ গেল। প্রতিটা উত্তরে `x-request-id`।
+- **forged X-User-Id:** client-এর header service পর্যন্ত যায়নি: `seenUser: null`।
+- **no token, expired token:** 401, service ছোঁয়ার আগেই।
+- **valid token, again:** gateway `X-User-Id: user_7` বসাল; orders service শুধু header পড়ে।
+- **slow service:** 800 ms-এর service, 500 ms-এর timeout: 504।
+- **fourth in a minute:** user_7-এর মিনিটে 3টার সীমা পেরোল: 429।
+- **unknown path:** route table-এ নেই: 404, payment বাইরে থেকে অদৃশ্য।
+
+কোথায় লাগে: gateway product (Kong, Envoy, cloud-এর API gateway) এগুলোই config দিয়ে করে। Code দেখে বোঝো ভেতরে কী হয়, যাতে config-এর প্রতিটা লাইনের মানে জানো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Aggregation: চারটা call বনাম একটা"
+  code={aggregateCode}
+  input={aggregateInput}
+  output={aggregateOutput}
+  python={aggregatePython}
+>
+
+- **app calls each service:** দুই ধাপ mobile-এ: 900 ms, 4 request, 1,153 byte (কেনা দাম `supplierCost` সহ)।
+- **gateway aggregates:** 604 ms, 1 request, 175 byte।
+- **page:** শুধু দরকারি field; stock থেকে শুধু যেগুলো আছে (`[421]`); recommendations বন্ধ, তাই খালি আর `degraded: true`।
+
+কোথায় লাগে: mobile app-এর home আর product page, যেখানে একসাথে অনেক service-এর data লাগে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Canary: user id-র hash দিয়ে ভাগ"
+  code={canaryCode}
+  input={canaryInput}
+  output={canaryOutput}
+  python={canaryPython}
+>
+
+- **1%, 10%, 50%:** 10,000 জনে 110, 978, 4,912 জন v2-তে। ঠিক 1,000 না, কারণ hash-এর ভাগ প্রায় সমান, হুবহু না।
+- **user_7, 10 বার:** প্রতিবার v1।
+- **10% থেকে 50%:** আগে যারা v2-তে ছিল, সবাই v2-তেই (`true`)।
+
+কোথায় লাগে: নতুন version, নতুন feature, বা নতুন service-এ traffic ধীরে ধীরে সরানো।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="সাধারণ কাজগুলো কোথায় করবে"
+  rows={[
+    {
+      option: 'প্রতিটা service-এ নিজে (library দিয়ে)',
+      benefits: 'বাড়তি hop নেই; প্রতিটা service স্বাধীন।',
+      costs: 'একই কাজ N বার; library-র version আর নিয়ম আলাদা হয়ে যায়; একটা ভুলে পুরো ফাঁক।',
+      chooseWhen: 'একটা বা দুটো service, একই দল।',
+    },
+    {
+      option: 'Nginx বা cloud load balancer',
+      benefits: 'TLS, route, IP-ভিত্তিক সীমা; চালানো পরিচিত আর সস্তা।',
+      costs: 'Token যাচাই, user-প্রতি সীমা, API key-এর হিসাব সীমিত বা নিজে লিখতে হয়।',
+      chooseWhen: 'Monolith বা কয়েকটা service, শুধু নিজের client।',
+    },
+    {
+      option: 'API gateway',
+      benefits: 'এক জায়গায় auth, user বা key-প্রতি সীমা, timeout, log, version আর canary route।',
+      costs: 'বাড়তি hop; চালানো আর scale করার দায়; business logic ঢোকার ঝুঁকি।',
+      chooseWhen: 'অনেক service, অনেক রকম client, বা public আর partner API।',
+    },
+    {
+      option: 'Gateway + client-প্রতি BFF',
+      benefits: 'প্রতিটা client নিজের আকারে উত্তর পায়; সেই client-এর দলই মালিক।',
+      costs: 'আরও একটা স্তর আর আরও service চালানো।',
+      chooseWhen: 'Mobile আর web-এর চাহিদা অনেক আলাদা, দলও আলাদা।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cloud-এর managed gateway:** AWS API Gateway, Azure API Management, Google Cloud-এর API Gateway ও Apigee: চালানোর দায় cloud-এর, খরচ request-প্রতি।
+- **নিজে চালানো:** Kong (Nginx-এর ওপর), Envoy, Traefik, Tyk; Kubernetes-এ প্রায়ই Gateway API দিয়ে configure।
+- **Payment আর marketplace-এর public API:** partner-প্রতি key, সীমা, usage-এর হিসাব আর version-এর route।
+- **বড় mobile app:** home screen-এর জন্য একটা aggregated endpoint, প্রায়ই BFF হিসেবে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** একটা Node.js app থাকলে না: Nginx-এ TLS আর route, Express middleware-এ auth আর rate limit। আগে নিশ্চিত করো সব route-এ timeout আছে আর request id log হয়। দ্বিতীয় service বা প্রথম partner এলে gateway-এর কথা ভাবো; তখন code sample 1-এর প্রতিটা কাজ gateway-তে সরিয়ে service থেকে মুছে দাও।
+
+## সাধারণ ভুল
+
+1. **বাইরের identity header না মোছা।** User নিজেই admin সাজে।
+2. **Service-এর port খোলা রাখা।** Gateway এড়িয়ে সরাসরি ঢোকা যায়।
+3. **Gateway-এর একটাই copy।** একটা machine বন্ধ মানে পুরো দোকান বন্ধ।
+4. **Gateway-তে business logic।** Discount, দামের নিয়ম; কয়েক মাসে কেউ ছুঁতে চায় না এমন জিনিস।
+5. **Timeout ছাড়া route।** একটা ধীর service সব route ধীর করে।
+6. **সব request-এ retry।** POST-এর retry মানে দুটো order।
+7. **Authorization-ও gateway-তে আশা করা।** "এই order কি এই user-এর" gateway জানে না।
+8. **একটা app-এর সামনে ভারী gateway product।** খরচ আর জটিলতা, লাভ কম।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'API gateway: সব API request-এর একটা দরজা। Path দেখে route, আর পথে সব service-এর সাধারণ কাজ: TLS, token যাচাই, rate limit, timeout, request id, log।',
+    'Token gateway-তে একবার; identity header (X-User-Id) শুধু gateway লেখে। বাইরের identity header মোছো, আর service-গুলো শুধু ভেতরের network-এ।',
+    'Authentication gateway-তে, authorization ("এই order কি তার") service-এ।',
+    'Aggregation সময় বাঁচায় নির্ভরশীল ধাপে; স্বাধীন call-এ লাভ কম request, ছোট উত্তর আর ভেতরের field গোপন।',
+    'User id-র hash দিয়ে canary: একই user একই version, খারাপ হলে gateway-তে 0%।',
+    'বিপদ: single point of failure (stateless copy), বাড়তি hop, business logic ঢোকা। একটা monolith-এ Nginx আর middleware যথেষ্ট।',
+  ]}
+/>
+
+## এরপর কী
+
+এই module-এ দোকানের API বাইরের দুনিয়ার সাথে কথা বলার সব ভাষা পেল: REST, GraphQL, gRPC, encoding আর schema-র বদল, pagination, version, idempotency, webhook, আর সবার সামনে একটা gateway।
+
+কিন্তু gateway-এর পেছনে catalog service-এর এখন একটা copy। Sale-এর দিন traffic তিনগুণ। Copy তিনটা করলে কোন request কোন copy-তে যাবে? একটা copy চুপচাপ মরে গেলে কে টের পাবে, আর তার ভাগের request কোথায় যাবে? আর user-এর session যদি একটা copy-র memory-তে থাকে?
+
+পরের module: Load Balancing। প্রথম lesson: <LessonLink id="m04-l01-why-load-balancer" />।

@@ -1,0 +1,420 @@
+import { ActionMapLab, ApiClientsDiagram, ChattyLab } from './diagrams';
+import { openapiCode, openapiInput, openapiOutput, openapiPython, ordersCode, ordersInput, ordersOutput, ordersPython, productsCode, productsInput, productsOutput, productsPython } from './code';
+
+## আজকের সমস্যা
+
+M02-এর শেষে তুমি দেখেছ একটা request কীভাবে browser থেকে তোমার Node.js পর্যন্ত পৌঁছায় (<LessonLink id="m02-l10-request-journey" />)। শেষ ধাপটা ছিল `GET /api/products`।
+
+এখন দোকানের architecture এমন: customer → DNS → CDN edge → Nginx → Node.js → database। Request ঠিকঠাক পৌঁছাচ্ছে। কিন্তু request-টা **কেমন** হবে, সেটা এতদিন যে যেভাবে খুশি লিখেছে।
+
+ধরো দোকানের code-এ এখন এমন endpoint আছে:
+
+- `GET /api/getProducts`, `POST /api/searchProducts`, `GET /api/product_detail?id=42`
+- `GET /api/addToCart?productId=42`
+- `POST /api/doAction` body `{"action":"cancelOrder","id":1001}`
+- Error-এ কোথাও `{"error":"bad"}`, কোথাও `200` আর `{"success":false}`
+
+এতদিন চলেছে, কারণ একজন developer সব লিখেছে আর একটাই client। এবার আসছে mobile app, আর একটা courier কোম্পানি তোমার order-এর তথ্য নিতে চায়।
+
+- Mobile developer প্রতিটা endpoint-এর নাম, আকার আর error আলাদা করে মুখস্থ করবে?
+- কোনো link preview `GET /api/addToCart?productId=42` খুললে cart-এ জিনিস ঢুকে যাবে?
+- একটা column-এর নাম বদলালে কোন কোন client ভাঙবে, কেউ জানে না।
+
+প্রশ্ন: **একটা API এমনভাবে কীভাবে বানাবে, যাতে যেকোনো client অনুমান করে বুঝতে পারে, HTTP-র নিয়ম কাজে লাগে, আর বদলালে কেউ না ভাঙে?**
+
+## এক লাইনে উত্তর
+
+REST হলো HTTP-র নিয়মের ওপর দাঁড়ানো একটা design-এর ধরন: data-কে resource হিসেবে ভাবো, প্রতিটার একটা URL (`/products/42`), কাজটা বলে HTTP method, ফল বলে status code, আর প্রতিটা request নিজেই সম্পূর্ণ। তাতে browser, CDN, proxy আর client library আগে থেকেই বোঝে কোন request নিরাপদে cache বা retry করা যায়।
+
+## সহজ উদাহরণ
+
+একটা বড় লাইব্রেরি ভাবো।
+
+- প্রতিটা বইয়ের একটা স্থায়ী ঠিকানা আছে: তলা 3, তাক B, নম্বর 42। এটা **resource আর তার URL**।
+- Counter-এ কাজ কয়েকটাই: দেখা, ধার নেওয়া, ফেরত দেওয়া, নতুন বই যোগ করা। প্রতিটা বইয়ের জন্য আলাদা নিয়ম শিখতে হয় না। এটা **HTTP method**।
+- Counter-এর উত্তরও কয়েক রকম: "এই নাও", "বইটা নেই", "তোমার কার্ড নেই"। এটা **status code**।
+- তুমি পাঠকক্ষে বসে বইয়ের তালিকা দেখো, ভেতরের গুদামে ঢুকতে পারো না। এটা **API বনাম database**।
+
+উদাহরণ কোথায় মেলে না:
+
+- লাইব্রেরিয়ান তোমাকে চেনে আর মনে রাখে আজ কী নিয়েছ। REST-এ server আগের request মনে রাখে না; প্রতিবার পরিচয় (token) সাথে আনতে হয়।
+- বই একটাই, ঠিকানাও একটা। API-তে একই resource-এর আলাদা দৃশ্য থাকে (শুধু জুতা, দাম অনুযায়ী সাজানো), যা query parameter দিয়ে চাওয়া হয়।
+
+## ধাপে ধাপে
+
+### 1. Server যখন HTML না দিয়ে data দেয়
+
+শুরুতে web ছিল এমন: browser চায়, server HTML পাঠায়, browser দেখায়। HTML মানুষের পড়ার জন্য।
+
+এখন দোকানের React app বা mobile app server-এর কাছে HTML চায় না। চায় data, সাধারণত JSON, আর page নিজেই আঁকে। দুই পক্ষ HTTP-তে কথা বলে, কিন্তু কোন URL-এ কী পাওয়া যাবে, কোন field থাকবে, সেটা তোমার app-এর নিজস্ব চুক্তি।
+
+এই চুক্তিসহ server-কে বলা হয় <Term name="Service">যে server network-এর ওপর একটা নির্দিষ্ট API দেয়, যাতে অন্য program নির্দিষ্ট কাজগুলো চাইতে পারে।</Term> আর HTTP-র ওপর চললে <Term name="Web Service">HTTP দিয়ে কথা বলা service; নাম web হলেও শুধু browser না, app বা অন্য server-ও এর client।</Term>।
+
+একটা server নিজেও অন্য কারও client হতে পারে। তোমার Node.js app database-এর client। পরে দোকান বড় হলে order service হয়তো warehouse service-কে ডাকবে।
+
+### 2. কেন database সরাসরি খুলে দাও না
+
+Database-ও তো data দেয়। React app কেন সরাসরি MongoDB বা PostgreSQL-এ query চালায় না?
+
+- Database যেকোনো query চালাতে দেয়: অন্যের order, সব user-এর phone, `DELETE FROM orders`।
+- Service শুধু আগে থেকে ঠিক করা কাজ দেয়: "আমার order দেখাও", "এই product cart-এ যোগ করো"। কে কী পারবে, নিয়মটা server-এর code-এ।
+
+এর আরেকটা লাভ: ভেতরে table বা column বদলালেও API-র আকার একই রাখা যায়। Client জানে শুধু API, database না।
+
+### 3. তিন রকম client
+
+একটা দোকানের API-কে সাধারণত তিন রকম client ডাকে। নিচের diagram-এ ধাপে ধাপে দেখবে।
+
+1. **নিজের app, internet দিয়ে:** React app, Android আর iPhone app। পুরোনো version-এর mobile app মাসের পর মাস চালু থাকে।
+2. **নিজের কোম্পানির অন্য service:** একই data center-এ, অন্য দল চালায়, আলাদা সময়ে deploy করে।
+3. **অন্য কোম্পানি:** courier, payment gateway, partner। এখানে API একটা চুক্তি, যা হঠাৎ বদলানো যায় না।
+
+তিনটাতেই একটা কথা সত্য: **পুরোনো আর নতুন client একসাথে চলবে।** তাই API এমন হতে হবে যা অনুমান করা যায় আর ধীরে ধীরে বদলানো যায়।
+
+### 4. REST কী, আর কী না
+
+<Term name="REST">HTTP-র নিয়ম কাজে লাগিয়ে API বানানোর একটা design-এর ধরন: প্রতিটা জিনিস একটা URL-ওয়ালা resource, কাজ বলে method, ফল বলে status code।</Term> এটা কোনো protocol বা library না। এই নিয়ম মেনে বানানো API-কে RESTful বলা হয়।
+
+মূল নিয়মগুলো:
+
+- **Resource আর URL:** product, order, cart-এর item: প্রতিটা একটা <Term name="Resource">API-তে নাম দিয়ে চেনা যায় এমন একটা জিনিস বা জিনিসের তালিকা, যেমন একটা product বা সব order; প্রতিটার নিজের URL থাকে।</Term>, যার নিজের ঠিকানা আছে।
+- **একই কয়েকটা method সবখানে:** GET, POST, PUT, PATCH, DELETE, যাদের অর্থ HTTP lesson-এ দেখেছ: কোনটা safe, কোনটা idempotent (<LessonLink id="m02-l04-http-basics" section="2. Method: কী করতে চাও" />)।
+- **Status code-এ ফল:** 200, 201, 404, 409, 422... (<LessonLink id="m02-l04-http-basics" section="3. Status code: কী হলো" />)।
+- **Stateless:** প্রতিটা request-এ server-এর যা লাগে সব থাকে, পরিচয়ও। তাই যেকোনো server যেকোনো request নিতে পারে (<LessonLink id="m01-l12-stateless-stateful" />)।
+- **Cache-এর তথ্য response-এ:** `Cache-Control`, `ETag` দিয়ে উত্তর নিজেই বলে কতক্ষণ রাখা যাবে।
+- **Format আলাদা ব্যাপার:** resource এক, তার রূপ JSON হতে পারে, অন্য কিছুও। Client `Accept` header-এ বলে কোনটা চায়।
+
+এক কথায় লাভ: **নিজে নতুন নিয়ম না বানিয়ে HTTP-র নিয়ম মানলে, পুরো web-এর যন্ত্রপাতি বিনা খরচে তোমার পক্ষে কাজ করে।**
+
+### 5. Resource-এর নাম আর URL
+
+URL-এ থাকে জিনিসের নাম (noun), কাজের নাম (verb) না। কাজটা বলে method।
+
+| কী চাই | URL | কেন |
+|---|---|---|
+| সব product | `/api/products` | Collection, বহুবচন |
+| একটা product | `/api/products/42` | Collection-এর একটা item |
+| ওই product-এর review | `/api/products/42/reviews` | যে জিনিস আরেকটার ভেতরেই অর্থ পায় |
+| আমার cart | `/api/carts/me` | User আসে token থেকে, URL-এর id থেকে না |
+
+প্রতিটা URL-কে আসলে বলা হয় <Term name="Endpoint">একটা method আর URL-এর জোড়া, যেখানে API একটা নির্দিষ্ট কাজ দেয়, যেমন GET /api/products/42।</Term>।
+
+কিছু প্রচলিত নিয়ম:
+
+- **বহুবচন আর ছোট হাতের অক্ষর:** `/products`, দুই শব্দ হলে `/order-items`।
+- **Nesting এক স্তর:** `/products/42/reviews` ঠিক আছে। `/users/5/orders/1001/items/3/reviews` হলে প্রতিটা স্তর বদলালে URL ভাঙে; item-এর নিজের URL দাও (`/order-items/3`)।
+- **Id-টা স্থায়ী:** নাম বা দাম বদলালেও `/products/42` একই থাকবে। তাই URL-এ slug না, স্থায়ী id।
+- **URL-এ গোপন কিছু না:** token বা password URL-এ দিলে server log, browser history আর proxy log-এ থেকে যায়।
+
+### 6. Filter, sort আর query parameter
+
+একই collection-এর আলাদা দৃশ্য চাওয়ার জন্য নতুন URL না, <Term name="Query Parameter">URL-এর ? চিহ্নের পরের নাম-মান জোড়া, যেমন ?category=shoes&sort=price; একই resource-এর filter, sort বা page বোঝাতে ব্যবহার হয়।</Term>:
+
+```text
+GET /api/products?category=shoes&max_price=3000&sort=price
+GET /api/products?sort=-price          (বেশি থেকে কম, - চিহ্ন দিয়ে)
+GET /api/products/42?fields=id,name,price
+```
+
+- Filter আর sort-এর নাম সব collection-এ একই রাখো, যাতে client একবার শিখলেই হয়।
+- কোন field-এ filter বা sort চলবে, সেটা server ঠিক করে। যেকোনো field-এ sort চালাতে দিলে index ছাড়া column-এ পুরো table পড়া হয় (<LessonLink id="m05-l09-btree-index" />)।
+- হাজার হাজার product একবারে না দিয়ে পাতায় পাতায় দিতে হয়। কীভাবে, সেটা <LessonLink id="m03-l06-pagination" />-এ।
+
+### 7. Method আর status: প্রতিটা কাজের নিয়মিত জোড়া
+
+| কাজ | Request | সফল হলে | সাধারণ ব্যর্থতা |
+|---|---|---|---|
+| তালিকা | `GET /products` | 200, `{"items":[...]}` | 400 (ভুল filter) |
+| একটা দেখা | `GET /products/42` | 200 | 404 |
+| বানানো | `POST /products` | 201 + `Location: /products/45` | 422 (ভুল মান) |
+| পুরোটা বদলানো | `PUT /products/42` | 200 | 404, 422 |
+| অংশ বদলানো | `PATCH /products/42` | 200 | 404, 422 |
+| মুছে ফেলা | `DELETE /products/42` | 204, body নেই | 404 |
+
+**PUT বনাম PATCH:**
+
+- PUT মানে "পুরো জিনিসটা এখন এটা"। Body-তে সব field থাকতে হবে। শুধু `{"price":2199}` পাঠালে বাকি field হারানোর কথা, তাই ভালো server 422 দেয় (code sample 1)। দুবার পাঠালেও একই ফল: idempotent।
+- PATCH মানে "শুধু এগুলো বদলাও"। শুধু দাম পাঠানো যায়।
+
+**একটা বড় সাবধানতা:** PATCH-এর body সরাসরি database-এ মিশিয়ে দিয়ো না। কেউ `{"price":1, "role":"admin"}` বা `{"is_paid":true}` পাঠালে সেটাও লেখা হয়ে যাবে। শুধু যে field client বদলাতে পারে, সেগুলো বেছে নাও।
+
+### 8. CRUD-এ পড়ে না এমন কাজ
+
+Order cancel করা মানে order মুছে ফেলা না: refund আর হিসাবের জন্য order থাকে। আবার shipped হলে cancel চলে না। তাহলে কোন method?
+
+দুটো প্রচলিত উপায়:
+
+1. **অবস্থা বদলানো:** `PATCH /orders/1001` body `{"status":"cancelled"}`। সমস্যা: client যেকোনো status লিখতে চাইতে পারে (`"delivered"`?)। Server-কে প্রতিটা বদল যাচাই করতে হয়।
+2. **আলাদা action:** `POST /orders/1001/cancel`। কোন বদল চলবে আর তার নিয়ম কী, পরিষ্কার। ব্যবসার নিয়ম থাকলে এটাই বেশি ব্যবহার হয়।
+
+নিয়ম না মানলে (order shipped) উত্তর **409 Conflict**, সাথে কারণ। আর কোনোভাবেই `GET /orders/1001/cancel` না: GET কিছু বদলাবে না।
+
+Payment বা order দেওয়ার মতো POST দুবার গেলে দুবার কাজ হয়ে যায়। এর সমাধান idempotency key, যা <LessonLink id="m03-l08-idempotency" />-এ।
+
+### 9. Error: সবখানে একই আকার
+
+Status code বলে **কী** হলো, body বলে **কেন**। সব endpoint-এ body-র আকার একই হলে client একটাই error handler লেখে।
+
+একটা প্রচলিত মান হলো <Term name="Problem Details">HTTP API-র error body-র একটা মানক আকার (RFC 9457): title, status, detail আর দরকার হলে বাড়তি field; content type application/problem+json।</Term>:
+
+```json
+{
+  "status": 422,
+  "title": "Invalid product",
+  "errors": { "price": "must be a positive number" }
+}
+```
+
+- Validation-এ কোন field-এ কী ভুল, সব একসাথে দাও, একটা একটা করে না।
+- 400 না 422, দল একবার ঠিক করে সবখানে সেটাই মানো।
+- Stack trace, SQL error বা ভেতরের নাম কখনো body-তে না। সেগুলো log-এ যায়, client-এ না।
+- Error-এ কখনো 200 না।
+
+### 10. Response: database row না, বেছে নেওয়া আকার
+
+Order table-এ হয়তো `supplier_cost` আর `internal_note` আছে। Row সরাসরি পাঠালে DevTools খুলেই যে কেউ দেখবে কোন জিনিসে কত লাভ।
+
+- উত্তরের আকার আলাদা করে ঠিক করো (code sample 2-এর `toPublic`)। তাতে গোপন field বাইরে যায় না, আর column-এর নাম বদলালেও API একই থাকে।
+- তালিকা দাও object-এর ভেতরে: `{"items":[...]}`, খালি array না। পরে `next_cursor` বা `total` যোগ করতে কিছু ভাঙবে না।
+- Field-এর নামের ধরন একটা: সব `snake_case` বা সব `camelCase`।
+- সময় ISO 8601-এ, UTC-তে: `"2026-12-25T10:30:00Z"`। Timezone ছাড়া সময় পরে গোলমাল করে।
+- টাকা float-এ না। 0.1 + 0.2 যোগ করলে JavaScript-এ 0.30000000000000004 আসে। পয়সায় integer (249900) বা নির্দিষ্ট দশমিকের string রাখো।
+
+### 11. HATEOAS আর REST-এর স্তর
+
+REST-এর মূল ধারণায় আরেকটা নিয়ম আছে: response-এর ভেতরেই link থাকবে পরে কী করা যায় তার, যাতে client URL বানিয়ে না নিয়ে link ধরে চলতে পারে। এর নাম <Term name="HATEOAS">Hypermedia as the engine of application state: response-এর ভেতরে পরের সম্ভাব্য কাজের link দেওয়া, যাতে client URL মুখস্থ না করে link ধরে চলে।</Term>।
+
+```json
+{ "id": 1001, "status": "placed", "links": { "self": "/orders/1001", "cancel": "/orders/1001/cancel" } }
+```
+
+API কতটা REST মানে, তা প্রায়ই চার ধাপে বলা হয়:
+
+| স্তর | কেমন দেখায় |
+|---|---|
+| 0 | একটা URL, সব কাজ POST-এ, body-তে কাজের নাম (`/api/doAction`) |
+| 1 | আলাদা resource-এর আলাদা URL, কিন্তু method-এর অর্থ মানা হয় না |
+| 2 | Resource + ঠিক method + ঠিক status code |
+| 3 | স্তর 2 + response-এ link (HATEOAS) |
+
+বাস্তবে বেশিরভাগ ভালো API স্তর 2-এ থাকে। Link দেওয়া কাজে লাগে (যেমন pagination-এর `next`), কিন্তু পুরো HATEOAS খুব কম client ব্যবহার করে।
+
+### 12. REST-এর আগে আর পাশে: SOAP আর কাজের নামে endpoint
+
+<Term name="SOAP">XML-এ লেখা message-ভিত্তিক একটা পুরোনো web service protocol; WSDL নামের XML document-এ পুরো চুক্তি থাকে, আর সাধারণত tool দিয়ে code বানিয়ে ব্যবহার করা হয়।</Term> REST-এর প্রায় উল্টো: HTTP-কে শুধু বাহন হিসেবে ব্যবহার করে, সব কাজ সাধারণত POST-এ, নিজস্ব অনেক মানক নিয়ে। কিছু বড় প্রতিষ্ঠান, ব্যাংক আর সরকারি system-এ এখনো দেখবে। Tool ছাড়া এর message হাতে লেখা কঠিন, তাই নতুন project-এ খুব কম বেছে নেওয়া হয়।
+
+আরেক ধরন হলো HTTP-র ওপর function call-এর মতো endpoint: `/api/getProduct`, `/api/cancelOrder`। ভেতরে আসলে remote procedure call। gRPC-এর মতো system ইচ্ছা করেই এভাবে বানানো, আর সেখানে এটা ঠিক আছে (<LessonLink id="m03-l03-rpc-grpc" />)। কিন্তু REST-এর মতো দেখতে API-তে এভাবে লিখলে HTTP-র method আর status-এর অর্থ হারায়: cache, retry আর crawler সবাই ভুল বোঝে। নিচের Action map lab-এ দেখবে কোথায়।
+
+### 13. OpenAPI: চুক্তি লিখে রাখা
+
+Mobile developer বা partner তোমার code পড়বে না। তাদের লাগে একটা নির্দিষ্ট বর্ণনা: কোন path, কোন parameter, কোন field, কোন error।
+
+<Term name="OpenAPI">REST API-র বর্ণনা লেখার একটা মানক format (JSON বা YAML), যা থেকে documentation, client code আর test বানানো যায়; আগের নাম Swagger।</Term>
+
+- FastAPI type থেকে নিজেই OpenAPI বানায় (`/openapi.json`, `/docs`)। Node-এ হাতে লেখা যায়, বা library দিয়ে code থেকে বানানো যায়।
+- এই file থেকে TypeScript client বা mobile-এর code বানানো যায়, হাতে লেখা ভুল কমে।
+- আসল ঝুঁকি হলো code বদলায় কিন্তু চুক্তি বদলায় না। Code sample 3-এ CI-তে চালানোর মতো একটা ছোট যাচাই আছে।
+
+### 14. অনেক ছোট request, না একটা বড়
+
+একটা product page-এ লাগে product, seller, review আর related product। প্রতিটা আলাদা resource। এক resource এক request মানলে:
+
+- একটার পর একটা `await` করলে প্রতিটা request-এ একটা পুরো round trip। এই অবস্থাকে বলে <Term name="Under-fetching">একটা screen-এর জন্য একটা request-এ যথেষ্ট data না আসা, ফলে আরও কয়েকটা request করতে হওয়া।</Term>।
+- উল্টো দিকে, একটা উত্তরে পুরো resource দিলে page যা দেখায় না সেটাও আসে: <Term name="Over-fetching">Client-এর যতটা data দরকার তার চেয়ে বেশি পাঠানো, যেমন শুধু নাম আর দাম দরকার হলেও পুরো product।</Term>।
+
+REST-এর মধ্যেই কয়েকটা উপায়: যেগুলো একে অন্যের ওপর নির্ভর করে না সেগুলো একসাথে পাঠাও; `?include=seller,reviews` দিয়ে সাথে আনো; `?fields=` দিয়ে কম field চাও; বা একটা screen-এর জন্য আলাদা endpoint বানাও (<LessonLink id="m11-l05-bff" />)। নিচের lab-এ চারটা উপায় তুলনা করো।
+
+## নিজে চালিয়ে দেখো
+
+একটা API, তিন রকম client। প্রতিটা component-এ click করে দেখো সে কী করে আর বন্ধ হলে কী হয়।
+
+<ApiClientsDiagram />
+
+এবার একটা কাজ বেছে REST ধাঁচ আর কাজের নামে endpoint পাশাপাশি দেখো।
+
+<ActionMapLab />
+
+শেষে product page-এর জন্য চারটা API-র আকার তুলনা করো।
+
+<ChattyLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: product page-এ কত অপেক্ষা।** উদাহরণ: Dhaka থেকে origin-এর round trip 60 ms, প্রতিটা ছোট request-এ server 20 ms, এক উত্তরে সব দিলে server 40 ms (অনুমান)। Page-এ লাগে 1 product, 1 seller, review-এর তালিকা, related-এর id-র তালিকা আর 4টা related product: মোট 8টা request।
+
+<Calc
+  title="Product page, চার রকম API"
+  steps={[
+    { label: 'একটার পর একটা: প্রতিটা request একটা অপেক্ষা', expression: '8 × (60 + 20)', result: '640 ms' },
+    { label: 'একসাথে যতটা সম্ভব: product → (seller, review, related id) → 4টা product', expression: '3 × (60 + 20)', result: '240 ms' },
+    { label: '?include= বা page-এর endpoint: এক উত্তর', expression: '1 × (60 + 40)', result: '100 ms' },
+    { label: 'দুর্বল mobile network (150 ms), একটার পর একটা', expression: '8 × (150 + 20)', result: '1,360 ms' },
+    { label: 'একই network, এক উত্তর', expression: '1 × (150 + 40)', result: '190 ms' },
+  ]}
+/>
+
+সময় যায় অপেক্ষার ধাপে। Network যত ধীর, ধাপ কমানোর লাভ তত বেশি।
+
+**হিসাব 2: বাড়তি data।** পুরো resource: product 2 KB, seller 1.2 KB, review 5 KB, related 4 × 2 KB। Page দেখায় তার মধ্যে: 0.6 + 0.2 + 2 + 4 × 0.3 KB।
+
+<Calc
+  title="?include= দিয়ে পুরো resource বনাম page যা দেখায়"
+  steps={[
+    { label: 'পুরো resource এক উত্তরে', expression: '2 + 1.2 + 5 + 4 × 2', result: '16.2 KB' },
+    { label: 'Page যা দেখায়', expression: '0.6 + 0.2 + 2 + 4 × 0.3', result: '4.0 KB' },
+    { label: 'অকাজের অংশ', expression: '(16.2 − 4.0) ÷ 16.2', result: '≈ 75%' },
+    { label: 'দিনে 100,000 page view, পুরো resource', expression: '16.2 KB × 100,000', result: '1.62 GB' },
+    { label: 'একই, শুধু দরকারি field', expression: '4.0 KB × 100,000', result: '0.40 GB' },
+  ]}
+/>
+
+Mobile data-য় customer-এর টাকাও খরচ হয়। তবু page-এর endpoint-এর দাম আছে: সেটা একটা screen-এর সাথে বাঁধা, screen বদলালে API-ও বদলায়।
+
+**হিসাব 3: "বাড়াও" বনাম "বসাও"।** দিনে 10,000 বার customer cart-এ qty বদলায়। ধরো 1% request-এ উত্তর আসার আগে connection কেটে যায় আর client আবার পাঠায় (অনুমান)।
+
+<Calc
+  title="Retry হলে ভুল qty কতগুলো"
+  steps={[
+    { label: 'দিনে আবার পাঠানো request', expression: '10,000 × 0.01', result: '100' },
+    { label: 'POST /increaseQty: দুবার গেলে দুবার বাড়ে', expression: '100 × 1', result: 'দিনে 100টা ভুল cart' },
+    { label: 'PUT /carts/me/items/7 {"qty":3}: দুবার গেলেও 3', expression: '100 × 0', result: '0' },
+  ]}
+/>
+
+একই কাজ, শুধু request-এর আকার বদলে retry নিরাপদ হয়ে গেল।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Products resource: filter, 201 + Location, 422, PATCH বনাম PUT, DELETE"
+  code={productsCode}
+  input={productsInput}
+  output={productsOutput}
+  python={productsPython}
+>
+
+একটা resource-এর পুরো জীবন, আর প্রতিটা উত্তরের status:
+
+- **Filter:** `?category=shoes&max_price=2000` একই collection থেকে শুধু sandal-টা দেয়।
+- **404:** নেই এমন product, error-এর আকার একই।
+- **422:** দাম 0, তাই কোন field-এ কী ভুল সেটা `errors`-এ।
+- **201 + Location:** নতুন product কোথায় পাওয়া যাবে, header-এ।
+- **PATCH:** শুধু দাম পাঠিয়ে শুধু দাম বদলানো। Code শুধু `name`, `category` আর `price` নেয়, অন্য কোনো field না।
+- **PUT:** শুধু দাম পাঠালে 422, কারণ PUT মানে পুরোটা।
+- **DELETE দুবার:** প্রথমবার 204, দ্বিতীয়বার 404। Status আলাদা, কিন্তু server-এর অবস্থা একই (product নেই)। Idempotent মানে অবস্থা একই, উত্তর হুবহু একই না।
+
+কোথায় লাগে: দোকানের প্রায় প্রতিটা জিনিস (product, address, review) এই একই ছাঁচে চলে। একবার একটা ভালো ছাঁচ বানালে বাকিগুলো copy করে বদলানো যায়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Orders: CRUD-এর বাইরের কাজ, 409, 405 আর বেছে নেওয়া আকার"
+  code={ordersCode}
+  input={ordersInput}
+  output={ordersOutput}
+  python={ordersPython}
+>
+
+- **বেছে নেওয়া আকার:** database-এর row-এ `supplier_cost` আর `internal_note` আছে, কিন্তু উত্তরে নেই। সাথে একটা `links.self`।
+- **Cancel দুবার:** দুবারই 200 আর একই অবস্থা। Cancel-কে এভাবে বানানো নিরাপদ: network ভেঙে client আবার পাঠালেও ক্ষতি নেই।
+- **409:** shipped order cancel করা যায় না, আর কেন, সেটা `detail`-এ।
+- **405 + Allow:** `/orders/1001` আছে কিন্তু DELETE চলে না। `Allow: GET` বলে দেয় কোনটা চলে।
+
+কোথায় লাগে: যেকোনো কাজ যার নিজের নিয়ম আছে (cancel, refund, publish, approve)। নিয়মটা server-এ থাকে, তাই কোনো client ভুল অবস্থা লিখতে পারে না।
+
+</CodeSample>
+
+<CodeSample
+  title="3. OpenAPI: চুক্তি থেকে পড়া, আর code-এর সাথে মেলানো"
+  code={openapiCode}
+  input={openapiInput}
+  output={openapiOutput}
+  python={openapiPython}
+>
+
+- Node-এ চুক্তি হাতে লেখা, `/openapi.json`-এ দেওয়া। Client সেখান থেকে পড়ে প্রতিটা operation, তার status আর বর্ণনা দেখায়।
+- পরে কেউ `DELETE /products/:id` যোগ করেছে কিন্তু চুক্তিতে লেখেনি। শেষ লাইনের যাচাই সেটা ধরে ফেলে। CI-তে এটা চালালে চুক্তি পুরোনো হয়ে পড়ে থাকে না।
+- FastAPI-তে চুক্তি code থেকেই আসে, তাই DELETE নিজে থেকেই তালিকায়। `ProductIn`-এর নিয়মও (price > 0) চুক্তিতে চলে যায়।
+
+কোথায় লাগে: mobile দল বা partner-কে একটা link দাও (`/docs`), তারা সেখান থেকে চেষ্টা করে দেখতে পারে। `openapi-typescript`-এর মতো tool দিয়ে frontend-এর জন্য type-ও বানানো যায়।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="একটা screen-এর data কীভাবে দেবে"
+  rows={[
+    {
+      option: 'প্রতিটা resource-এর আলাদা endpoint',
+      benefits: 'পরিষ্কার, সব client-এর জন্য এক; প্রতিটা উত্তর আলাদা করে cache করা যায়।',
+      costs: 'একটা screen-এ অনেক request; client ঠিকমতো একসাথে না পাঠালে অনেক অপেক্ষা।',
+      chooseWhen: 'Default। Public API, বা অনেক রকম client।',
+    },
+    {
+      option: '?include= বা ?fields= দিয়ে নমনীয় উত্তর',
+      benefits: 'Resource একই থাকে, কিন্তু client এক request-এ সাথের জিনিস আনতে বা কম field চাইতে পারে।',
+      costs: 'Server-এর code আর cache key জটিল হয়; সব জোড়া test করা কঠিন।',
+      chooseWhen: 'কয়েকটা জনপ্রিয় জোড়া বারবার লাগে, যেমন order-এর সাথে item।',
+    },
+    {
+      option: 'Screen-এর জন্য আলাদা endpoint',
+      benefits: 'এক request, শুধু দরকারি data; দুর্বল network-এ সবচেয়ে দ্রুত।',
+      costs: 'Screen বদলালে API বদলায়; প্রতিটা client-এর আলাদা endpoint জমে যায়।',
+      chooseWhen: 'Mobile-এর গুরুত্বপূর্ণ screen; প্রায়ই আলাদা BFF layer-এ।',
+    },
+    {
+      option: 'GraphQL',
+      benefits: 'Client নিজে বলে কোন field আর সাথের কোন জিনিস চাই; এক request।',
+      costs: 'নতুন tool আর নিয়ম; HTTP cache কম কাজে লাগে; খারাপ query server-কে চাপে ফেলতে পারে।',
+      chooseWhen: 'অনেক screen, অনেক আলাদা আকারের data, দ্রুত বদলায় এমন frontend।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Stripe:** `/v1/customers`, `/v1/payment_intents`-এর মতো resource, একই ধরনের error, আর সাথের জিনিস আনতে `expand` parameter। ভালো REST API-র উদাহরণ হিসেবে প্রায়ই দেখানো হয়।
+- **GitHub:** একই data-র REST API আর GraphQL API দুটোই দেয়, কারণ দুই ধরনের client-এর দুই রকম প্রয়োজন।
+- **Payment gateway আর courier-এর API:** বাংলাদেশের দোকানে যেগুলো সবচেয়ে আগে লাগে। তাদের documentation-এ resource, status আর error-এর এই ছাঁচই দেখবে।
+- **তোমার Express বা Next.js-এর API route:** প্রতিদিনের কাজ এটাই।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, আর এতে কোনো খরচ নেই। শুরু থেকে resource-এর নাম, ঠিক method আর status, আর একই error-এর আকার রাখো। পরে mobile app বা partner এলে নতুন করে লিখতে হবে না। OpenAPI প্রথম দিন না হলেও চলে, কিন্তু দ্বিতীয় client আসার আগেই রাখো।
+
+## সাধারণ ভুল
+
+1. **GET দিয়ে কিছু বদলানো।** `GET /api/addToCart?id=42`। Link preview বা prefetch-এই কাজ হয়ে যায়।
+2. **Error-এ 200।** `{"success":false}` monitoring আর retry দুটোকেই ভুল বোঝায়।
+3. **Database row সরাসরি পাঠানো।** গোপন field ফাঁস হয়, আর table বদলালে client ভাঙে।
+4. **PATCH-এর body সরাসরি database-এ মেশানো।** `role` বা `is_paid`-এর মতো field client নিজেই বদলে ফেলে।
+5. **প্রতিটা endpoint-এ আলাদা error-এর আকার।** Client-এর code ভরে যায় বিশেষ ব্যতিক্রমে।
+6. **খুব গভীর nested URL।** `/users/5/orders/1001/items/3`: একটা স্তর বদলালেই সব ভাঙে।
+7. **টাকা float-এ।** যোগ-বিয়োগে পয়সা হারায়।
+8. **Frontend-এ একটার পর একটা `await`।** যেগুলো একে অন্যের ওপর নির্ভর করে না, সেগুলো `Promise.all` দিয়ে একসাথে পাঠাও।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Service database-এর মতো সব খুলে দেয় না, ঠিক করা কাজ আর ঠিক করা আকার দেয়। Web app, mobile app, অন্য service আর অন্য কোম্পানি একই API-র client, আর পুরোনো-নতুন একসাথে চলে।',
+    'REST: resource-এর URL (noun, বহুবচন), কাজ বলে method, ফল বলে status, প্রতিটা request নিজেই সম্পূর্ণ, cache-এর তথ্য response-এ। লাভ: HTTP-র যন্ত্রপাতি বিনা খরচে কাজ করে।',
+    'Filter, sort, field বাছাই query parameter-এ। PUT পুরোটা বদলায়, PATCH অংশ; POST 201 + Location; DELETE 204। CRUD-এর বাইরের কাজ resource-এর নিচে POST action, নিয়ম না মানলে 409।',
+    'Error-এ ঠিক status আর সবখানে একই আকার (problem details), validation-এ field ধরে। Response-এ database row না, বেছে নেওয়া আকার; টাকা float-এ না।',
+    'OpenAPI দিয়ে চুক্তি লিখে রাখো আর code-এর সাথে মিলিয়ে দেখো। বেশিরভাগ ভালো API REST-এর স্তর 2-এ।',
+    'অনেক ছোট request মানে অনেক অপেক্ষা (under-fetching), বড় উত্তরে অকাজের data (over-fetching)। একসাথে পাঠানো, include, page endpoint বা GraphQL: প্রতিটার দাম আছে।',
+  ]}
+/>
+
+## এরপর কী
+
+Product page-এ দেখলে, REST-এ হয় অনেকগুলো request, নয়তো অকাজের data, নয়তো প্রতিটা screen-এর জন্য আলাদা endpoint। Web app এক রকম field চায়, mobile app আরেক রকম, আর দুটোই প্রতি সপ্তাহে বদলায়।
+
+যদি client নিজেই বলে দিতে পারত "আমার শুধু product-এর নাম, দাম, seller-এর নাম আর প্রথম তিনটা review চাই", আর এক request-এ ঠিক সেটুকুই পেত? এই ধারণার ওপর দাঁড়ানো API-র ধরন পরের lesson-এ: <LessonLink id="m03-l02-graphql" />।

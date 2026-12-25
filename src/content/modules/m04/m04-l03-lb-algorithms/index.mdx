@@ -1,0 +1,361 @@
+import { AlgorithmFlowDiagram, AlgorithmLab, RemapLab } from './diagrams';
+import { compareCode, compareInput, compareOutput, comparePython, pickersCode, pickersInput, pickersOutput, pickersPython, remapCode, remapInput, remapOutput, remapPython } from './code';
+
+## আজকের সমস্যা
+
+দোকানের সামনে এখন load balancer, পেছনে তিনটা app server (<LessonLink id="m04-l01-why-load-balancer" section="5. Load balancer কী কী করে" />)। সে পালা করে দেয়: 1, 2, 3, 1, 2, 3। Request-এর সংখ্যা তিনজনে একদম সমান ভাগ হয়।
+
+তবু দুটো জিনিস ঠিক নেই।
+
+প্রথমত, admin panel-এ "সব order export করো" চাপলে একটা request প্রায় 800 ms চলে, যেখানে product দেখা 40 ms। Sale-এর সময় দেখা গেল, app-2-এর লাইনে কয়েকটা export জমে আছে, আর তার পেছনে সাধারণ product page-ও আটকে। অথচ app-1 প্রায় খালি।
+
+দ্বিতীয়ত, খরচ বাঁচাতে তিন নম্বর server হিসেবে একটা পুরনো machine রাখা হয়েছে, যার গতি বাকিদের অর্ধেক। পালা করে দিলে সে-ও এক-তৃতীয়াংশ পায়, যা তার ক্ষমতার বেশি।
+
+প্রশ্ন: **কাজ সংখ্যায় না, ভারে সমান ভাগ করতে load balancer কোন নিয়মে server বাছবে, আর প্রতিটা নিয়ম কোথায় ভুল করে?**
+
+## এক লাইনে উত্তর
+
+Load balancer-এর <Term name="Load Balancing Algorithm">প্রতিটা নতুন request বা connection-এর জন্য pool থেকে কোন server বাছা হবে, সেই নিয়ম।</Term> তিন রকম: পালা করে (round robin, weight-সহ), server এখন কতটা ব্যস্ত দেখে (least connections, power of two choices), আর client-এর পরিচয় দেখে (IP hash)। Request আর server সমান হলে পালাই যথেষ্ট; আকারে আলাদা হলে ব্যস্ততা দেখা নিয়ম জেতে; একই client-কে একই server-এ রাখতে hash, কিন্তু তার দাম অসমান ভাগ।
+
+## সহজ উদাহরণ
+
+Supermarket-এ চারটা cash counter। একজন কর্মী লাইনের মাথায় দাঁড়িয়ে customer পাঠান। এক নিয়ম: পালা করে, 1, 2, 3, 4। আরেক নিয়ম: যে counter-এ লাইন সবচেয়ে ছোট। তৃতীয় নিয়ম: নিয়মিত customer সবসময় তার চেনা counter-এ।
+
+পালা করে পাঠালে যার সামনে দুইটা ট্রলি ভর্তি মাল, তার লাইন লম্বা হতেই থাকে। ছোট লাইন দেখে পাঠালে সেটা এড়ানো যায়।
+
+উদাহরণ কোথায় মেলে না: কর্মী ট্রলিতে কত মাল দেখতে পান। Load balancer request-এর ভার আগে থেকে জানে না; সে জানে শুধু কোন server-এ এখন কতগুলো request চলছে। আর একটা counter ভেঙে গেলে মানুষ সাথে সাথে বোঝে; load balancer-এর কাছে "খুব দ্রুত শেষ হওয়া" আর "ভেঙে যাওয়া" দেখতে একই রকম (অংশ 7)।
+
+## ধাপে ধাপে
+
+### 1. দুটো প্রশ্ন: কী দেখে, আর কতটা মনে রাখে
+
+প্রতিটা request-এ load balancer একটাই প্রশ্নের উত্তর দেয়: কোন server। নিয়মগুলোকে ভাগ করা যায় সে কী দেখে উত্তর দেয় তা দিয়ে:
+
+| পরিবার | কী দেখে | উদাহরণ |
+|---|---|---|
+| Static | কিছুই না, শুধু নিজের একটা counter বা random সংখ্যা | Round robin, weighted round robin, random |
+| Dynamic | প্রতিটা server-এ এখন কতগুলো request চলছে, বা কত দ্রুত উত্তর আসছে | Least connections, power of two choices, least response time |
+| Hash | Request-এর কোনো পরিচয়: client IP, URL, user id | IP hash, URL hash, consistent hashing |
+
+L7 load balancer প্রতিটা request-এ এই প্রশ্ন করে, L4 প্রতিটা connection-এ (<LessonLink id="m04-l02-l4-vs-l7" />)। নিয়মগুলো দুই জায়গাতেই একই।
+
+<AlgorithmFlowDiagram />
+
+### 2. Round robin: পালা করে
+
+<Term name="Round Robin">Pool-এর server-গুলোকে একটা নির্দিষ্ট ক্রমে পালা করে একটা করে request দেওয়া: 1, 2, 3, তারপর আবার 1।</Term> ভেতরে শুধু একটা counter: `i++ % N`।
+
+ভালো দিক: কোনো হিসাব নেই, server-দের অবস্থা জানতে হয় না, আর সংখ্যায় একদম সমান ভাগ। সব server একই রকম আর সব request প্রায় একই সময় নিলে এর চেয়ে ভালো কিছু লাগে না। Nginx আর HAProxy-তে এটাই default, cloud-এর Application Load Balancer-এও।
+
+ভাঙে দুই জায়গায়, ঠিক আজকের দুই সমস্যায়: request আকারে আলাদা হলে, আর server ক্ষমতায় আলাদা হলে। সে সংখ্যা সমান করে, ভার না।
+
+### 3. Weighted round robin: ক্ষমতা অনুযায়ী পালা
+
+পুরনো machine অর্ধেক গতির হলে তাকে অর্ধেক কাজ দাও। প্রতিটা server-কে একটা weight দাও: app-1 = 2, app-2 = 2, app-3 = 1। তাহলে প্রতি 5টা request-এ app-3 পায় 1টা, মানে 20%। এটাই <Term name="Weighted Round Robin">Round robin, তবে প্রতিটা server তার weight-এর অনুপাতে request পায়; বড় machine-এর weight বেশি।</Term>।
+
+সাধারণ পদ্ধতি হলো তালিকায় প্রতিটা server weight-সংখ্যক বার রাখা। Weight 5:1:1 হলে: app-1, app-1, app-1, app-1, app-1, app-2, app-3। সমস্যা: app-1-এ টানা 5টা request-এর ঢল, তারপর সে বসে থাকে।
+
+Nginx একটা **smooth** পদ্ধতি ব্যবহার করে। প্রতিটা server-এর একটা "চলতি মান" থাকে, শুরুতে 0। প্রতিটা request-এ:
+
+1. প্রত্যেকের চলতি মানে তার weight যোগ করো।
+2. যার মান সবচেয়ে বেশি, তাকে বাছো।
+3. তার মান থেকে মোট weight (এখানে 7) বাদ দাও।
+
+| Request | যোগের পরে (app-1, 2, 3) | বাছাই | বাদের পরে |
+|---|---|---|---|
+| 1 | 5, 1, 1 | app-1 | −2, 1, 1 |
+| 2 | 3, 2, 2 | app-1 | −4, 2, 2 |
+| 3 | 1, 3, 3 | app-2 | 1, −4, 3 |
+| 4 | 6, −3, 4 | app-1 | −1, −3, 4 |
+| 5 | 4, −2, 5 | app-3 | 4, −2, −2 |
+| 6 | 9, −1, −1 | app-1 | 2, −1, −1 |
+| 7 | 7, 0, 0 | app-1 | 0, 0, 0 |
+
+7টায় app-1 পেল 5টা, কিন্তু ছড়িয়ে; আর 7টা পরে সব মান আবার 0, চক্র শুরু থেকে। (দুইজনের মান সমান হলে আগেরজন জেতে; request 3-এ তাই app-2।)
+
+দুর্বলতা: weight তুমি হাতে বসাও। Server upgrade হলো কিন্তু weight বদলাল না, বা একটা server-এ অন্য কোনো কাজ চলছে, load balancer জানে না। Weight ক্ষমতার আন্দাজ, এই মুহূর্তের অবস্থা না।
+
+### 4. Random: কোনো স্মৃতি ছাড়াই
+
+প্রতিটা request-এ একটা random server। অনেক request হলে ভাগ round robin-এর কাছাকাছি সমান হয়, আর কোনো counter ভাগ করতে হয় না। তাই যখন অনেকগুলো load balancer instance আলাদা চলে, random সুবিধাজনক।
+
+দাম: অল্প সময়ে ভাগ অসমান হতে পারে। একই server-এ পরপর তিনটা ভারী request পড়ার সম্ভাবনা round robin-এর চেয়ে বেশি। নিচের lab-এ random-এর "লাইনে সর্বোচ্চ" সংখ্যা round robin-এর চেয়ে প্রায়ই বেশি দেখবে।
+
+### 5. Static নিয়ম কোথায় ভাঙে
+
+ধরো তিনটা সমান server, প্রতিটায় 6টা request একসাথে চলার জায়গা (Node.js-এর জন্য ধরো 6টা process বা database connection-এর সীমা)। 10% request হলো 800 ms-এর export।
+
+Round robin ভাগ করে সংখ্যায়। কোনো server-এ পরপর কয়েকটা export পড়লে তার 6টা জায়গাই আটকে যায়। তখন পালা এলে নতুন 40 ms-এর request-ও লাইনে দাঁড়ায়, অথচ পাশের server খালি। লাইনে দাঁড়ানোর এই সময়টাই <Term name="Queueing Delay">Server ব্যস্ত থাকায় request লাইনে দাঁড়িয়ে যে সময় নষ্ট করে।</Term>, আর তা গড়ে ধরা পড়ে না, পড়ে p95 আর p99-এ (<LessonLink id="m01-l05-latency-throughput-percentiles" section="p95 আর p99" />)।
+
+Server-এর ক্ষমতা আলাদা হলে অবস্থা আরও খারাপ: পুরনো server-এ লাইন শুধু মাঝে মাঝে না, সবসময় বাড়তে থাকে (হিসাব 1)। তাই দরকার এমন নিয়ম যা server-এর এই মুহূর্তের অবস্থা দেখে।
+
+### 6. Least connections: যার কাছে কম কাজ চলছে
+
+<Term name="Least Connections">যে server-এ এই মুহূর্তে সবচেয়ে কম request বা connection চলছে, নতুন request তাকে দেওয়া।</Term> Load balancer প্রতিটা server-এর জন্য একটা সংখ্যা রাখে: request পাঠালে +1, উত্তর এলে −1।
+
+এতে ভারী request আপনা থেকেই হিসাবে আসে। Export চলা server-এর সংখ্যা অনেকক্ষণ বেশি থাকে, তাই নতুন কাজ অন্যদিকে যায়। পুরনো ধীর server-এর request বেশিক্ষণ চলে, তাই সে নিজে থেকেই কম পায়; weight না বসিয়েও। Code sample 2-এ পুরনো server পেয়েছে 350টা, বাকিরা 878 আর 772।
+
+দুটো খুঁটিনাটি:
+
+- **L4 গোনে connection, L7 গোনে request।** Keep-alive connection অলস বসে থাকতে পারে, তাই L7-এ "চলমান request" অনেক বেশি অর্থপূর্ণ। AWS ALB-তে এর নাম least outstanding requests।
+- **Weighted least connections:** সংখ্যাকে weight দিয়ে ভাগ করে তুলনা, যাতে বড় machine বেশি কাজ ধরে।
+
+### 7. Least connections-এর তিনটা ফাঁদ
+
+**ফাঁদ 1: যে server দ্রুত ভাঙে, সে সবচেয়ে খালি দেখায়।** app-3-এর database password ভুল; প্রতিটা request 2 ms-এ 500 error দিয়ে শেষ। তার চলমান সংখ্যা প্রায় সবসময় 0। Least connections ভাবে "এই তো সবচেয়ে খালি", আর বেশিরভাগ request তাকেই দেয়। Round robin-এ error 33%; least connections-এ lab-এ প্রায় 80%। কারণ হিসাব 2-এ। প্রতিকার: <Term name="Health Check">নিয়মিত একটা ছোট request পাঠিয়ে দেখা, একটা server কাজ করার মতো অবস্থায় আছে কি না।</Term> আর error-এর হার দেখে server বাদ দেওয়া: পরের lesson।
+
+**ফাঁদ 2: নতুন server-এ ঢল।** নতুন server-এর সংখ্যা 0, তাই হঠাৎ প্রায় সব নতুন request সে পায়। অথচ তার cache খালি, database connection pool তৈরি হয়নি, JavaScript-এর JIT এখনো গরম হয়নি, তাই প্রথম request-গুলো ধীর। প্রতিকার <Term name="Slow Start">নতুন বা সবে ফেরা server-কে প্রথম কয়েক সেকেন্ড বা মিনিট পুরো ভাগ না দিয়ে ধীরে ধীরে বাড়ানো, যাতে ঠান্ডা অবস্থায় সে ডুবে না যায়।</Term>: HAProxy, Nginx Plus আর cloud load balancer-এ এটা setting হিসেবে থাকে।
+
+**ফাঁদ 3: অনেক load balancer, প্রত্যেকের আলাদা হিসাব।** বড় system-এ load balancer নিজেও অনেকগুলো copy। প্রত্যেকে শুধু নিজের পাঠানো request গোনে। আর সবাই যদি একই মুহূর্তে একই "সবচেয়ে খালি" server দেখে, সবাই একসাথে তাকে ভরে দেয়, পরের মুহূর্তে অন্যটাকে। পরের নিয়মটা এই সমস্যার জন্যই।
+
+### 8. Power of two choices: দুটো দেখো, ভালোটা নাও
+
+সব server-এর মধ্যে সবচেয়ে খালিটা না খুঁজে: random দুটো server নাও, তাদের মধ্যে যার চলমান request কম, তাকে দাও। এর নাম <Term name="Power of Two Choices">Random দুটো server বেছে, তাদের মধ্যে যেটা কম ব্যস্ত সেটায় request দেওয়া; প্রায় least connections-এর মতো সমান ভাগ, কিন্তু সবাই একই server-এ ঝাঁপায় না।</Term>।
+
+কেন কাজ করে:
+
+- **সবচেয়ে ব্যস্তটা প্রায় কখনো পায় না।** সে কেবল তখন পায় যখন তার জোড়াটা আরও ব্যস্ত।
+- **Random অংশ ঝাঁক ভাঙে।** 20টা load balancer একসাথে একই server বাছে না, কারণ প্রত্যেকের জোড়া আলাদা।
+- **খরচ স্থির:** 1,000 server হলেও মাত্র দুটো তুলনা।
+
+গবেষণায় দেখা গেছে, শুধু একটা বাড়তি বিকল্প দেখাতেই random-এর তুলনায় ভাগ নাটকীয়ভাবে ভালো হয়; তিনটা বা চারটা দেখলে উন্নতি সামান্যই। Envoy-র least request নিয়ম default-এ এভাবেই চলে, HAProxy আর Nginx-এ `random two` ধরনের setting আছে।
+
+একই ধারার আরেকটা নিয়ম: **least response time।** চলমান সংখ্যার বদলে সাম্প্রতিক উত্তর দেওয়ার সময়ের গড় দেখে। Linkerd-এর মতো service mesh latency-র চলমান গড় আর power of two choices মিলিয়ে ব্যবহার করে।
+
+তবে মনে রাখো, ফাঁদ 1 এখানেও আছে: দ্রুত ভাঙা server জোড়ায় এলে প্রায় সবসময় জেতে। Lab-এ দেখবে।
+
+<AlgorithmLab />
+
+### 9. IP hash: একই client, একই server
+
+এবার উল্টো প্রয়োজন। কখনো চাওয়া হয় একই client বারবার একই server-এ যাক: server-এর নিজের memory-তে তার কিছু cache আছে, বা পুরনো app session memory-তে রাখে।
+
+সবচেয়ে সরল উপায় <Term name="IP Hash">Client-এর IP address-এর hash নিয়ে server-এর সংখ্যা দিয়ে ভাগশেষ (hash % N) বের করা, যাতে একই IP সবসময় একই server-এ যায়।</Term>। কোনো তালিকা মনে রাখতে হয় না; hash নিজেই উত্তর। Code sample 1-এ `198.51.100.7` দুবারই app-2-এ গেছে। (Nginx-এর `ip_hash` IPv4-এর প্রথম তিন অংশ নিয়ে hash করে, তাই একই `/24` network-এর সবাই একই server-এ যায়।)
+
+তিনটা সমস্যা:
+
+**NAT।** <Term name="NAT">Network Address Translation: router অনেক private device-এর packet একটা public IP দিয়ে বাইরে পাঠায়, আর উত্তর ঠিক device-এ ফেরায়।</Term> একটা বড় অফিস, বিশ্ববিদ্যালয়, বা mobile operator-এর হাজারো user একটা বা অল্প কয়েকটা public IP দিয়ে আসতে পারে। IP hash-এর কাছে তারা একজন, তাই সবাই এক server-এ (হিসাব 3)।
+
+**ভাঙা server।** যে server-এ তোমার IP map হয়, সেটা বন্ধ হলে load balancer তোমাকে অন্যটায় পাঠায়; তার memory-র সব হারায়।
+
+**N বদলালে প্রায় সবাই সরে।** `hash % 3` থেকে `hash % 4` হলে বেশিরভাগ hash-এর ভাগশেষ বদলায়। 3 থেকে 4 server-এ প্রায় 75% client নতুন server পায় (code sample 3), অথচ আদর্শ হলো শুধু নতুন server-এর ভাগ, 25%, সরা। Auto scaling-এ server বারবার যোগ-বাদ হয়, তাই প্রতিবার প্রায় সবার cache নষ্ট।
+
+### 10. Consistent hashing: এক ঝলক
+
+শেষ সমস্যার সমাধান <Term name="Consistent Hashing">Server আর key দুটোকেই একটা বৃত্তের (ring) ওপর hash করে বসানো, আর প্রতিটা key-কে বৃত্তে তার পরের server-এ দেওয়া; একটা server যোগ বা বাদ হলে মোটে প্রায় 1/N key সরে।</Term>। নতুন server বৃত্তের কয়েকটা জায়গায় বসে, আর শুধু ঠিক তার আগের অংশের key-গুলো নেয়; বাকি সবার server একই থাকে। Nginx-এ `hash $remote_addr consistent` লিখলে এটাই হয়।
+
+এটা কীভাবে সমান ভাগ রাখে (virtual node), আর database আর cache cluster-এ কেন এটা প্রায় সবখানে, তা পুরো একটা lesson: <LessonLink id="m10-l11-consistent-hashing" />। এখানে শুধু তুলনাটা দেখো।
+
+<RemapLab />
+
+Hash শুধু IP দিয়েই না। URL দিয়ে hash করলে একই ছবি বা page সবসময় একই cache server-এ যায়, তাই cache-এর hit বাড়ে। Header বা cookie-র user id দিয়ে hash করলে NAT-এর সমস্যা থাকে না; তবে সেটা L7-এর কাজ। Cookie দিয়ে client আটকে রাখার পুরো আলোচনা: <LessonLink id="m04-l05-sticky-sessions" />।
+
+### 11. কোনটা কখন
+
+1. **App stateless, request প্রায় একই রকম, server সমান:** round robin। চিন্তা ছাড়াই ভালো।
+2. **Server-এর ক্ষমতা আলাদা কিন্তু স্থির:** weighted round robin।
+3. **Request-এর সময় খুব আলাদা (export, upload, report), বা server-এর ক্ষমতা অনিশ্চিত:** least connections (L7-এ least outstanding requests)।
+4. **অনেক load balancer instance বা service mesh:** power of two choices।
+5. **একই client-কে একই server-এ রাখতেই হবে:** hash, সম্ভব হলে consistent, আর IP-র বদলে user id বা cookie দিয়ে।
+6. **যেকোনো dynamic নিয়মের সাথে:** health check, error দেখে বাদ, আর slow start। এগুলো ছাড়া least connections বিপজ্জনক।
+
+আর নিয়ম যা-ই হোক, তা capacity বানায় না। মোট কাজ মোট ক্ষমতার বেশি হলে সব নিয়মেই লাইন বাড়ে (lab-এ ধীর request 20% করে দেখো); তখন সমাধান আরও server, বা ভারী কাজ আলাদা করা (<LessonLink id="m04-l01-why-load-balancer" section="8. ভাগ মানে বাড়তি ক্ষমতা না: headroom" />)।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা diagram আর দুটো lab।
+
+1. Algorithm lab-এ শুধু ছোট request (ধীর request 0%): ছয়টা নিয়মের p95 কি আলাদা? IP hash-এর "সবচেয়ে বেশি ভাগ" কত?
+2. Traffic 130, ধীর request 10%: round robin আর least connections-এর p95 মেলাও। "লাইনে সর্বোচ্চ" সংখ্যাগুলো দেখো।
+3. "s3 পুরনো" বাছো। Round robin, weighted round robin আর least connections: কোনটায় s3 কত ভাগ পায়?
+4. "s3 ভাঙা" বাছো। কোন নিয়মে error সবচেয়ে বেশি? কেন?
+5. Remap lab-এ 3 থেকে 4, তারপর 4 থেকে 6 server: কত % সরে? Consistent hashing-এ?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: পুরনো server-এ round robin কেন ডোবে।** প্রতিটা server-এ 6টা slot। 90% request 40 ms, 10% request 800 ms। মোট traffic 100 request/s। পুরনো server-এ সব কাজ দ্বিগুণ সময় নেয়।
+
+<Calc
+  title="Round robin বনাম weight 2:2:1"
+  steps={[
+    { label: 'গড় কাজের সময়', expression: '0.9 × 40 + 0.1 × 800', result: '116 ms' },
+    { label: 'নতুন server-এর ক্ষমতা', expression: '6 × 1,000 ÷ 116', result: '≈ 51.7 request/s' },
+    { label: 'পুরনো server-এর ক্ষমতা', expression: '6 × 1,000 ÷ 232', result: '≈ 25.9 request/s' },
+    { label: 'Round robin: প্রতিটা পায়', expression: '100 ÷ 3', result: '≈ 33.3 request/s' },
+    { label: 'পুরনোটায় প্রতি সেকেন্ডে বাড়তি', expression: '33.3 − 25.9', result: '≈ 7.5 request/s' },
+    { label: '1 মিনিটে লাইনে জমে', expression: '7.47 × 60', result: '≈ 448টা request' },
+    { label: 'Weight 2:2:1: পুরনোটা পায়', expression: '100 × 1/5', result: '20 request/s' },
+    { label: 'তার ব্যস্ততা', expression: '20 ÷ 25.9', result: '≈ 77%' },
+    { label: 'নতুনগুলোর ব্যস্ততা', expression: '40 ÷ 51.7', result: '≈ 77%' },
+  ]}
+/>
+
+Round robin-এ পুরনো server-এর লাইন কখনো শেষ হয় না, বাড়তেই থাকে; Algorithm lab-এ তার "লাইনে সর্বোচ্চ" প্রায় 465, আর p95 15 সেকেন্ড। Weight ক্ষমতার অনুপাতে দিলে তিনটাই সমান 77% ব্যস্ত। Least connections weight না জেনেই প্রায় একই জায়গায় পৌঁছায় (s3 প্রায় 21%)।
+
+**হিসাব 2: ভাঙা server কেন "খালি" দেখায়।** কোনো server-এ গড়ে কতগুলো request চলমান থাকে, তার একটা সরল সূত্র আছে: <Term name="Little's Law">একটা system-এ গড়ে যতগুলো কাজ চলমান থাকে = প্রতি সেকেন্ডে যতগুলো আসে × প্রতিটা গড়ে কতক্ষণ থাকে।</Term> Round robin-এ প্রত্যেকে 33.3 request/s পায়, এই হারেই হিসাব।
+
+<Calc
+  title="চলমান request: সুস্থ বনাম ভাঙা server"
+  steps={[
+    { label: 'সুস্থ server-এ', expression: '33.3 × 0.116 s', result: '≈ 3.9টা চলমান' },
+    { label: 'ভাঙা server-এ (2 ms-এ 500)', expression: '33.3 × 0.002 s', result: '≈ 0.07টা চলমান' },
+    { label: 'Round robin-এ error', expression: '1 ÷ 3', result: '≈ 33%' },
+  ]}
+/>
+
+ভাঙা server-এর চলমান সংখ্যা প্রায় সবসময় 0, সুস্থগুলোর প্রায় 4। Least connections তাই প্রায় প্রতিবার ভাঙাটাকে বাছে; lab-এ error 82%। Power of two choices-এ ভাঙা server জোড়ায় আসে 3টা জোড়ার 2টায় (2/3 ≈ 67%), আর এলেই জেতে; lab-এ 64%।
+
+**হিসাব 3: IP hash-এ NAT আর server যোগ।** তিনটা server। একটা mobile operator-এর NAT IP থেকে আসে মোট traffic-এর 30%, বাকি 70% অনেক আলাদা IP থেকে, সমানভাবে ছড়ানো। তারপর server 3 থেকে 4 করা হলো; 30,000 user-এর cart-এর cache তাদের server-এর memory-তে।
+
+<Calc
+  title="এক IP-র ভার আর N বদলানোর দাম"
+  steps={[
+    { label: 'NAT যে server-এ, সে পায়', expression: '30% + 70% ÷ 3', result: '≈ 53.3%' },
+    { label: 'ন্যায্য ভাগের তুলনায়', expression: '53.3 ÷ 33.3', result: '1.6 গুণ' },
+    { label: '% 3 আর % 4 মেলে, 12-এর চক্রে', expression: 'ভাগশেষ 0, 1, 2', result: '12টার 3টায়' },
+    { label: 'Server বদলায় না', expression: '3 ÷ 12', result: '25%' },
+    { label: 'Server বদলায়', expression: '100% − 25%', result: '75%' },
+    { label: 'Cache হারায়', expression: '30,000 × 0.75', result: '22,500 user' },
+    { label: 'Consistent hashing-এ, আদর্শে', expression: '30,000 × 1/4', result: '7,500 user' },
+  ]}
+/>
+
+Lab-এ NAT-এর server আসলে প্রায় 59% পেয়েছে, কারণ বাকি IP-গুলোও hash-এ পুরোপুরি সমান ছড়ায় না। আর % N-এর সাধারণ সূত্র: N থেকে N+1 হলে প্রায় N/(N+1) সরে; 10 থেকে 11-এ প্রায় 91%।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. পাঁচটা নিয়ম, network ছাড়া"
+  code={pickersCode}
+  input={pickersInput}
+  output={pickersOutput}
+  python={pickersPython}
+>
+
+- **Round robin:** app-1, 2, 3, 1, ...: একটা counter।
+- **Naive weighted 5:1:1:** app-1 টানা পাঁচবার। **Smooth:** app-1 পাঁচবার, কিন্তু ছড়িয়ে; অংশ 3-এর টেবিলের ক্রম।
+- **Least connections:** চলমান 3, 1, 2, তাই app-2।
+- **Power of two:** প্রতিবার দুটো random, তার মধ্যে কম ব্যস্তটা; app-1 (সবচেয়ে ব্যস্ত) একবারও জেতেনি।
+- **IP hash:** একই IP দুবার একই server।
+
+কোথায় লাগে: Nginx-এ `upstream` block-এ এক লাইন বদলালেই নিয়ম বদলায়: কিছু না লিখলে weighted round robin, `least_conn`, `ip_hash`, `hash $request_uri consistent`, `random two least_conn`। Node.js-এর `cluster` module-ও connection ভাগ করতে (Windows ছাড়া) default-এ round robin ব্যবহার করে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. একই traffic: round robin বনাম least connections"
+  code={compareCode}
+  input={compareInput}
+  output={compareOutput}
+  python={comparePython}
+>
+
+- **Round robin:** সংখ্যায় একদম সমান (667/667/666), কিন্তু পুরনো app-3-এর লাইন জমে; p95 7.1 সেকেন্ড।
+- **Least connections:** app-3 পেল মাত্র 350টা, কেউ তাকে weight বলেনি; p95 800 ms, মানে শুধু export-এর নিজের সময়।
+- p50 দুটোতেই 40 ms। গড় customer পার্থক্য টের পায় না; ধীর 5% পায়। এজন্যই percentile দেখতে হয়।
+
+কোথায় লাগে: algorithm বদলানোর আগে নিজের traffic-এর মতো করে এমন ছোট simulation চালিয়ে দেখা, তারপর আসল load test।
+
+</CodeSample>
+
+<CodeSample
+  title="3. hash % N: server যোগ করলে কতজন সরে"
+  code={remapCode}
+  input={remapInput}
+  output={remapOutput}
+  python={remapPython}
+>
+
+- **3 থেকে 4:** 10,000-এর 7,536 জন সরল (75.4%); অঙ্কে 75%।
+- **4 থেকে 3 (একটা বাদ):** একই 75%। একটা server মরলেই প্রায় সবার server বদলায়, শুধু মরাটার client-দের না।
+- **10 থেকে 11:** 91%। Pool যত বড়, ক্ষতি তত বেশি।
+
+কোথায় লাগে: memory-তে cache বা session রাখা server-এর সামনে hash বসানোর আগে এই সংখ্যা মাথায় রাখা; দরকার হলে consistent hashing।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কোন নিয়ম কখন"
+  rows={[
+    {
+      option: 'Round robin',
+      benefits: 'কোনো হিসাব নেই; সংখ্যায় একদম সমান; বুঝতে আর debug করতে সবচেয়ে সরল।',
+      costs: 'Request বা server আকারে আলাদা হলে ভার অসমান; ভাঙা বা ধীর server চেনে না।',
+      chooseWhen: 'Stateless app, প্রায় একই রকম request, সমান server। বেশিরভাগ ছোট app।',
+    },
+    {
+      option: 'Weighted round robin',
+      benefits: 'আলাদা ক্ষমতার server-এ অনুপাতে ভাগ; smooth পদ্ধতিতে ঢল নেই।',
+      costs: 'Weight হাতে বসানো আন্দাজ; অবস্থা বদলালে ভুল হয়ে যায়।',
+      chooseWhen: 'Pool-এ বড় আর ছোট machine মেশানো, ক্ষমতা জানা আর স্থির।',
+    },
+    {
+      option: 'Least connections / outstanding requests',
+      benefits: 'ধীর request আর ধীর server আপনা থেকে হিসাবে আসে; p95 অনেক ভালো।',
+      costs: 'দ্রুত ভাঙা server-এ ঢল; নতুন server-এ ঢল; অনেক load balancer-এ আংশিক হিসাব।',
+      chooseWhen: 'Request-এর সময় খুব আলাদা; সাথে health check আর slow start অবশ্যই।',
+    },
+    {
+      option: 'Power of two choices',
+      benefits: 'প্রায় least connections-এর মতো ভাগ; অনেক instance-এ ঝাঁক বাঁধে না; খরচ স্থির।',
+      costs: 'Random-এর কারণে একদম নিখুঁত না; দ্রুত ভাঙা server-এর ফাঁদ এখানেও।',
+      chooseWhen: 'অনেক load balancer বা service mesh (Envoy, Linkerd)।',
+    },
+    {
+      option: 'IP hash / hash',
+      benefits: 'একই client একই server, তালিকা ছাড়াই; cache-এর hit বাড়ে।',
+      costs: 'NAT-এ অসমান; server মরলে বা N বদলালে বেশিরভাগ সরে (consistent না হলে)।',
+      chooseWhen: 'Locality সত্যিই লাগলে; সম্ভব হলে consistent hashing আর user id বা URL দিয়ে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Nginx আর HAProxy:** default round robin; ধীর API-র সামনে প্রায়ই `least_conn` বা `leastconn`।
+- **AWS ALB:** default round robin, বদলে least outstanding requests বা weighted random বাছা যায়; slow start-এর setting আছে।
+- **Envoy আর Kubernetes service mesh:** least request (power of two choices), ring hash, Maglev-এর মতো hash নিয়ম।
+- **CDN আর cache cluster:** URL-এর consistent hashing, যাতে একই জিনিস একই cache server-এ থাকে।
+- **gRPC client:** client নিজেই server-এর তালিকা রেখে round robin বা least request করে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Default round robin দিয়ে শুরু করো, আর app stateless রাখো। যখন metrics-এ দেখবে কিছু server-এর p95 বাকিদের চেয়ে অনেক খারাপ, বা ভারী endpoint আছে, তখন least connections-এ যাও; Nginx-এ এক লাইনের বদল। IP hash-এ সাধারণত যেও না; session Redis-এ রাখো (<LessonLink id="m01-l12-stateless-stateful" />)।
+
+## সাধারণ ভুল
+
+1. **"ভাগ সংখ্যায় সমান, তাই ঠিক আছে।"** ভার সমান কি না দেখো: প্রতি server-এর p95, CPU আর লাইন।
+2. **Health check ছাড়া least connections।** দ্রুত ভাঙা server প্রায় সব traffic টেনে নেয়।
+3. **Weight একবার বসিয়ে ভুলে যাওয়া।** Machine upgrade বা বদলের পরে weight পুরনো থেকে যায়।
+4. **IP hash দিয়ে login session বাঁচানো।** NAT-এ অসমান, server মরলে session শেষ, scale করলে প্রায় সবার session শেষ।
+5. **নতুন server-কে পুরো ভাগ দিয়ে শুরু।** ঠান্ডা server ডুবে যায়, আর least connections তাকে আরও বেশি দেয়; slow start দাও।
+6. **নিয়ম বদলে capacity-র সমস্যা মেটানোর চেষ্টা।** মোট কাজ মোট ক্ষমতার বেশি হলে কোনো নিয়মই বাঁচায় না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Static নিয়ম (round robin, weighted, random) কিছু দেখে না; request আর server সমান হলে যথেষ্ট, আর সবচেয়ে সরল।',
+    'Weighted round robin ক্ষমতা অনুযায়ী ভাগ করে; smooth পদ্ধতিতে ভারী server-এ টানা ঢল হয় না। Weight একটা আন্দাজ।',
+    'Least connections চলমান request গোনে, তাই ধীর request আর ধীর server আপনা থেকে হিসাবে আসে; p95 অনেক ভালো হয়।',
+    'Least connections-এর ফাঁদ: দ্রুত ভাঙা server খালি দেখায় আর traffic টানে, নতুন server-এ ঢল (slow start), অনেক load balancer-এ আংশিক হিসাব; power of two choices ঝাঁক ভাঙে।',
+    'IP hash একই client-কে একই server-এ রাখে, কিন্তু NAT-এ অসমান, আর % N-এ server 3 থেকে 4 হলে প্রায় 75% সরে; consistent hashing-এ প্রায় 25%।',
+    'কোনো নিয়ম capacity বানায় না, আর কোনোটাই নিজে ভাঙা server চেনে না।',
+  ]}
+/>
+
+## এরপর কী
+
+এই lesson-এ বারবার একটা দেয়ালে ধাক্কা লাগল: load balancer জানে না কোন server ভাঙা। Least connections ভাঙা server-কে আরও বেশি দেয়, round robin তিনজনের একজনকে ঠিকই তার কাছে পাঠায়, IP hash তার client-দের সেখানেই রাখে।
+
+তাহলে load balancer কীভাবে টের পাবে একটা server মারা গেছে, বা বেঁচে আছে কিন্তু কাজ করছে না? কত দ্রুত টের পাবে, আর ভুল করে সুস্থ server বাদ দিলে কী হয়? আর server বাদ দেওয়ার মুহূর্তে যে request-গুলো চলছিল, তাদের কী হয়?
+
+পরের lesson: <LessonLink id="m04-l04-health-checks-failover" />।

@@ -1,0 +1,341 @@
+import { ConnectionLab, HttpLab } from './diagrams';
+import { ctypeCode, ctypeInput, ctypeOutput, ctypePython, rawCode, rawInput, rawOutput, rawPython, statusCode, statusInput, statusOutput, statusPython } from './code';
+
+## আজকের সমস্যা
+
+এখন browser আর server-এর মাঝে TCP-র একটা নির্ভরযোগ্য নল আছে। কিন্তু নলের ভেতরে কী লেখা হবে, কেউ ঠিক করে দেয়নি।
+
+Browser কীভাবে বলবে "product list দাও", আর কীভাবে বলবে "এই order-টা বানাও"? Server কীভাবে বলবে "পাওয়া যায়নি", "তুমি login করোনি", বা "আমার নিজের গোলমাল"? আর TCP যেহেতু শুধু byte-এর ধারা, server কীভাবে বুঝবে একটা request কোথায় শেষ?
+
+তুমি প্রতিদিন Express বা Next.js-এ এসব লেখো: `res.status(404)`, `req.headers.authorization`। এই lesson-এ দেখবে wire-এ আসলে কী যায়, আর কেন ঠিক status আর header বাছা এত জরুরি।
+
+প্রশ্ন: **Browser আর server-এর কথোপকথনের ভাষা কী, আর তার নিয়মগুলো কেন এমন?**
+
+## এক লাইনে উত্তর
+
+<Term name="HTTP">Browser বা app আর server-এর মধ্যে request আর response পাঠানোর নিয়ম।</Term> HTTP/1.1-এ এটা সাধারণ লেখা: request-এ একটা method (কী করতে চাও), path (কীসের ওপর), header (বাড়তি তথ্য) আর ঐচ্ছিক body; response-এ একটা status code (কী হলো), header আর body। প্রতিটা request নিজেই সম্পূর্ণ; server আগের request মনে রাখে না।
+
+## সহজ উদাহরণ
+
+একটা দোকানের counter-এ লিখিত চিরকুট দিয়ে কাজ হয়।
+
+- তুমি চিরকুটে লেখো: "**দেখাও**: চায়ের তালিকা" বা "**বানাও**: একটা order, 2 প্যাকেট চা"। ওপরে কয়েকটা লাইন: কোন শাখা, তুমি কে, কোন ভাষায় উত্তর চাও (header)। নিচে order-এর বিস্তারিত (body)।
+- Counter একটা ছাপানো নম্বর দিয়ে উত্তর দেয়: "200: এই নাও", "404: এমন জিনিস নেই", "401: আগে সদস্য কার্ড দেখাও", "500: ভেতরে গোলমাল, পরে এসো"।
+- Counter-এর লোক তোমাকে মনে রাখে না। প্রতিটা চিরকুটে নিজের পরিচয় আবার লিখতে হয়।
+
+**এই তুলনা কোথায় মেলে না:** চিরকুটের নম্বর মানুষ পড়ে, HTTP-র status পড়ে program। তাই নম্বর ভুল দিলে (ভুলে 200 দিয়ে body-তে "error" লেখা) মানুষ বুঝলেও program, cache, monitoring সবাই ভুল বুঝবে।
+
+## ধাপে ধাপে
+
+### 1. Wire-এ একটা request দেখতে কেমন
+
+```text
+POST /api/orders HTTP/1.1
+Host: shop.example.com
+Authorization: Bearer eyJhbGciOi...
+Content-Type: application/json
+Content-Length: 23
+
+{"productId":7,"qty":2}
+```
+
+চার অংশ:
+
+1. **Request line:** method (`POST`), path (`/api/orders`), version।
+2. **Header:** প্রতি লাইনে `নাম: মান`। <Term name="HTTP Header">Request বা response-এর সাথে যাওয়া বাড়তি তথ্যের এক লাইন, নাম আর মান, যেমন Content-Type: application/json।</Term>
+3. **একটা ফাঁকা লাইন:** header শেষ।
+4. **Body:** ঐচ্ছিক। `Content-Length` বলে কত byte।
+
+Response-ও একই গঠনের, শুধু প্রথম লাইনে status:
+
+```text
+HTTP/1.1 201 Created
+Location: /api/orders/43
+Content-Type: application/json
+Content-Length: 31
+
+{"id":43,"productId":7,"qty":2}
+```
+
+**এটাই HTTP-র framing।** TCP lesson-এ দেখেছ, byte-এর ধারায় message আলাদা করতে নিয়ম লাগে। HTTP-র নিয়ম: ফাঁকা লাইন পর্যন্ত header, তারপর `Content-Length` সংখ্যক byte body। আকার আগে জানা না থাকলে (যেমন ধীরে ধীরে তৈরি হওয়া response) `Transfer-Encoding: chunked`: body টুকরায় টুকরায় যায়, প্রতিটার আগে তার আকার।
+
+URL-টা ভাগ করলে: `https://shop.example.com:443/api/products?page=2`। <Term name="URL">একটা resource-এর পুরো ঠিকানা: scheme (https), host, port, path আর query।</Term> Host যায় `Host` header-এ, path আর query যায় request line-এ। Port আর scheme ঠিক করে কোথায় TCP connection খুলবে।
+
+### 2. Method: কী করতে চাও
+
+<Term name="HTTP Method">Request-এর প্রথম শব্দ, যা বলে client কী করতে চায়, যেমন GET (পড়া) বা POST (নতুন কিছু বানানো)।</Term>
+
+| Method | সাধারণ মানে | Safe | Idempotent | উদাহরণ |
+|---|---|---|---|---|
+| GET | পড়া | হ্যাঁ | হ্যাঁ | `GET /api/products` |
+| HEAD | শুধু header, body ছাড়া | হ্যাঁ | হ্যাঁ | file আছে কি না, আকার কত |
+| POST | নতুন কিছু বানানো বা কোনো কাজ চালানো | না | না | `POST /api/orders` |
+| PUT | পুরোটা এভাবে বসিয়ে দাও | না | হ্যাঁ | `PUT /api/cart/items/7` `{"qty":3}` |
+| PATCH | অংশবিশেষ বদলাও | না | নিশ্চিত না | `PATCH /api/profile` `{"phone":"..."}` |
+| DELETE | মুছে দাও | না | হ্যাঁ | `DELETE /api/cart/items/7` |
+| OPTIONS | এখানে কী কী চলে | হ্যাঁ | হ্যাঁ | browser-এর CORS যাচাই |
+
+দুটো শব্দ মনে রাখো:
+
+- <Term name="Safe Method">যে method server-এর কিছু বদলানোর কথা না, যেমন GET আর HEAD।</Term> তাই browser, crawler বা prefetch যেকোনো সময় GET চালাতে পারে। **GET দিয়ে কখনো কিছু বদলাবে না** (যেমন `GET /api/orders/42/cancel`)।
+- <Term name="Idempotent">একই request একবার করা আর কয়েকবার করার ফল একই; তাই নিরাপদে আবার পাঠানো যায়।</Term> PUT `qty 3` দুবার করলেও qty 3। POST দুবার করলে দুটো order।
+
+এটা জরুরি কারণ network ভাঙলে কেউ না কেউ আবার পাঠায়: browser, proxy, library বা তোমার code। TCP lesson-এ দেখেছ, reset-এর পর client জানে না কাজ হয়েছিল কি না। Idempotent method আবার পাঠানো নিরাপদ; POST-এর জন্য idempotency key লাগে (<LessonLink id="m03-l08-idempotency" />)।
+
+এগুলো নিয়ম মানার কথা, জোর করে চাপানো না। তুমি চাইলে GET-এ order মুছে দিতে পারো; HTTP থামাবে না। কিন্তু তখন cache, retry আর crawler সবাই তোমার বিরুদ্ধে কাজ করবে।
+
+### 3. Status code: কী হলো
+
+<Term name="Status Code">Response-এর তিন অঙ্কের সংখ্যা, যা বলে request-এর কী হলো; প্রথম অঙ্ক শ্রেণি বোঝায়, যেমন 2xx সফল, 4xx client-এর ভুল।</Term>
+
+| শ্রেণি | মানে | যেগুলো সবচেয়ে বেশি দেখবে |
+|---|---|---|
+| 2xx | সফল | 200 OK, 201 Created (+ `Location`), 204 No Content |
+| 3xx | অন্য জায়গায় দেখো, বা আগেরটাই চলবে | 301 / 308 স্থায়ী redirect, 302 / 307 অস্থায়ী, 304 Not Modified |
+| 4xx | Client-এর request-এ সমস্যা | 400, 401, 403, 404, 405, 409, 415, 422, 429 |
+| 5xx | Server-এর দিকে সমস্যা | 500, 502, 503, 504 |
+
+কিছু জোড়া যা প্রায়ই গুলিয়ে যায়:
+
+- **401 বনাম 403:** 401 মানে "তুমি কে জানি না, login করো"; 403 মানে "চিনি, কিন্তু অনুমতি নেই"। নামটা (Unauthorized) বিভ্রান্তিকর, মানেটা মনে রাখো।
+- **400 বনাম 422:** 400 মানে request-টাই পড়া গেল না (ভাঙা JSON); 422 মানে পড়া গেছে, কিন্তু মান নিয়ম মানে না (qty 0)। অনেক API দুটোতেই 400 দেয়; দল যেটা ঠিক করে, সেটা মানলেই হলো।
+- **404 বনাম 405:** path-এ কিছু নেই, বনাম path আছে কিন্তু এই method চলে না।
+- **409 Conflict:** অবস্থার সাথে মেলে না, যেমন শেষ পিসটা অন্য কেউ আগেই কিনে ফেলেছে।
+- **429 Too Many Requests:** rate limit পেরিয়েছ (<LessonLink id="m09-l01-rate-limiting-basics" />)।
+
+**5xx কে দেয়, সেটাও তথ্য।**
+
+- **500:** তোমার app-এর ভেতরে অপ্রত্যাশিত error (একটা না-ধরা exception)।
+- **502 Bad Gateway:** মাঝের load balancer বা proxy পেছনের app থেকে ঠিক উত্তর পায়নি: connection refused, reset, বা ভাঙা উত্তর।
+- **503 Service Unavailable:** server ইচ্ছা করে ফিরিয়ে দিচ্ছে, ভিড় বা maintenance; সাথে `Retry-After` দিতে পারে।
+- **504 Gateway Timeout:** মাঝের proxy নির্দিষ্ট সময় অপেক্ষা করেও পেছন থেকে উত্তর পায়নি।
+
+একটা ব্যবহারিক নিয়ম: **4xx একই অবস্থায় আবার পাঠালে আবার ব্যর্থ হবে; 5xx পরে আবার চেষ্টা করলে হয়তো হবে।** Retry logic এই পার্থক্যের ওপর দাঁড়ায়। আর **error-এ কখনো 200 দিয়ো না**: monitoring, cache আর client library সবাই status দেখে সিদ্ধান্ত নেয়।
+
+### 4. যে header-গুলো রোজ লাগে
+
+| Header | কোন দিকে | কী বলে |
+|---|---|---|
+| `Host` | request | কোন site চাই। একটা IP-তে অনেক site চললে server এটা দেখে আলাদা করে। HTTP/1.1-এ বাধ্যতামূলক |
+| `Content-Type` | দুই দিকে | body কোন format-এ |
+| `Content-Length` | দুই দিকে | body কত byte |
+| `Accept` | request | কোন format-এ উত্তর চাই |
+| `Authorization` | request | আমি কে (token) |
+| `Cookie` / `Set-Cookie` | request / response | browser-এর রাখা ছোট data, যেমন session ID |
+| `Location` | response | নতুন জিনিসটা কোথায় (201), বা কোথায় যাও (3xx) |
+| `Cache-Control`, `ETag` | response | কতক্ষণ রাখা যাবে, এই উত্তরের version |
+| `Accept-Encoding` / `Content-Encoding` | request / response | gzip বা br-এ চাপানো চলবে কি না / চাপানো হয়েছে কি না |
+| `User-Agent` | request | কোন browser বা app |
+| `X-Forwarded-For` | request | proxy-র পেছনে আসল client-এর IP (<LessonLink id="m02-l07-forward-reverse-proxy" />) |
+
+<Term name="Content-Type">Body-র format জানানো header, যেমন application/json বা text/html; এটা না থাকলে অন্য দিক body ঠিকমতো পড়তে পারে না।</Term> Express-এর `express.json()` শুধু `Content-Type: application/json` দেখলেই body পড়ে; না থাকলে `req.body` চুপচাপ ফাঁকা থাকে। নিচের code-এ দেখবে।
+
+<Term name="ETag">একটা response-এর version-এর চিহ্ন; client পরের বার এটা ফেরত পাঠালে, না বদলালে server body ছাড়া 304 দেয়।</Term> Client পাঠায় `If-None-Match: "v7"`; list না বদলালে server উত্তর দেয় `304 Not Modified`, body ছাড়া। পুরো ব্যবস্থাটা cache-এর lesson-এ (<LessonLink id="m06-l02-browser-cdn-cache" />)।
+
+### 5. HTTP stateless: প্রতিটা request নিজেই সম্পূর্ণ
+
+HTTP নিজে আগের request মনে রাখে না। তাই প্রতিটা request-এ server-এর যা লাগে সব থাকতে হয়: কী চাই, কোথায়, আর আমি কে।
+
+Login টিকে থাকে কারণ client প্রতিবার পরিচয় সাথে আনে: cookie-তে session ID, বা `Authorization`-এ token। M01-এ দেখেছিলে, এজন্যই load balancer যেকোনো request যেকোনো server-এ পাঠাতে পারে, যদি session সবার পড়ার মতো জায়গায় থাকে (<LessonLink id="m01-l12-stateless-stateful" />)।
+
+### 6. HTTP/1.1 আর connection: এক সময়ে একটা
+
+HTTP/1.1-এ connection default-এ খোলা থাকে (keep-alive), তাই প্রতি request-এ নতুন handshake লাগে না। কিন্তু একটা connection-এ **এক সময়ে একটাই request চলে**: পুরো উত্তর আসার পরেই পরেরটা।
+
+একটার পেছনে আরেকটা পাঠানোর (pipelining) নিয়ম ছিল, কিন্তু browser-রা বন্ধ করে দিয়েছে: উত্তর আসতে হয় ক্রমে, তাই একটা ধীর উত্তর পেছনের সবগুলো আটকে রাখত। এটা সেই head-of-line blocking, এবার HTTP-র স্তরে।
+
+Browser-দের সমাধান: একটা host-এ প্রায় 6টা connection একসাথে। প্রতিটার নিজের handshake, নিজের slow start। Developer-রা আরও কৌশল বের করেছিল: সব JavaScript একটা file-এ bundle, অনেক ছোট ছবি একটা ছবিতে (sprite), file আলাদা আলাদা domain-এ ভাগ। এগুলো সবই এই সীমার চারপাশ দিয়ে ঘোরা।
+
+আরেকটা খরচ: header সাধারণ লেখা, প্রতিটা request-এ পুরোটা আবার যায়, cookie সহ। HTTP/2 এই সমস্যাগুলোর বেশিরভাগ সমাধান করে (<LessonLink id="m02-l05-http2-http3" />)।
+
+## নিজে চালিয়ে দেখো
+
+প্রথমে দোকানের API-কে নিজে request পাঠাও। প্রতিটা toggle বদলালে wire-এ request কীভাবে বদলায় আর server কোন status দেয়, পাশাপাশি দেখো।
+
+<HttpLab />
+
+এবার দেখো HTTP/1.1-এর "এক connection-এ এক request" নিয়ম একটা সাধারণ page-কে কতটা ধীর করে।
+
+<ConnectionLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: 60টা ছোট file।** দোকানের home page-এ একই host থেকে 60টা ছোট file (ছবি, icon, script)। RTT 70 ms। HTTP/1.1, browser 6টা connection খোলে।
+
+<Calc
+  title="এক connection-এ এক সময়ে একটা request"
+  steps={[
+    { label: 'প্রতি connection-এ file', expression: '60 ÷ 6', result: '10টা' },
+    { label: 'প্রতিটা file অন্তত এক round trip', expression: '10 × 70 ms', result: '700 ms' },
+    { label: 'Connection নতুন হলে handshake (6টা একসাথে)', expression: '+ 1 × 70 ms', result: '770 ms' },
+    { label: 'একটাই connection হলে', expression: '60 × 70 ms', result: '4,200 ms' },
+  ]}
+/>
+
+কোনো file বড় না, server-ও ধীর না, তবু প্রায় 0.8 সেকেন্ড শুধু পালার অপেক্ষায়।
+
+**হিসাব 2: বারবার একই header।** প্রতিটা request-এ header ধরো 700 byte (cookie, User-Agent, Accept মিলিয়ে; অনুমান)। Mobile-এ upload গতি 1 Mbps (অনুমান)।
+
+<Calc
+  title="60টা request-এর header"
+  steps={[
+    { label: 'মোট header', expression: '60 × 700', result: '42,000 byte ≈ 41 KB' },
+    { label: 'Bit-এ', expression: '42,000 × 8', result: '3,36,000 bit' },
+    { label: '1 Mbps-এ পাঠাতে', expression: '3,36,000 ÷ 10,00,000', result: '≈ 0.34 সেকেন্ড' },
+  ]}
+/>
+
+প্রায় একই লেখা 60 বার পাঠাতে এক সেকেন্ডের তিন ভাগের এক ভাগ। HTTP/2 header চাপিয়ে আর আগের header মনে রেখে এটা অনেক কমায়।
+
+**হিসাব 3: Body চাপানো।** 100টা product-এর একটা JSON list মাপা হলো (প্রতিটায় id, নাম, দাম, stock, category, ছবির URL)।
+
+<Calc
+  title="gzip দিয়ে চাপানো (Node-এর zlib দিয়ে মাপা)"
+  steps={[
+    { label: 'Raw JSON', expression: 'মাপা', result: '11,810 byte → 9টা packet' },
+    { label: 'gzip-এ', expression: 'মাপা', result: '1,401 byte → 1টা packet' },
+    { label: 'কমল', expression: '1 − 1,401 ÷ 11,810', result: '≈ 88%' },
+    { label: 'দিনে 10 লাখ request-এ বাঁচে', expression: '(11,810 − 1,401) × 10,00,000', result: '≈ 10.4 GB' },
+  ]}
+/>
+
+এই data-য় একই শব্দ বারবার আছে বলে এত কমেছে; কতটা কমবে তা data-র ওপর নির্ভর করে। ছবি আর video আগে থেকেই চাপানো, সেগুলো gzip-এ প্রায় কমে না। Client `Accept-Encoding: gzip, br` পাঠায়, server চাপিয়ে `Content-Encoding: gzip` জানায়। সাধারণত এই কাজ Nginx বা CDN করে দেয় (<LessonLink id="m02-l08-nginx" />)।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. HTTP আসলে লেখা: নিজের হাতে TCP socket দিয়ে request"
+  code={rawCode}
+  input={rawInput}
+  output={rawOutput}
+  python={rawPython}
+>
+
+কোনো HTTP library ছাড়া, শুধু TCP socket-এ কয়েকটা লাইন লেখা হলো। প্রতিটা লাইন শেষ হয় `\r\n` দিয়ে, আর একটা ফাঁকা লাইন (`\r\n\r\n`) বলে header শেষ। `Connection: close` বলে "উত্তর দিয়ে বন্ধ করো", যাতে উত্তর শেষ হলে socket-এর `end` আসে।
+
+Output-এ server-এর উত্তর হুবহু: status line, header, ফাঁকা লাইন, body। `Content-Length: 48` আর body-র দৈর্ঘ্য মিলিয়ে দেখো।
+
+কোথায় লাগে: debug-এ। `curl -v https://shop.example.com/api/products` একই জিনিস দেখায়: কী গেল, কী এল। Browser-এর DevTools-এর Network tab-ও প্রতিটা request-এর header দেখায়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. ঠিক status code: 401, 422, 201 + Location, 404"
+  code={statusCode}
+  input={statusInput}
+  output={statusOutput}
+  python={statusPython}
+>
+
+একটা order API, পাঁচটা অবস্থা:
+
+- Token ছাড়া: **401**। Server জানে না কে।
+- qty 0: **422**। JSON ঠিক, মান ভুল।
+- ঠিক request: **201** আর `Location: /api/orders/42`। Client জানে নতুন order কোথায়।
+- সেই order পড়া: **200**।
+- নেই এমন order: **404**।
+
+কোথায় লাগে: প্রতিটা API-তে। Frontend `if (res.status === 401) redirectToLogin()` লিখতে পারে, monitoring 5xx গুনে alarm দেয়, retry logic 4xx-এ থামে। সবকিছুই ঠিক status-এর ওপর নির্ভর করে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. একই JSON, Content-Type সহ আর ছাড়া"
+  code={ctypeCode}
+  input={ctypeInput}
+  output={ctypeOutput}
+  python={ctypePython}
+>
+
+একই body তিনবার পাঠানো হলো। শুধু `application/json` থাকলে app body দেখল। `text/plain` বা কোনো header না দিলে Express-এ `bodySeenByApp: null`, কিন্তু status তবু 200: route চলেছে ফাঁকা body নিয়ে। FastAPI সরাসরি 422 দিয়ে জানিয়ে দেয়।
+
+একটা লুকানো ফাঁদ দেখো তৃতীয় লাইনে: header না দিলেও `fetch` নিজে থেকে `text/plain;charset=UTF-8` বসিয়েছে, কারণ body একটা string। তাই `fetch`-এ JSON পাঠালে সবসময় `headers: { 'Content-Type': 'application/json' }` দাও।
+
+কোথায় লাগে: "Postman-এ চলে, frontend থেকে চলে না" ধরনের bug-এর অর্ধেকই এটা। Route-এর শুরুতে body যাচাই করো (যেমন zod দিয়ে), যাতে ফাঁকা body চুপচাপ ঢুকে না পড়ে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="একটা কাজের জন্য কোন method"
+  rows={[
+    {
+      option: 'GET',
+      benefits: 'Safe, idempotent; browser আর CDN cache করতে পারে; link হিসেবে share করা যায়।',
+      costs: 'Body-র নির্দিষ্ট মানে নেই; সব তথ্য URL-এ, যা log-এ থেকে যায় আর দৈর্ঘ্যের সীমা আছে।',
+      chooseWhen: 'শুধু পড়া: product list, search, একটা order দেখা।',
+    },
+    {
+      option: 'POST',
+      benefits: 'নতুন কিছু বানানো বা যেকোনো কাজ চালানো; body-তে বড় data।',
+      costs: 'Idempotent না: আবার পাঠালে দুবার হতে পারে। সাধারণত cache হয় না।',
+      chooseWhen: 'Order বানানো, payment শুরু, login, file upload।',
+    },
+    {
+      option: 'PUT',
+      benefits: 'Idempotent: নিরাপদে আবার পাঠানো যায়। "এই অবস্থা বসাও" পরিষ্কার মানে।',
+      costs: 'পুরো resource পাঠাতে হয়; একটা field বাদ পড়লে সেটা মুছে যেতে পারে।',
+      chooseWhen: 'Cart-এ একটা item-এর qty বসানো, পুরো settings বদলানো।',
+    },
+    {
+      option: 'PATCH',
+      benefits: 'শুধু বদলানো অংশ পাঠানো; body ছোট।',
+      costs: 'Idempotent হওয়ার নিশ্চয়তা নেই ("100 যোগ করো" ধরনের হলে)।',
+      chooseWhen: 'Profile-এর একটা-দুটো field বদলানো।',
+    },
+    {
+      option: 'DELETE',
+      benefits: 'Idempotent: দুবার মুছলেও শেষ অবস্থা একই।',
+      costs: 'দ্বিতীয়বার 404 আসতে পারে; client-কে সেটা সফল ধরতে শিখতে হয়।',
+      chooseWhen: 'Cart থেকে item সরানো, ঠিকানা মোছা।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **API design:** method আর status-এর ঠিক ব্যবহার REST-এর ভিত্তি (<LessonLink id="m03-l01-rest-api" />)।
+- **Frontend:** `fetch`-এর `res.ok` শুধু 2xx-এ true; 4xx আর 5xx-এ promise reject হয় না, নিজে status দেখতে হয়।
+- **Debug:** DevTools-এর Network tab, `curl -v`, আর load balancer-এর log। 502/504 দেখলে app server-এর দিকে তাকাও।
+- **Proxy আর load balancer:** এরা Host, path আর header দেখে request কোথায় যাবে ঠিক করে (<LessonLink id="m02-l07-forward-reverse-proxy" />)।
+- **Node.js:** `server.keepAliveTimeout` load balancer-এর idle timeout-এর চেয়ে বড় রাখো; না হলে app ঠিক যখন একটা idle connection বন্ধ করে, তখনই load balancer সেটা ব্যবহার করলে মাঝে মাঝে 502 আসে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, পুরোটাই। ঠিক method, ঠিক status (বিশেষ করে error-এ 200 না দেওয়া), JSON-এ Content-Type, আর Location header: এগুলো প্রথম API থেকেই। HTTP/1.1-এর connection সীমা নিয়ে ভাবতে হবে page-এ অনেক file হলে, আর সেখানে HTTP/2 নিজেই অনেকটা সমাধান দেয়।
+
+## সাধারণ ভুল
+
+1. **Error-এ 200 দেওয়া।** `{"success": false}` body-তে, কিন্তু status 200। Monitoring কিছু দেখে না, cache ভুল উত্তর রেখে দেয়।
+2. **GET দিয়ে কিছু বদলানো।** Crawler, link preview বা browser prefetch সেটা চালিয়ে দিতে পারে।
+3. **401 আর 403 গুলিয়ে ফেলা।** Frontend ভুল জায়গায় redirect করে: login থাকা user-কে আবার login page-এ পাঠায়।
+4. **POST অন্ধভাবে retry করা।** দুটো order। Idempotency key ছাড়া না।
+5. **Content-Type না দেওয়া।** Express-এ ফাঁকা body, কোনো error ছাড়া।
+6. **সবকিছুর জন্য 500।** Validation-এর ভুলও 500 দিলে client জানে না সে কী ঠিক করবে, আর তোমার alarm বাজতে থাকে।
+7. **Token বা গোপন তথ্য URL-এর query-তে।** URL log, browser history আর proxy-তে থেকে যায়। Header-এ পাঠাও।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'HTTP/1.1 request: method + path + version, header, ফাঁকা লাইন, body। Response: status line, header, body। ফাঁকা লাইন আর Content-Length দিয়ে message-এর সীমা বোঝা যায়।',
+    'GET পড়ার জন্য, কিছু বদলায় না (safe)। PUT আর DELETE idempotent; POST না, তাই POST-এর retry-তে idempotency key।',
+    '2xx সফল, 3xx অন্য জায়গা বা আগেরটা, 4xx client-এর ভুল (আবার পাঠালেও ব্যর্থ), 5xx server-এর দিক (পরে হয়তো হবে)। 401 = কে তুমি, 403 = অনুমতি নেই।',
+    '502 আর 504 সাধারণত load balancer বা proxy দেয়: পেছনের app ভাঙা উত্তর দিয়েছে বা সময়মতো দেয়নি।',
+    'Host একটা IP-তে অনেক site চালায়; Content-Type ছাড়া body পড়া যায় না; Authorization আর Cookie প্রতিবার পরিচয় আনে, কারণ HTTP stateless।',
+    'HTTP/1.1-এ এক connection-এ এক সময়ে একটা request; browser প্রায় 6টা connection খোলে। 60টা ছোট file মানে কমপক্ষে 10 round trip।',
+  ]}
+/>
+
+## এরপর কী
+
+HTTP/1.1-এর দুটো বড় দুর্বলতা দেখলে: এক connection-এ এক সময়ে একটা request, আর প্রতিবার একই header। এর চারপাশ দিয়ে ঘুরতে developer-রা bundle, sprite আর বাড়তি domain বানিয়েছে।
+
+একটা connection-এ যদি একসাথে অনেক request চালানো যেত? আর TCP-র নিজের head-of-line blocking, যেটা কোনো HTTP কৌশল ঠিক করতে পারে না, তার কী হবে? পরের lesson: <LessonLink id="m02-l05-http2-http3" />।

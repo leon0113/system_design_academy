@@ -1,0 +1,85 @@
+{
+  "lessonId": "m04-l04-health-checks-failover",
+  "scenes": [
+    {
+      "id": "intro",
+      "file": "intro.mp3",
+      "textHash": "ba53a66483d727b9",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 9.87,
+      "generatedAt": "2026-12-25T12:12:18.795Z"
+    },
+    {
+      "id": "blind",
+      "file": "blind.mp3",
+      "textHash": "784ef7d5f397fb54",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 11.08,
+      "generatedAt": "2026-12-25T12:12:23.489Z"
+    },
+    {
+      "id": "active",
+      "file": "active.mp3",
+      "textHash": "e0993312a00902ca",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 21.71,
+      "generatedAt": "2026-12-25T12:12:33.036Z"
+    },
+    {
+      "id": "passive",
+      "file": "passive.mp3",
+      "textHash": "c7b7e280368e96db",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 15.8,
+      "generatedAt": "2026-12-25T12:12:39.835Z"
+    },
+    {
+      "id": "deep",
+      "file": "deep.mp3",
+      "textHash": "2148af3bac355af2",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 19.64,
+      "generatedAt": "2026-12-25T12:12:47.998Z"
+    },
+    {
+      "id": "recover",
+      "file": "recover.mp3",
+      "textHash": "e27deba430ceef91",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 11.73,
+      "generatedAt": "2026-12-25T12:12:54.013Z"
+    },
+    {
+      "id": "drain",
+      "file": "drain.mp3",
+      "textHash": "d674a24d556fa44f",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 13.71,
+      "generatedAt": "2026-12-25T12:12:59.859Z"
+    },
+    {
+      "id": "recap",
+      "file": "recap.mp3",
+      "textHash": "fef451b2fd7bba58",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 9.25,
+      "generatedAt": "2026-12-25T12:13:03.701Z"
+    }
+  ]
+}

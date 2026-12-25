@@ -1,0 +1,374 @@
+import { DetectionLab, DrainFlowDiagram, DrainLab, HealthFlowDiagram } from './diagrams';
+import { checkerCode, checkerInput, checkerOutput, checkerPython, detectCode, detectInput, detectOutput, detectPython, gracefulCode, gracefulInput, gracefulOutput, gracefulPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ বারবার একটা দেয়ালে ধাক্কা লেগেছিল: load balancer জানে না কোন server ভাঙা। Least connections দ্রুত 500 দেওয়া server-কেই বেশি request দেয়, round robin প্রতি তিনটার একটা সেখানে পাঠায় (<LessonLink id="m04-l03-lb-algorithms" section="7. Least connections-এর তিনটা ফাঁদ" />)।
+
+Single point of failure lesson-এ বলা হয়েছিল, copy থাকলেই হয় না: কাউকে টের পেতে হয় একটা copy মরেছে, তারপর কাজ সরাতে হয় (<LessonLink id="m01-l13-single-point-of-failure" section="7. Failover-এর সময়" />)। এবার সেই "টের পাওয়া" আর "সরানো"-র ভেতরে ঢুকি।
+
+দোকানে তিনটা app server, প্রতিটা 100 request/s পায়। এক রাতে তিনটা ঘটনা:
+
+- app-1-এর process memory শেষ হয়ে crash করল।
+- app-2-এর event loop একটা বড় JSON parse করতে গিয়ে 40 সেকেন্ড আটকে থাকল।
+- app-3-এর database password বদলানো হয়েছে, কিন্তু config-এ পুরোনোটা; প্রতিটা request 2 ms-এ 500 দেয়।
+
+প্রশ্ন: **Load balancer কীভাবে, কত দ্রুত বুঝবে কোন server কাজ করছে না, ভুল করে সুস্থ server বাদ দেবে না, আর server সরানোর সময় চলমান request-গুলোর কী হবে?**
+
+## এক লাইনে উত্তর
+
+Load balancer নিয়মিত প্রতিটা server-কে একটা ছোট প্রশ্ন করে (active health check), আর আসল request-এর ফলও দেখে (passive check)। পরপর কয়েকবার ব্যর্থ হলে server বাদ, পরপর কয়েকবার সফল হলে ফেরত; এভাবে traffic সুস্থদের দিকে সরানোই <Term name="Failover">একটা machine বন্ধ হলে তার কাজ আরেকটা machine-এ চলে যাওয়া।</Term>। আর ইচ্ছা করে server সরানোর সময় আগে নতুন request বন্ধ, চলমানগুলো শেষ, তারপর process বন্ধ।
+
+## সহজ উদাহরণ
+
+হাসপাতালে নার্স প্রতি ঘণ্টায় প্রতিটা রোগীর pulse আর চাপ মাপেন। একবার একটু বেশি এলেই ডাক্তার ডাকেন না, পরের বার আবার মাপেন। আর মাপার ফাঁকে রোগী নিজে কষ্টের কথা বললে সাথে সাথে ব্যবস্থা নেন।
+
+নিয়মিত মাপা হলো active check, রোগীর বলা হলো passive check, আর "একবারেই না, পরপর কয়েকবার" হলো ভুল সংকেত এড়ানোর উপায়।
+
+উদাহরণ কোথায় মেলে না: pulse ঠিক থাকলেও রোগী কাজ করতে পারবেন কি না, তা বোঝা যায় না। Server-এর বেলায়ও "process বেঁচে আছে" আর "request সামলাতে পারছে" এক কথা না (অংশ 5)। আর হাসপাতালে একজন রোগী অসুস্থ হলে বাকিদের কাজ বাড়ে না; server-এর বেলায় বাড়ে (অংশ 7)।
+
+## ধাপে ধাপে
+
+### 1. Server কত রকমে "মরে"
+
+তিনটা ঘটনা load balancer-এর চোখে তিন রকম দেখায়:
+
+| কী হলো | TCP connect করলে | HTTP request পাঠালে | টের পাওয়া |
+|---|---|---|---|
+| Process crash | সাথে সাথে refused | পৌঁছায়ই না | সবচেয়ে সরল |
+| Event loop আটকে আছে | সফল (operating system connection নেয়) | উত্তর আসে না, timeout পর্যন্ত অপেক্ষা | ধীর, timeout লাগে |
+| দ্রুত 500 (database password ভুল) | সফল | সাথে সাথে 500 | HTTP-র status দেখলে |
+| শুধু ধীর (disk ভরা, CPU চাপ) | সফল | উত্তর আসে, তবে দেরিতে | সবচেয়ে কঠিন |
+
+খেয়াল করো, দ্বিতীয় আর তৃতীয় সারিতে TCP connect সফল। Port খোলা থাকলে connection নেয় operating system-এর kernel, Node.js-এর event loop না। তাই "port খোলা আছে কি" দেখা যথেষ্ট না।
+
+### 2. Active health check
+
+<Term name="Active Health Check">Load balancer নিজে থেকে নির্দিষ্ট সময় পরপর প্রতিটা server-এ একটা ছোট request পাঠিয়ে উত্তর দেখে, আর তা দিয়ে server-কে pool-এ রাখে বা বাদ দেয়।</Term> দুই রকম:
+
+- **TCP check:** connection খোলা গেলেই পাস। L4 load balancer এটা পারে, আর HTTP না এমন সেবায় (database, Redis) এটাই চলে।
+- **HTTP check:** `GET /health` পাঠায়, নির্দিষ্ট সময়ের মধ্যে 200 এলে পাস। Event loop আটকে থাকলে বা 500 এলে ব্যর্থ।
+
+প্রতিটা check-এর চারটা setting:
+
+| Setting | মানে |
+|---|---|
+| Interval | কত সেকেন্ড পরপর check |
+| Timeout | উত্তরের জন্য কতক্ষণ অপেক্ষা, তারপর ব্যর্থ |
+| Unhealthy threshold (fall) | পরপর কতবার ব্যর্থ হলে বাদ |
+| Healthy threshold (rise) | বাদ পড়া server পরপর কতবার সফল হলে ফেরত |
+
+কয়েকটা প্রচলিত default, তুলনার জন্য:
+
+| কোথায় | Interval | Timeout | বাদ দিতে | ফেরাতে |
+|---|---|---|---|---|
+| AWS Application Load Balancer | 30 s | 5 s | 2 | 5 |
+| Kubernetes readiness probe | 10 s | 1 s | 3 | 1 |
+| HAProxy (`check`) | 2 s | (interval) | 3 | 2 |
+
+Nginx-এর open-source version নিজে active check পাঠায় না; সেটা তার paid version-এ। Open-source Nginx আসল traffic দেখে বাদ দেয় (অংশ 4)।
+
+বাদ পড়া server-কেও load balancer check করতে থাকে। তাই সে সেরে উঠলে নিজে থেকেই ফেরে; কাউকে হাতে কিছু করতে হয় না। Code sample 1-এ ঠিক এটা: app-2-এর database ফেরার পর দুটো সফল check, তারপর pool-এ।
+
+<HealthFlowDiagram />
+
+### 3. টের পেতে কত সময়, আর flapping
+
+Server দুই check-এর মাঝে যেকোনো সময় মরতে পারে। Interval 10 s আর fall 3 হলে:
+
+- ঠিক একটা check-এর আগে মরলে: সেই check, তারপর আরও দুটো। 2 × 10 = 20 s।
+- ঠিক একটা check-এর পরে মরলে: 3 × 10 = 30 s।
+- আটকে থাকা server হলে শেষ check-এর timeout-ও যোগ হয়।
+
+এই পুরো সময় তার ভাগের request মরা server-এ যায়। পুরো হিসাব হিসাব 1-এ।
+
+তাহলে interval 1 s আর fall 1 করলেই তো হয়? দুটো দাম:
+
+**Flapping।** একটা সুস্থ server-ও মাঝে মাঝে কয়েক সেকেন্ড থমকে যায়: বড় garbage collection, একটা ভারী request, network-এর এক মুহূর্তের হেঁচকি। Fall 1 হলে সে বাদ পড়ে, পরের check-এ ফেরে, আবার বাদ। এভাবে বারবার বাদ পড়া আর ফেরাই <Term name="Flapping">একটা server বারবার অল্প সময়ের ব্যবধানে pool থেকে বাদ পড়া আর ফেরা, সাধারণত check-এর setting খুব স্পর্শকাতর হলে।</Term>। প্রতিবার বাকিদের ওপর চাপ বাড়ে, cache ঠান্ডা হয়, log ভরে যায়। প্রতিকার: fall × interval যেন একটা স্বাভাবিক থমকে যাওয়ার চেয়ে লম্বা হয়, আর rise অন্তত 2, যাতে আধা-সেরে ওঠা server না ফেরে।
+
+**Check-এর খরচ।** Managed load balancer আসলে অনেকগুলো node, আর প্রত্যেকে আলাদা check পাঠায়। ধরো 6টা node (অনুমান), interval 5 s: প্রতিটা server প্রতি সেকেন্ডে 6 ÷ 5 = 1.2টা check পায়। হালকা check-এ এটা কিছুই না। কিন্তু প্রতিটা check database-এ query চালালে, 50টা server-এ 50 × 1.2 = 60টা query/s শুধু "সব ঠিক আছে তো?" জিজ্ঞেস করতে।
+
+### 4. Passive check আর retry
+
+Active check-এর মাঝের ফাঁক ঢাকে <Term name="Passive Health Check">আলাদা check না পাঠিয়ে আসল request-এর ফল দেখা: একটা server-এ পরপর কয়েকটা request ব্যর্থ বা timeout হলে তাকে কিছুক্ষণের জন্য বাদ দেওয়া।</Term>। Envoy-তে এর নাম outlier detection: default-এ পরপর 5টা 5xx হলে 30 সেকেন্ডের জন্য বাদ। Open-source Nginx-এ `max_fails` আর `fail_timeout` (default: একবার ব্যর্থ হলে 10 সেকেন্ড)।
+
+গতির পার্থক্য বিশাল। 100 request/s পাওয়া server-এ পরপর 5টা ব্যর্থ হতে লাগে 5 ÷ 100 = 0.05 s। Active check-এ 20-30 s। আগের lesson-এর ফাঁদ, দ্রুত 500 দেওয়া server-এ least connections-এর ঢল, এভাবেই সারে।
+
+দুর্বলতা দুটো:
+
+- **আটকে থাকা server-এ ধীর।** ব্যর্থতা বোঝা যায় শুধু request-এর timeout শেষ হলে। Timeout 10 s হলে সেই 10 s-এ যত request গেছে, সবাই আটকে থাকে।
+- **Traffic না থাকলে কিছুই জানে না।** তাই বাদ পড়া server ফিরল কি না, বা রাতে চুপচাপ থাকা server ঠিক আছে কি না, তা active check-ই বলে।
+
+সাথে **retry:** L7 load balancer একটা ব্যর্থ request আরেকটা server-এ আবার পাঠাতে পারে। Connection refused হলে সবসময় নিরাপদ, কারণ request server-এ পৌঁছায়ইনি। কিন্তু 500 বা timeout হলে server হয়তো কাজটা অর্ধেক করে ফেলেছে; তখন আবার পাঠানো নিরাপদ শুধু idempotent request-এ (<LessonLink id="m03-l08-idempotency" />)। এজন্য load balancer সাধারণত GET-এর মতো request-ই আবার পাঠায়।
+
+তাই সাধারণ নিয়ম: **দুটোই।** Passive দ্রুত সরায়, active ফেরায় আর চুপচাপ মরাদের ধরে, retry ফাঁকের মধ্যে পড়া request বাঁচায়।
+
+### 5. /health-এ কী থাকবে
+
+সবচেয়ে বেশি ভুল হয় এখানে। দুটো আলাদা প্রশ্ন আছে, আর Kubernetes এদের আলাদা নাম দিয়েছে:
+
+- <Term name="Liveness Probe">Process কি এমনভাবে আটকে গেছে যে restart ছাড়া সারবে না? ব্যর্থ হলে container restart হয়।</Term> উত্তর দেয় খুব সরল একটা endpoint: event loop চললেই 200।
+- <Term name="Readiness Probe">এই instance কি এখন request নিতে তৈরি? ব্যর্থ হলে process চলতে থাকে, শুধু load balancer তাকে traffic পাঠানো বন্ধ করে।</Term> চালুর সময় (cache গরম হচ্ছে) আর বন্ধের সময় (drain চলছে) এটা 503 দেয়।
+
+Load balancer-এর health check আসলে readiness প্রশ্ন। এখন, তাতে database দেখা উচিত কি?
+
+লোভ হয়: "Database ছাড়া তো কাজই করতে পারব না, তাহলে check-এ database-ও দেখি" (deep check)। ফাঁদটা হলো, database সবার ভাগের। Database 10 সেকেন্ডের জন্য ধীর হলে **তিনটা server-এর check একসাথে ব্যর্থ**, load balancer সবাইকে বাদ দেয়, আর একটা ছোট ধীরতা পুরো দোকান বন্ধ করে দেয়। এটা একটা <Term name="Cascading Failure">একটা অংশের ছোট fault অন্য অংশে fault ঘটায়, সেটা আরেকটায়, এভাবে ছড়িয়ে পুরো system বসে যায়।</Term>।
+
+নিয়ম:
+
+1. **Readiness-এ শুধু এই instance-এর নিজের অবস্থা:** event loop সাড়া দিচ্ছে, চালু হওয়া শেষ, বন্ধ হচ্ছে না, নিজের connection pool আটকে নেই।
+2. **ভাগের dependency (database, payment gateway) check-এ না।** তাদের সমস্যা সামলাও timeout, circuit breaker আর কম সুবিধায় চালু থাকা দিয়ে (<LessonLink id="m12-l03-circuit-breaker" />), আর জানাও monitoring দিয়ে।
+3. **হালকা আর দ্রুত:** কোনো login নেই, ভারী middleware নেই, cache করা না। Event loop আটকে থাকলে এটাও আটকাবে, আর সেটাই চাই।
+
+শেষ নিরাপত্তা জাল: <Term name="Fail Open">সব server-কে অসুস্থ দেখালে load balancer কাউকে বাদ না দিয়ে সবার মধ্যেই traffic পাঠায়, এই ভেবে যে সম্ভবত check-টাই ভুল।</Term> AWS ALB এটা করে: target group-এর সবাই অসুস্থ হলে সবাইকেই request পাঠায়। Envoy-তে একই ধারণার নাম panic threshold।
+
+### 6. চলমান request-এর কী হয়
+
+**হঠাৎ মৃত্যু:** server crash করলে তার ভেতরে চলমান request হারায়। Client error পায়; নিরাপদ হলে আবার চেষ্টা করে।
+
+**ইচ্ছা করে সরানো** (deploy, scale in, machine বদল): এখানে কিছুই হারানোর দরকার নেই। Load balancer-এর <Term name="Connection Draining">একটা server-কে pool থেকে সরানোর সময় তাকে আর নতুন request না দিয়ে, চলমান request-গুলো শেষ হওয়ার জন্য একটা সর্বোচ্চ সময় পর্যন্ত অপেক্ষা করা।</Term> AWS-এ এর নাম deregistration delay, default 300 s। এর মধ্যে চলমান request শেষ হলে আগেই ছাড়ে; না হলে সময় শেষে কেটে দেয়।
+
+কত লম্বা রাখবে? যত লম্বা, তত কম কাটে, কিন্তু তত ধীর deploy। আর 10 মিনিটের একটা export থাকলে কোনো যুক্তিসঙ্গত সময়েই সে বাঁচে না। তার আসল জায়গা background job, HTTP request না (<LessonLink id="m07-l02-background-jobs-bullmq" />)। হিসাব 3 আর নিচের lab-এ দেখো।
+
+<DrainFlowDiagram />
+
+<DrainLab />
+
+### 7. Server-এর দিক: graceful shutdown
+
+Load balancer drain করলেও server যদি SIGTERM পেয়েই বন্ধ হয়, চলমান কাজ কাটে। <Term name="SIGTERM">Operating system-এর একটা signal, যা একটা process-কে বলে "ভদ্রভাবে বন্ধ হও"; process চাইলে কাজ গুছিয়ে নিতে পারে। এরপরও না থামলে সাধারণত SIGKILL দিয়ে জোর করে থামানো হয়।</Term> Kubernetes, systemd, PM2, Docker সবাই বন্ধ করার আগে এটাই পাঠায়; Kubernetes default-এ 30 সেকেন্ড অপেক্ষা করে, তারপর SIGKILL।
+
+<Term name="Graceful Shutdown">বন্ধের সংকেত পেয়ে process নতুন কাজ নেওয়া বন্ধ করে, চলমান কাজ শেষ করে, connection গুছিয়ে বন্ধ করে, তারপর নিজে বের হয়।</Term> ক্রমটা গুরুত্বপূর্ণ:
+
+1. **Readiness বন্ধ:** `/health` এখন 503।
+2. **অপেক্ষা,** যতক্ষণ না load balancer টের পায় (প্রায় fall × interval)। এর আগে নতুন connection বন্ধ করলে load balancer যে request এখনো পাঠাচ্ছে, সেগুলো refused হয়।
+3. **নতুন connection নেওয়া বন্ধ:** Node.js-এ `server.close()`। অলস keep-alive connection-গুলোও বন্ধ (`server.closeIdleConnections()`)।
+4. **চলমান request শেষ হতে দাও,** একটা নিজের সীমা পর্যন্ত, যা deploy tool-এর সময়সীমার চেয়ে কম।
+5. **Database pool, queue connection বন্ধ করে exit।**
+
+Code sample 2-এ এই পুরো ক্রম চলে: SIGTERM-এর পর check 503 পায়, কিন্তু আগে থেকে চলা export ঠিকই 200 দিয়ে শেষ হয়।
+
+### 8. বাদ দেওয়ার পরে: বাকিদের কি জায়গা আছে?
+
+Health check traffic সরায়, capacity বানায় না (<LessonLink id="m04-l01-why-load-balancer" section="8. ভাগ মানে বাড়তি ক্ষমতা না: headroom" />)। একটা বাদ পড়লে তার ভাগ বাকিদের ঘাড়ে। তাদের যদি খালি জায়গা না থাকে, তারা ধীর হয়, তাদের check-ও timeout হতে শুরু করে, load balancer তাদেরও বাদ দেয়, আর শেষজন একা পুরো traffic-এ ডোবে। হিসাব 2-এ সংখ্যা দিয়ে।
+
+প্রতিকার: N+1 capacity, একসাথে কতগুলো server বাদ দেওয়া যাবে তার সীমা (Envoy-তে default-এ pool-এর 10%), fail open, আর server ভরে গেলে কিছু request দ্রুত ফিরিয়ে দেওয়া (<LessonLink id="m09-l10-load-shedding-spikes" />)।
+
+<DetectionLab />
+
+### 9. Load balancer নিজে মরলে
+
+এতক্ষণ load balancer server-দের দেখছিল। তাকে দেখবে কে?
+
+**নিজের data center বা VPS-এ:** দুটো load balancer, একটা চালু (active), একটা অপেক্ষায় (standby)। দুজন প্রতি সেকেন্ডে একে অপরকে heartbeat পাঠায়, সাধারণত VRRP protocol দিয়ে (Linux-এ keepalived)। Customer যে IP-তে আসে, সেটা কোনো একটা machine-এর স্থায়ী IP না, একটা <Term name="Floating IP">একটা IP address যা কোনো নির্দিষ্ট machine-এর না; failover-এর সময় এক machine থেকে আরেক machine-এ সরানো যায়, ফলে client-কে কিছু বদলাতে হয় না।</Term>। Standby কয়েক সেকেন্ড heartbeat না পেলে IP নিজের নামে নেয় আর network-কে জানিয়ে দেয়।
+
+বিপদ: দুজনের মাঝের network ভাঙল, কিন্তু দুজনই বেঁচে। দুজনই ভাবে অন্যজন মৃত, দুজনই IP দাবি করে। একে বলে <Term name="Split Brain">দুটো node একে অপরকে মৃত ভেবে দুজনই নিজেকে প্রধান ঘোষণা করে, ফলে একই কাজ বা একই ঠিকানা দুজনের কাছে থাকে।</Term>। VRRP-তে priority দিয়ে, আর বড় system-এ majority ভোট দিয়ে এটা ঠেকানো হয়; গভীর আলোচনা <LessonLink id="m10-l04-process-pauses-majority" />-এ।
+
+**Cloud-এ:** managed load balancer একটা machine না, অনেক machine আর availability zone জুড়ে চলা সেবা; এই জোড়া-বদল provider করে।
+
+**পুরো region গেলে:** DNS-এর health check একটা region-এর load balancer অসুস্থ দেখলে অন্য region-এর IP দিতে শুরু করে। তবে resolver-এর cache-এর কারণে কয়েক মিনিট লাগে (<LessonLink id="m04-l01-why-load-balancer" />-এর DNS-এর সমস্যা)। পুরোটা <LessonLink id="m12-l05-redundancy-failover" />-এ।
+
+## Video: health check আর failover
+
+<LessonVideo title="Video: মরা server কীভাবে টের পায় আর সরে" />
+
+## নিজে চালিয়ে দেখো
+
+উপরে দুটো diagram আর দুটো lab।
+
+1. Detection lab-এ crash, HTTP check, 10 s, 3 বার: কত s-এ টের পায়, কত request ব্যর্থ? Interval 30, বাদ 2, ফেরা 5 (cloud-এর default) করলে?
+2. "Event loop আটকে গেছে" বাছো। Check TCP করলে কী হয়? HTTP করলে?
+3. "Database password ভুল" বেছে passive check চালু করো: ব্যর্থ request কত নামল? Retry চালু করলে?
+4. "মাঝে মাঝে থমকে যায়", interval 2: ব্যর্থ 1, 2, 3 করে ভুল বাদ গুনে দেখো।
+5. Drain lab-এ drain 300 s করো: deploy কত মিনিট? Export queue-এ সরালে কী বদলায়?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: টের পাওয়ার সময় আর তার দাম।** তিনটা server, মোট 300 request/s, প্রতিটায় 100। app-3 crash করল। Check প্রতি 10 s, fall 3।
+
+<Calc
+  title="Interval 10 s, পরপর 3 বার"
+  steps={[
+    { label: 'সবচেয়ে কম (check-এর ঠিক আগে মরলে)', expression: '(3 − 1) × 10', result: '20 s' },
+    { label: 'সবচেয়ে বেশি (check-এর ঠিক পরে মরলে)', expression: '3 × 10', result: '30 s' },
+    { label: 'গড়', expression: '(20 + 30) ÷ 2', result: '25 s' },
+    { label: 'গড়ে ব্যর্থ request', expression: '100 × 25', result: '2,500' },
+    { label: 'Lab-এর ঘটনা: crash 20 s-এ, check 23, 33, 43 s-এ', expression: '43 − 20', result: '23 s' },
+    { label: 'Lab-এ ব্যর্থ', expression: '100 × 23', result: '2,300' },
+    { label: 'Cloud-এর default (30 s, 2 বার), গড়', expression: '(30 + 60) ÷ 2', result: '45 s → 4,500' },
+    { label: 'Passive: পরপর 5টা ব্যর্থ', expression: '5 ÷ 100', result: '0.05 s' },
+  ]}
+/>
+
+Cloud-এর default-এ মরা server 45 s গড়ে traffic পায়। তাই হয় interval আর threshold কমাও (flapping-এর দিকে নজর রেখে), নয় passive check আর retry যোগ করো। Code sample 3 একই হিসাব কয়েকটা default-এ চালায়।
+
+**হিসাব 2: বাদ দেওয়ার পরে বাকিরা টিকবে কি না।** প্রতিটা server সর্বোচ্চ 140 request/s সামলায় (অনুমান; নিজের load test থেকে বের করতে হয়)। মোট traffic 300।
+
+<Calc
+  title="তিনটা বনাম চারটা server, একটা বাদ"
+  steps={[
+    { label: '3টা server, সবাই সুস্থ', expression: '300 ÷ 3 = 100; 100 ÷ 140', result: '≈ 71% ব্যস্ত' },
+    { label: '3টা, একটা বাদ', expression: '300 ÷ 2 = 150; 150 ÷ 140', result: '≈ 107%: ডোবে' },
+    { label: '4টা server, সবাই সুস্থ', expression: '300 ÷ 4 = 75; 75 ÷ 140', result: '≈ 54% ব্যস্ত' },
+    { label: '4টা, একটা বাদ', expression: '300 ÷ 3 = 100; 100 ÷ 140', result: '≈ 71%: টিকে যায়' },
+  ]}
+/>
+
+তিনটা server-এ health check ঠিকঠাক কাজ করেও দোকান বাঁচায় না: একটা বাদ পড়লেই বাকিরা 107%-এ, তাদের check timeout হয়, তারাও বাদ। চতুর্থ server-টাই আসল failover।
+
+**হিসাব 3: Drain-এ কত সময় দেবে।** প্রতি server-এ 100 request/s: 85% সাধারণ API (0.05 s), 10% checkout (3 s), 4% ছবি upload (30 s), 1% order export (600 s)। একটা request গড়ে যতক্ষণ চলে, সেই অনুপাতে চলমান থাকে (Little's law, আগের lesson)।
+
+<Calc
+  title="Deploy-এর মুহূর্তে চলমান আর কাটা request"
+  steps={[
+    { label: 'চলমান: সাধারণ API', expression: '100 × 0.85 × 0.05', result: '4.25' },
+    { label: 'চলমান: checkout', expression: '100 × 0.10 × 3', result: '30' },
+    { label: 'চলমান: upload', expression: '100 × 0.04 × 30', result: '120' },
+    { label: 'চলমান: export', expression: '100 × 0.01 × 600', result: '600' },
+    { label: 'মোট চলমান', expression: '4.25 + 30 + 120 + 600', result: '754.25' },
+    { label: 'Drain 30 s: শুধু export কাটে', expression: '100 × 0.01 × (600 − 30)', result: '570' },
+    { label: 'Export queue-এ সরালে, drain 30 s', expression: 'বাকি সবচেয়ে লম্বা 30 s', result: '0 কাটে' },
+    { label: '10টা server, drain 30 s + চালু 20 s', expression: '10 × 50 s', result: '500 s ≈ 8.3 মিনিট' },
+    { label: 'Export রেখে drain 300 s', expression: '10 × (300 + 20) s', result: '3,200 s ≈ 53 মিনিট' },
+  ]}
+/>
+
+শেষ লাইন: export-কে বাঁচাতে drain 300 s করলে 10টা server-এর deploy প্রায় এক ঘণ্টা, আর তবু 300টা export কাটে (lab-এ দেখো)। সমাধান drain বাড়ানো না, লম্বা কাজ HTTP request থেকে বের করা।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. একটা active health checker: fall 2, rise 2"
+  code={checkerCode}
+  input={checkerInput}
+  output={checkerOutput}
+  python={checkerPython}
+>
+
+- **Round 1:** app-2 500, app-3 timeout, app-4 refused: তিন রকম মৃত্যু, অংশ 1-এর টেবিলের মতো। কেউ এখনো বাদ না (1/2)।
+- **Round 2:** তিনজনই দ্বিতীয়বার ব্যর্থ, বাদ। Pool-এ শুধু app-1।
+- **Round 3 আর 4:** app-2-এর database ফিরেছে। একবার সফল হলেই ফেরে না; দুবার সফলের পর pool-এ।
+- আটকে থাকা app-3-এর জন্য প্রতিটা round timeout-এর পুরো 3 s অপেক্ষা করে।
+
+কোথায় লাগে: নিজের ছোট load balancer বা service discovery লিখলে, বা কোনো worker pool-এ কোন worker বেঁচে আছে দেখতে। বেশিরভাগ ক্ষেত্রে এটা load balancer-এর config-এ কয়েকটা লাইন।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Graceful shutdown: SIGTERM থেকে exit"
+  code={gracefulCode}
+  input={gracefulInput}
+  output={gracefulOutput}
+  python={gracefulPython}
+>
+
+- **SIGTERM-এর আগে** check 200, **পরে** 503: load balancer নতুন request পাঠানো বন্ধ করবে।
+- **অপেক্ষার পর** নতুন connection নেওয়া বন্ধ।
+- আগে থেকে চলা `/export` শেষ হয়ে **200** দিল, তারপর process বের হলো। কিছুই কাটেনি।
+
+কোথায় লাগে: প্রতিটা production Node.js বা Python server-এ, যা Kubernetes, ECS, PM2 বা systemd-এর অধীনে চলে আর deploy-এর সময় বদলায়।
+
+</CodeSample>
+
+<CodeSample
+  title="3. কয়েকটা default-এ টের পেতে কত সময়"
+  code={detectCode}
+  input={detectInput}
+  output={detectOutput}
+  python={detectPython}
+>
+
+- **AWS ALB default:** crash-এ 30-60 s, গড়ে প্রায় 4,500 ব্যর্থ request।
+- **HAProxy default:** 4-6 s; অনেক দ্রুত, কারণ interval 2 s।
+- **আটকে থাকা server:** প্রতিটা সারিতে timeout যোগ হয়।
+- **Passive:** 50 ms, যদি ব্যর্থতা সাথে সাথে আসে।
+
+কোথায় লাগে: নিজের setting বাছার আগে, "একটা server মরলে কতজন customer error দেখবে" প্রশ্নের উত্তর সংখ্যায় দিতে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কীভাবে টের পাবে আর সরাবে"
+  rows={[
+    {
+      option: 'Active TCP check',
+      benefits: 'খুব হালকা; যেকোনো protocol; L4-এ চলে।',
+      costs: 'আটকে থাকা process আর দ্রুত 500 ধরে না।',
+      chooseWhen: 'Database, Redis, HTTP না এমন সেবা।',
+    },
+    {
+      option: 'Active HTTP check (shallow)',
+      benefits: 'আটকে থাকা event loop আর ভুল status ধরে; চুপচাপ থাকা server-ও দেখে; ফেরত আনে।',
+      costs: 'Interval × threshold সময়ের ফাঁক; ছোট setting-এ flapping।',
+      chooseWhen: 'প্রায় সব web আর API server।',
+    },
+    {
+      option: 'Deep check (ভাগের dependency সহ)',
+      benefits: 'Database ছাড়া অকেজো server-কে বাদ দেয়।',
+      costs: 'ভাগের dependency ধীর হলে সবাই একসাথে বাদ; check-এর খরচ।',
+      chooseWhen: 'শুধু যে dependency একটা instance একা হারাতে পারে; ভাগেরগুলো monitoring-এ।',
+    },
+    {
+      option: 'Passive check',
+      benefits: 'মিলিসেকেন্ডে দ্রুত ব্যর্থতা ধরে; কোনো বাড়তি request নেই।',
+      costs: 'আটকে থাকা server-এ timeout পর্যন্ত; traffic না থাকলে অন্ধ; ফেরাতে active লাগে।',
+      chooseWhen: 'Active check-এর সাথে, বিশেষ করে least connections হলে।',
+    },
+    {
+      option: 'Drain + graceful shutdown',
+      benefits: 'Deploy আর scale in-এ কোনো request কাটে না।',
+      costs: 'Deploy ধীর হয়; লম্বা request থাকলে অনেক ধীর।',
+      chooseWhen: 'সবসময়; লম্বা কাজ background job-এ সরিয়ে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cloud load balancer:** target group-এর health check path, interval, threshold; deregistration delay; সব অসুস্থ হলে fail open।
+- **Kubernetes:** liveness, readiness আর startup probe; pod বন্ধের সময় SIGTERM, তারপর grace period, তারপর SIGKILL। অনেকে `preStop`-এ কয়েক সেকেন্ড অপেক্ষা রাখে, কারণ endpoint থেকে pod সরানোর খবর সবার কাছে পৌঁছাতে সময় লাগে।
+- **Envoy আর service mesh:** active check, outlier detection, panic threshold।
+- **Database cluster:** primary মরলে replica-কে primary বানানো আরও জটিল failover, কারণ data হারানোর প্রশ্ন আছে: <LessonLink id="m05-l19-leader-follower-replication" />।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, দুটো জিনিস প্রথম দিন থেকেই: একটা হালকা `/health` (event loop চললে 200, বন্ধ হওয়ার সময় 503), আর SIGTERM-এ graceful shutdown। একটাই server হলেও deploy-এর সময় এটা কাটা request বাঁচায়। Load balancer আসার দিন শুধু তার config-এ path বসালেই হয়।
+
+## সাধারণ ভুল
+
+1. **শুধু TCP check দিয়ে web server দেখা।** আটকে থাকা আর 500 দেওয়া server পাস করে যায়।
+2. **Health check-এ database, Redis, payment gateway দেখা।** একটা ভাগের ধীরতায় সব server একসাথে বাদ।
+3. **Fall 1, interval 1 s।** সুস্থ server-এর flapping।
+4. **Liveness-এ ভারী check।** Database ধীর হলে সব container restart, cold start-এ আরও চাপ।
+5. **SIGTERM পেয়ে সাথে সাথে `process.exit()`।** চলমান checkout কাটে; আর load balancer টের পাওয়ার আগ পর্যন্ত নতুন request refused।
+6. **N+1 ছাড়া failover-এ ভরসা।** একটা বাদ পড়লেই বাকিরা ডোবে।
+7. **Failover কখনো পরীক্ষা না করা।** ইচ্ছা করে একটা server বন্ধ করে দেখো, ব্যর্থ request কত হয়।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Server তিন রকমে মরে: crash (refused), আটকে থাকা (উত্তর নেই), দ্রুত 500। TCP check শুধু প্রথমটা ধরে; HTTP check তিনটাই।',
+    'Active check: interval, timeout, পরপর কতবার ব্যর্থ হলে বাদ, কতবার সফল হলে ফেরত। টের পেতে প্রায় fall × interval; 10 s × 3 মানে 20-30 s।',
+    'ছোট setting দ্রুত কিন্তু flapping আনে; fall × interval একটা স্বাভাবিক থমকে যাওয়ার চেয়ে লম্বা রাখো। ফাঁক ঢাকে passive check (মিলিসেকেন্ডে) আর idempotent request-এর retry।',
+    'Readiness-এ শুধু instance-এর নিজের অবস্থা; ভাগের database check-এ রাখলে একটা ধীরতায় সবাই বাদ। Fail open শেষ জাল।',
+    'ইচ্ছা করে সরানোর সময়: readiness বন্ধ, load balancer-এর টের পাওয়ার অপেক্ষা, নতুন connection বন্ধ, চলমান কাজ শেষ, তারপর exit। লম্বা কাজ background job-এ।',
+    'Health check capacity বানায় না: N+1 না থাকলে একটা বাদ পড়লে বাকিরা ডোবে। Load balancer নিজেও জোড়ায়, floating IP দিয়ে, বা managed।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন load balancer মরা server চেনে, সরায়, ফেরায়, আর deploy-এ কোনো request কাটে না। কিন্তু একটা প্রশ্ন বাকি। Server বাদ পড়ার পর সেই server-এ যে user-রা ছিল, তাদের পরের request অন্য server-এ যায়।
+
+App পুরোপুরি stateless হলে কিছু হয় না। কিন্তু ধরো একটা পুরোনো অংশ cart server-এর memory-তে রাখে, বা একটা WebSocket connection একটা নির্দিষ্ট server-এ বাঁধা। তখন load balancer-কে বলতে হয় "এই user-কে সবসময় একই server-এ পাঠাও"। সেটা কীভাবে হয়, আর failover, deploy আর সমান ভাগের সাথে তার কী সংঘাত?
+
+পরের lesson: <LessonLink id="m04-l05-sticky-sessions" />।

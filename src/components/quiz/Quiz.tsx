@@ -54,7 +54,7 @@ export function QuizItem({ number, question, checked, onCheck }: QuizItemProps) 
   const done = checked !== undefined;
 
   return (
-    <fieldset className="rounded-lg border border-line bg-surface p-4">
+    <fieldset className="min-w-0 rounded-lg border border-line bg-surface p-4 [overflow-wrap:anywhere]">
       <legend className="sr-only">প্রশ্ন {number}</legend>
       <p className="font-semibold" id={`${groupId}-q`}>
         {number}. {question.question}

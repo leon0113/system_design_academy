@@ -1,0 +1,287 @@
+import { MigrationDiagram, ProtocolLab } from './diagrams';
+import { headersCode, headersInput, headersOutput, headersPython, streamsCode, streamsInput, streamsOutput, streamsPython, timingCode, timingInput, timingOutput, timingPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ HTTP/1.1-এর দুটো দুর্বলতা দেখলে।
+
+- একটা connection-এ এক সময়ে একটাই request। 60টা ছোট file, 6টা connection, RTT 70 ms: শুধু পালার অপেক্ষায় 700 ms।
+- প্রতিটা request-এ পুরো header আবার, cookie সহ। 60টা request-এ প্রায় 41 KB প্রায় একই লেখা।
+
+এর চারপাশ দিয়ে ঘুরতে developer-রা JavaScript bundle করেছে, ছবি জোড়া লাগিয়েছে, file আলাদা domain-এ ছড়িয়েছে। কিন্তু এগুলো জোড়াতালি।
+
+আর একটা সমস্যা কোনো HTTP কৌশল ঠিক করতে পারে না: TCP নিজেই ক্রম ভাঙে না, তাই একটা হারানো packet তার পেছনের সবকিছু আটকে রাখে। দুর্বল mobile network-এ, যেখানে তোমার বেশিরভাগ customer, এটা রোজকার ব্যাপার।
+
+প্রশ্ন: **একটা connection-এ অনেক request একসাথে কীভাবে চালানো যায়, আর TCP-র নিজের সীমা পেরোনো যায় কীভাবে?**
+
+## এক লাইনে উত্তর
+
+HTTP/2 একটা TCP connection-এ অনেক request আলাদা আলাদা stream হিসেবে একসাথে চালায় আর বারবার আসা header ছোট করে পাঠায়, কিন্তু TCP-র head-of-line blocking থেকে যায়। HTTP/3 TCP ছেড়ে QUIC-এর ওপর চলে: UDP-র ওপর বানানো একটা transport, যা প্রতিটা stream আলাদাভাবে নির্ভরযোগ্য রাখে, handshake-এ কম round trip নেয়, আর network বদলালেও connection টিকিয়ে রাখে। Method, status, header-এর মানে তিন version-এই একই।
+
+## সহজ উদাহরণ
+
+একটা সরু রাস্তায় দোকানের মাল আসছে।
+
+- **HTTP/1.1:** ছয়টা আলাদা ভ্যান। প্রতিটা ভ্যান একবারে একটা অর্ডার আনে, ফিরে গিয়ে পরেরটা।
+- **HTTP/2:** একটা বড় ট্রাক, অনেক অর্ডারের বাক্স একসাথে, প্রতিটা বাক্সে অর্ডার নম্বর লেখা। কিন্তু রাস্তা এক লেনের: সামনে একটা বাক্স পড়ে গেলে সেটা তুলে না আনা পর্যন্ত পেছনের সব বাক্স দাঁড়িয়ে থাকে, যদিও সেগুলো অন্য অর্ডারের।
+- **HTTP/3:** একই ট্রাক-ভর্তি বাক্স, কিন্তু প্রতিটা অর্ডারের নিজের লেন। একটা বাক্স পড়লে শুধু সেই অর্ডার দেরি করে।
+
+**এই তুলনা কোথায় মেলে না:** আসল packet রাস্তায় পড়ে থাকে না; হারিয়ে যায়, আর আবার পাঠাতে হয়। আর HTTP/3-এর "লেন" আসলে আলাদা রাস্তা না, একই UDP packet-এর ধারা; আলাদা হিসাব রাখা হয় শুধু প্রাপকের দিকে।
+
+## ধাপে ধাপে
+
+### 1. HTTP/2: লেখার বদলে binary frame
+
+HTTP/1.1-এ message ছিল লেখা, লাইনে লাইনে। HTTP/2-এ সবকিছু ছোট ছোট binary frame-এ ভাঙা হয়। প্রতিটা frame-এর 9 byte-এর একটা header-এ লেখা: কত বড়, কোন ধরনের (HEADERS, DATA, SETTINGS…), আর কোন stream-এর।
+
+<Term name="HTTP/2 Stream">এক connection-এর ভেতরে একটা request আর তার response-এর নিজস্ব পথ; প্রতিটার একটা নম্বর থাকে।</Term> Client-এর খোলা stream-এর নম্বর বিজোড়: 1, 3, 5…
+
+Request line আর status line আর আলাদা থাকে না; সেগুলোও header হয়ে যায়, সামনে কোলন দিয়ে: `:method`, `:path`, `:authority` (Host-এর বদলে), `:status`।
+
+মানে বদলায়নি: GET এখনো GET, 404 এখনো 404, Content-Type এখনো Content-Type। তাই তোমার Express বা FastAPI route-এ কিছু বদলাতে হয় না।
+
+### 2. Multiplexing: এক connection, অনেক stream একসাথে
+
+<Term name="Multiplexing">একটা connection-এর ভেতর দিয়ে অনেকগুলো আলাদা কথোপকথন একসাথে চালানো, প্রত্যেকটার টুকরা মিশিয়ে কিন্তু আলাদা চিহ্ন দিয়ে।</Term>
+
+Browser 30টা request একসাথে পাঠায়, প্রতিটা নিজের stream-এ। Server যে উত্তর আগে তৈরি, সেটার frame আগে পাঠায়; ধীর একটা database query বাকি 29টাকে আটকায় না। ওপাশ stream নম্বর দেখে frame-গুলো আলাদা করে জোড়া লাগায়।
+
+ফল:
+
+- একটা host-এ একটাই connection: একটা handshake, একটা slow start, যা তাড়াতাড়ি বড় হয়।
+- HTTP-র স্তরের head-of-line blocking নেই।
+- HTTP/1.1-এর জোড়াতালির অনেকটা দরকার নেই। বিশেষ করে domain sharding এখন ক্ষতিকর: আলাদা domain মানে আলাদা DNS, আলাদা handshake, আর multiplexing-এর সুবিধা হারানো।
+
+Browser প্রতিটা stream-এর গুরুত্বের ইঙ্গিতও দিতে পারে ("CSS আগে, ছবি পরে")। প্রথম দিকের জটিল priority-ব্যবস্থা প্রায় কেউ ঠিকমতো বানায়নি; এখন সরল একটা `Priority` header ব্যবহার হয়।
+
+একটা জিনিস চেষ্টা করে বাদ দেওয়া হয়েছে: **server push** (browser চাওয়ার আগেই server file পাঠিয়ে দেওয়া)। প্রায়ই browser-এর cache-এ আগে থেকে থাকা file আবার পাঠাত, তাই প্রধান browser-রা এটা বন্ধ করে দিয়েছে। এখন তার জায়গায় `103 Early Hints`: server আগেভাগে শুধু বলে দেয় "এই file-গুলো লাগবে", browser নিজে ঠিক করে আনবে কি না।
+
+### 3. HPACK: header-এর পুনরাবৃত্তি বাদ
+
+<Term name="HPACK">HTTP/2-এর header ছোট করার নিয়ম: দুই দিক আগে পাঠানো header-এর একটা table রাখে, পরের বার শুধু তার নম্বর পাঠানো হয়।</Term>
+
+- একটা স্থির table-এ প্রায় 60টা প্রচলিত header আগে থেকেই আছে (`:method: GET`, `accept-encoding: gzip, deflate`…)।
+- একটা চলমান table-এ এই connection-এ পাঠানো header ওঠে।
+- নতুন লেখা Huffman code দিয়ে কিছুটা ছোট করা হয়।
+
+তাই প্রথম request-এ cookie পুরোটা যায়, পরের প্রতিটায় শুধু একটা ছোট নম্বর। নিচের code-এ মেপে দেখবে: 417 byte থেকে 25।
+
+### 4. যা বাকি থাকল: TCP-র head-of-line blocking
+
+HTTP/2-এর সব stream একটা TCP connection-এ। TCP জানে না ভেতরে আলাদা stream আছে; সে শুধু byte-এর একটা ধারা দেখে, আর ক্রম ভাঙে না।
+
+তাই stream 7-এর একটা packet হারালে, stream 1, 3, 5-এর পৌঁছে যাওয়া packet-ও TCP-র buffer-এ আটকে থাকে, যতক্ষণ না হারানোটা আবার আসে। একটা loss, সবাই থামে।
+
+ভালো network-এ এটা প্রায় চোখে পড়ে না। কিন্তু 2-3% loss-এর mobile network-এ HTTP/2 কখনো কখনো HTTP/1.1-এর 6টা আলাদা connection-এর চেয়েও খারাপ করে: সেখানে একটা loss শুধু একটা connection থামাত। নিচের lab-এ নিজে দেখবে।
+
+এটা HTTP-র ভেতর থেকে ঠিক করা যায় না; transport বদলাতে হয়।
+
+### 5. HTTP/3 আর QUIC
+
+<Term name="QUIC">UDP-র ওপর বানানো একটা transport protocol: TCP-র মতো নির্ভরযোগ্য, কিন্তু প্রতিটা stream আলাদাভাবে; TLS 1.3 ভেতরেই জোড়া।</Term> HTTP/3 মানে HTTP-র একই মানে, QUIC-এর ওপর।
+
+QUIC চারটা জিনিস দেয়:
+
+1. **আলাদা stream, আলাদা loss।** হারানো data আবার পাঠানো আর ক্রম সাজানো হয় প্রতিটা stream-এর ভেতরে। Stream 7-এর loss শুধু stream 7-কে থামায়।
+2. **কম handshake।** TCP-তে আগে TCP handshake, তারপর TLS: দুই round trip। QUIC দুটো একসাথে করে: এক round trip। আগে connected থাকা client <Term name="0-RTT">আগের connection-এর সংরক্ষিত key দিয়ে handshake-এর সাথেই প্রথম request পাঠানো, কোনো অপেক্ষা ছাড়া; কিন্তু কেউ সেটা নকল করে আবার পাঠাতে পারে।</Term>-এ প্রথম request handshake-এর সাথেই পাঠাতে পারে। ঝুঁকি: কেউ সেই প্রথম packet ধরে আবার পাঠালে (replay) server বুঝতে পারে না। তাই 0-RTT শুধু GET-এর মতো নিরাপদ request-এ, কখনো order বা payment-এ না। TLS-এর বিস্তারিত পরের lesson-এ (<LessonLink id="m02-l06-tls-https" />)।
+3. **Network বদলেও connection টেকে।** নিচের diagram-এ দেখবে।
+4. **প্রায় সবকিছু encrypted।** TCP-র header পথের সবাই পড়তে পারে; QUIC-এর প্রায় পুরোটা encrypted। ফলে পথের পুরোনো device-রা QUIC-এর ভেতরে "সাহায্য" করতে গিয়ে কিছু ভাঙতে পারে না, আর QUIC নিজেকে বদলাতে পারে।
+
+**কেন UDP?** TCP OS-এর kernel-এ থাকে, আর পথের router, firewall, NAT সবাই TCP-র নির্দিষ্ট আচরণ ধরে নেয়। TCP বদলাতে পৃথিবীর সব machine আর device বদলাতে হতো। UDP শুধু port দেয়, প্রায় সব network তা পার হতে দেয়। QUIC তার ওপর নিজের সব নিয়ম browser আর server-এর program-এর ভেতরে বানায়, তাই দ্রুত বদলানো যায়। UDP-র কথা TCP lesson-এ দেখেছ (<LessonLink id="m02-l03-tcp-udp" />)।
+
+HTTP/3-এ header ছোট করে QPACK, HPACK-এর মতোই, কিন্তু এমনভাবে বানানো যাতে আলাদা stream-গুলো একে অপরের জন্য অপেক্ষা না করে।
+
+### 6. Connection migration
+
+TCP-তে connection মানে চারটা সংখ্যা: client-এর IP আর port, server-এর IP আর port (<LessonLink id="m02-l01-ip-ports-packets" section="4. Port: machine-এর ভেতরে কোন program" />)। Phone Wi-Fi থেকে mobile network-এ গেলে IP বদলায়, তাই connection মৃত। নতুন handshake, নতুন slow start, আর চলতি request আবার।
+
+QUIC-এ প্রতিটা packet-এ একটা connection ID থাকে। <Term name="Connection Migration">Client-এর IP বা port বদলালেও connection ID দেখে QUIC একই connection চালিয়ে যাওয়া, নতুন handshake ছাড়া।</Term> Server নতুন পথটা একবার যাচাই করে নেয়, যাতে কেউ মিথ্যা ঠিকানা দিয়ে traffic অন্য দিকে ঘোরাতে না পারে।
+
+### 7. Browser কীভাবে জানে কোন version
+
+- **HTTP/2:** browser-রা HTTP/2 শুধু HTTPS-এর ওপর চালায়। TLS handshake-এর সময় client বলে "আমি h2 আর http/1.1 বুঝি", server একটা বাছে। এই ব্যবস্থার নাম ALPN। আলাদা round trip লাগে না।
+- **HTTP/3:** প্রথমবার browser TCP-তে আসে। Server response-এ জানায় `Alt-Svc: h3=":443"; ma=86400` ("UDP 443-এ HTTP/3-ও আছে, 1 দিন মনে রেখো")। পরের connection থেকে browser QUIC চেষ্টা করে। DNS-এর HTTPS record দিয়েও আগেভাগে জানানো যায় (<LessonLink id="m02-l02-dns" />)।
+- **UDP আটকানো থাকলে:** কিছু অফিস বা পুরোনো network UDP 443 আটকায়। Browser তখন চুপচাপ TCP-তে ফিরে যায়। তাই HTTP/3 সবসময় HTTP/2 বা 1.1-এর পাশাপাশি চালু থাকে, বদলে না।
+
+### 8. তোমার app-এ এগুলো কে চালায়
+
+সাধারণত তোমার Node.js বা FastAPI app না। Browser-এর connection শেষ হয় সামনের server-এ: CDN, cloud load balancer, বা Nginx (<LessonLink id="m02-l08-nginx" />, <LessonLink id="m02-l09-cdn" />)। সেটা browser-এর সাথে HTTP/2 বা HTTP/3 বলে, আর পেছনের app-এর সাথে data center-এর ভেতরে HTTP/1.1 keep-alive।
+
+কেন এটা যথেষ্ট? Data center-এর ভেতরের পথ ছোট (RTT এক ms-এরও কম) আর প্রায় loss-হীন। HTTP/2 আর 3-এর সুবিধা সবচেয়ে বেশি দূরের, অনিশ্চিত পথে: customer-এর phone থেকে প্রথম server পর্যন্ত।
+
+ব্যতিক্রম: service-গুলোর নিজেদের মধ্যে gRPC HTTP/2-এর ওপর চলে, কারণ একটা connection-এ অনেক call একসাথে আর streaming দরকার হয় (<LessonLink id="m03-l03-rpc-grpc" />)।
+
+## নিজে চালিয়ে দেখো
+
+একই page তিন version-এ load করো। প্রথমে loss 0, তারপর loss বাড়িয়ে দেখো HTTP/2 আর HTTP/3-এর পার্থক্য কোথায় আসে।
+
+<ProtocolLab />
+
+এবার দেখো phone network বদলালে TCP আর QUIC-এর connection-এর কী হয়।
+
+<MigrationDiagram />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: নতুন connection-এ 60টা ছোট file।** RTT 70 ms, TLS 1.3, কোনো loss নেই, file-গুলো ছোট (প্রতিটা এক round trip-এ আসে)।
+
+<Calc
+  title="তিন version, শুধু অপেক্ষার সময়"
+  steps={[
+    { label: 'HTTP/1.1: handshake (TCP + TLS)', expression: '2 × 70', result: '140 ms' },
+    { label: 'HTTP/1.1: 6 connection-এ 60 file', expression: '(60 ÷ 6) × 70', result: '700 ms → মোট 840 ms' },
+    { label: 'HTTP/2: handshake + সব request একসাথে', expression: '2 × 70 + 1 × 70', result: '210 ms' },
+    { label: 'HTTP/3: QUIC handshake + সব request একসাথে', expression: '1 × 70 + 1 × 70', result: '140 ms' },
+  ]}
+/>
+
+840 থেকে 210: multiplexing-এর লাভ। 210 থেকে 140: এক round trip কম handshake-এর লাভ। (Bandwidth আর server-এর সময় বাদ; আসলে সব version-এ কিছুটা যোগ হবে।)
+
+**হিসাব 2: Header কতটা ছোট হলো।** নিচের code-এ মাপা: একই header, HTTP/1.1-এ প্রতিবার 417 byte; HTTP/2-এ প্রথমবার 274, পরের প্রতিটা 25 byte।
+
+<Calc
+  title="একটা page-এর 60টা request-এর header"
+  steps={[
+    { label: 'HTTP/1.1', expression: '60 × 417', result: '25,020 byte' },
+    { label: 'HTTP/2', expression: '274 + 59 × 25', result: '1,749 byte' },
+    { label: 'কমল', expression: '1 − 1,749 ÷ 25,020', result: '≈ 93%' },
+  ]}
+/>
+
+Mobile-এর ধীর upload-এ এই পার্থক্য সরাসরি সময়ে দেখা যায়।
+
+**হিসাব 3: চলতি load-এর মাঝে network বদল।** Mobile network-এ RTT 100 ms। Customer বাসা থেকে বের হওয়ার মুহূর্তে 15টা ছবি বাকি।
+
+<Calc
+  title="প্রথম নতুন byte আসার আগে কমপক্ষে কত অপেক্ষা"
+  steps={[
+    { label: 'HTTP/2: নতুন TCP + TLS handshake', expression: '2 × 100', result: '200 ms' },
+    { label: 'HTTP/2: বাকি 15টা request আবার পাঠানো', expression: '+ 1 × 100', result: '300 ms, তারপর আবার slow start' },
+    { label: 'HTTP/3: একই connection, নতুন পথে', expression: 'নতুন handshake নেই', result: 'চলতি stream চলতে থাকে' },
+  ]}
+/>
+
+শহরে চলতে চলতে phone দিনে বহুবার network বদলায়। প্রতিবার 300 ms-এর বেশি থেমে যাওয়া বনাম প্রায় না থামা।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. এক connection, পাঁচটা stream"
+  code={streamsCode}
+  input={streamsInput}
+  output={streamsOutput}
+  python={streamsPython}
+>
+
+পাঁচটা request একসাথে, একটা HTTP/2 connection-এ। Node-এর output-এ stream নম্বর 1, 3, 5, 7, 9: client-এর stream বিজোড়। আর `clientPort` পাঁচবারই একই: মানে একটাই TCP connection (তোমার machine-এ অন্য সংখ্যা আসবে)। HTTP/1.1 হলে এখানে কয়েকটা আলাদা port দেখতে।
+
+Browser HTTP/2 শুধু HTTPS-এ চালায়। এখানে TLS ছাড়া (h2c) চালানো হয়েছে শুধু local demo-র জন্য।
+
+কোথায় লাগে: সাধারণত সরাসরি না। Production-এ এই কাজ Nginx, CDN বা load balancer করে। Node-এর `http2` module লাগে gRPC বা নিজস্ব streaming server বানালে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. মেপে দেখা: 6টা HTTP/1.1 connection বনাম একটা HTTP/2"
+  code={timingCode}
+  input={timingInput}
+  output={timingOutput}
+  python={timingPython}
+>
+
+Server প্রতিটা উত্তরের আগে 20 ms অপেক্ষা করে, দূরের server-এর মতো। 30টা request:
+
+- **HTTP/1.1, 6টা connection:** প্রতিটা connection-এ 5টা, একটার পর একটা: প্রায় 5 × 20 = 100 ms-এর বেশি (Windows-এর timer-এর কারণে আরও বেশি দেখাচ্ছে)।
+- **HTTP/2, একটা connection:** 30টা একসাথে, তাই প্রায় একটা অপেক্ষার সময়।
+
+কোথায় লাগে: যখন তোমার service অন্য একটা service-কে অনেক ছোট call করে (যেমন অনেক product-এর দাম একসাথে আনা)। HTTP/2-সমর্থিত client (যেমন gRPC, বা Python-এ httpx-এর http2) connection-এর সংখ্যা না বাড়িয়েই অনেক call একসাথে চালায়।
+
+</CodeSample>
+
+<CodeSample
+  title="3. HPACK: একই header তিনবার পাঠালে কত byte"
+  code={headersCode}
+  input={headersInput}
+  output={headersOutput}
+  python={headersPython}
+>
+
+একটা লম্বা cookie আর User-Agent সহ একই header তিনবার। HTTP/1.1-এ প্রতিবার পুরো 417 byte। HTTP/2-এ প্রথমবার 274 byte (Huffman-এ কিছুটা ছোট, আর table-এ ওঠে); দ্বিতীয় আর তৃতীয়বার 25 byte, কারণ এখন শুধু table-এর নম্বর যায়।
+
+Node version মাঝখানে একটা ছোট TCP relay বসিয়ে client-এর পাঠানো প্রতিটা byte গুনেছে। Python version সরাসরি HPACK encoder দিয়ে header block মেপেছে; 265 + 9 byte-এর frame header = 274, Node-এর সংখ্যার সাথে মিলে যায়।
+
+কোথায় লাগে: বড় cookie-র খরচ বোঝাতে। HTTP/1.1-এ 4 KB cookie মানে প্রতিটা request-এ 4 KB, এমনকি একটা ছোট icon-এর জন্যও। HTTP/2-এ খরচ মূলত প্রথমবার। তবু cookie ছোট রাখাই ভালো, কারণ server-কে প্রতিবার পুরোটা পড়তে হয়।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Browser আর তোমার সামনের server-এর মধ্যে কোন version"
+  rows={[
+    {
+      option: 'HTTP/1.1',
+      benefits: 'সবখানে চলে; লেখা, তাই debug করা সোজা; প্রতিটা connection আলাদা, একটার loss অন্যকে থামায় না।',
+      costs: 'এক connection-এ এক request; 6টা connection-এর handshake আর slow start; প্রতিবার পুরো header।',
+      chooseWhen: 'পুরোনো client, সাধারণ tool, আর proxy থেকে app server পর্যন্ত ভেতরের পথ।',
+    },
+    {
+      option: 'HTTP/2',
+      benefits: 'এক connection-এ অনেক stream; header ছোট; কম connection মানে server-এর ওপর কম চাপ।',
+      costs: 'TCP-র head-of-line blocking: loss-এ সব stream থামে। Binary, তাই হাতে পড়া যায় না। শুধু HTTPS-এ (browser-এ)।',
+      chooseWhen: 'আজকের default; প্রায় সব CDN আর load balancer নিজে থেকে দেয়। gRPC-র জন্যও।',
+    },
+    {
+      option: 'HTTP/3',
+      benefits: 'Stream-ভিত্তিক loss; নতুন connection-এ এক round trip কম; network বদলেও connection টেকে।',
+      costs: 'কিছু network UDP আটকায়, তাই fallback রাখতে হয়। CPU খরচ একটু বেশি। কিছু পুরোনো tool আর firewall এখনো বোঝে না।',
+      chooseWhen: 'Mobile-প্রধান user, দুর্বল বা বদলাতে থাকা network। CDN বা load balancer-এ একটা setting চালু করে HTTP/2-এর পাশাপাশি।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **CDN আর cloud load balancer:** প্রায় সবাই HTTP/2 দেয়, অনেকে HTTP/3-ও; সাধারণত একটা setting।
+- **Nginx:** HTTP/2 অনেক দিন ধরে; HTTP/3 নতুন version-গুলোতে, আলাদা করে চালু করতে হয় (<LessonLink id="m02-l08-nginx" />)।
+- **Frontend build:** domain sharding বাদ দাও। Bundle-এর আকার মাঝামাঝি রাখো, route অনুযায়ী ভাগ করো (code splitting), যাতে cache কাজে লাগে।
+- **Service থেকে service:** gRPC HTTP/2-এর ওপর।
+- **Debug:** browser DevTools-এর Network tab-এ "Protocol" column চালু করলে প্রতিটা request-এর পাশে `h2` বা `h3` দেখায়। `curl --http2 -I https://...` দিয়েও দেখা যায়।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** তোমাকে প্রায় কিছুই করতে হবে না। একটা CDN বা Vercel/Netlify-এর মতো platform-এ deploy করলে HTTP/2 আর সাধারণত HTTP/3 নিজে থেকেই চালু। তোমার কাজ শুধু পুরোনো জোড়াতালি (domain sharding) না করা, আর 0-RTT চালু থাকলে নিশ্চিত করা যে order বা payment-এর request সেখানে না যায়।
+
+## সাধারণ ভুল
+
+1. **ভাবা যে HTTP/2 সব head-of-line blocking সরিয়েছে।** শুধু HTTP-র স্তরেরটা; TCP-রটা থাকে।
+2. **HTTP/2-এ domain sharding রেখে দেওয়া।** আলাদা domain মানে আলাদা connection, multiplexing-এর লাভ নষ্ট।
+3. **App server-এ HTTP/3 চালানোর চেষ্টা।** সামনের CDN বা proxy-তে চালাও; ভেতরের পথে দরকার নেই।
+4. **HTTP/3-এর জন্য TCP বন্ধ করা।** UDP আটকানো network-এর user-রা site-ই পাবে না।
+5. **0-RTT-তে order বা payment যেতে দেওয়া।** Replay হলে দুবার।
+6. **ভাবা যে version বদলালে API বদলাতে হবে।** Method, status, header-এর মানে একই।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'HTTP/2: binary frame, এক connection-এ অনেক stream একসাথে (multiplexing), HPACK দিয়ে header ছোট। Method, status, header-এর মানে একই।',
+    'HTTP/2 HTTP-র head-of-line blocking সরিয়েছে, কিন্তু সব stream এক TCP connection-এ; একটা packet হারালে সবাই থামে।',
+    'HTTP/3 = HTTP QUIC-এর ওপর। QUIC UDP-র ওপর নিজের নির্ভরযোগ্যতা বানায়, প্রতিটা stream আলাদাভাবে, TLS 1.3 ভেতরে।',
+    'নতুন connection-এ HTTP/2: 2 round trip (TCP + TLS), HTTP/3: 1। 0-RTT আরও দ্রুত, কিন্তু replay-এর ঝুঁকিতে শুধু নিরাপদ request।',
+    'QUIC connection ID দিয়ে চেনে, তাই Wi-Fi থেকে mobile-এ গেলেও connection টেকে (connection migration)।',
+    'সাধারণত CDN, load balancer বা Nginx browser-এর সাথে HTTP/2-3 বলে; পেছনের app HTTP/1.1 keep-alive-এই চলে। HTTP/3-এর পাশে TCP-র fallback রাখো।',
+  ]}
+/>
+
+## এরপর কী
+
+এই lesson-এ বারবার একটা শব্দ এসেছে: TLS। Browser HTTP/2 শুধু HTTPS-এ চালায়, QUIC-এর ভেতরে TLS 1.3 জোড়া, handshake-এর round trip গুনতে গিয়েও TLS।
+
+কিন্তু TLS আসলে কী করে? Dhaka-র একটা café-র খোলা Wi-Fi-তে customer card number দিলে সেটা পথের কেউ পড়তে পারে না কেন? আর browser কীভাবে নিশ্চিত হয় যে সে আসলেই তোমার দোকানের সাথে কথা বলছে, কোনো নকলের সাথে না? পরের lesson: <LessonLink id="m02-l06-tls-https" />।

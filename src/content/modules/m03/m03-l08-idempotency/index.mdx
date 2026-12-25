@@ -1,0 +1,384 @@
+import { DuplicateLab, IdempotencyFlowDiagram, KeyRetentionLab } from './diagrams';
+import { keysCode, keysInput, keysOutput, keysPython, naturalCode, naturalInput, naturalOutput, naturalPython, raceCode, raceInput, raceOutput, racePython } from './code';
+
+## আজকের সমস্যা
+
+REST lesson-এ দেখেছ, `PUT` দুবার পাঠালেও ফল একই, কিন্তু `POST /orders` দুবার গেলে দুটো order (<LessonLink id="m03-l01-rest-api" section="8. CRUD-এ পড়ে না এমন কাজ" />)। আর gRPC lesson-এ দেখেছ, timeout মানে "জানি না": কাজ হয়তো হয়েছে, শুধু উত্তর আসেনি (<LessonLink id="m03-l03-rpc-grpc" section='3. Timeout মানে "জানি না"' />)।
+
+এবার দোকানের checkout-এ তিনটা ঘটনা, একই সপ্তাহে:
+
+- একজন user lift-এ ঢুকে "Place order" চাপল। Server order নিল, টাকা কাটল, উত্তর পাঠাল। উত্তর পৌঁছাল না। App 10 s অপেক্ষা করে আবার পাঠাল। দুটো order, দুবার 2,499 টাকা।
+- আরেকজন ধীর network-এ button দুবার চাপল। দুটো request প্রায় একসাথে।
+- Payment gateway "payment সফল" খবরটা দুবার পাঠাল, কারণ প্রথমবার তোমার server দেরিতে উত্তর দিয়েছিল। Stock দুবার কমল।
+
+Retry বন্ধ করলে সমস্যা উল্টো দিকে যায়: যার request পৌঁছায়নি, তার order কখনো হয় না। প্রশ্ন: **একই request আবার এলে server কীভাবে চিনবে, যাতে retry নিরাপদ হয় আর কাজ ঠিক একবার হয়?**
+
+## এক লাইনে উত্তর
+
+যেখানে পারো, কাজটাকেই idempotent করো ("পরিমাণ 2 করো", "pending হলে তবেই paid")। যেখানে পারো না (নতুন order, নতুন payment), client প্রতিটা কাজের জন্য একটা <Term name="Idempotency Key">একটা কাজের জন্য client-এর বানানো অনন্য নাম, যা সেই কাজের প্রতিটা retry-তে একই থাকে, যাতে server বোঝে এটা নতুন কাজ না।</Term> পাঠায়; server প্রথমবার key-টা atomic ভাবে claim করে কাজ করে, ফল রেখে দেয়, আর পরের প্রতিটা একই key-তে কাজ না করে রাখা ফলটাই ফেরত দেয়।
+
+## সহজ উদাহরণ
+
+Courier-এর counter-এ parcel দিলে একটা রসিদ পাও, তাতে নম্বর লেখা। পরে সন্দেহ হলো parcel আসলেই book হয়েছে কি না। রসিদ নিয়ে আবার গেলে clerk নতুন করে book করে না; নম্বর খুঁজে বলে "হয়ে গেছে, এই যে আগের রসিদের copy"।
+
+এখানে রসিদ নম্বর হলো idempotency key। তবে দুটো জায়গায় উদাহরণ মেলে না। প্রথমত, courier-এ নম্বর দেয় counter; API-তে key বানায় client নিজে, কাজ শুরুর আগেই, কারণ server-এর উত্তর হারিয়ে গেলে client নম্বরটা জানতেই পারত না। দ্বিতীয়ত, counter-এ একজন clerk, তাই একই নম্বর নিয়ে দুজন একসাথে দাঁড়ায় না। Server-এ দশটা process একই মিলিসেকেন্ডে একই key পেতে পারে; সেটা আলাদা করে সামলাতে হয় (অংশ 5)।
+
+## ধাপে ধাপে
+
+### 1. একই request কেন বারবার আসে
+
+Duplicate কোনো বিরল bug না, network-এর স্বাভাবিক অবস্থা। উৎসগুলো:
+
+| কে পাঠায় | কেন | উদাহরণ |
+|---|---|---|
+| Client-এর retry | Timeout বা connection কেটে গেল, ফল অজানা | Mobile app 10 s পরে আবার পাঠায় |
+| User | উত্তর দেরিতে, তাই আবার চাপে | Double click, back করে আবার submit |
+| Proxy বা load balancer | Server থেকে উত্তর না পেয়ে অন্য server-এ পাঠায় | কিছু proxy নির্দিষ্ট ভুলে নিজে retry করে |
+| Queue | Consumer কাজ করে ack দেওয়ার আগেই মরে গেল | একই message আবার আসে (Module 7) |
+| Webhook | তোমার server দেরিতে বা ভুল status দিল | Gateway একই event আবার পাঠায় (পরের lesson) |
+
+প্রতিটা ক্ষেত্রে পাঠানো পক্ষ ঠিক কাজই করছে: ফল না জানলে আবার চেষ্টা করা। তাই সমাধান পাঠানো পক্ষে না, **গ্রহণ করা পক্ষে**: server-কে এমন হতে হবে যাতে একই কাজ দুবার এলে ক্ষতি না হয়।
+
+<Term name="Idempotent">একই request একবার করা আর কয়েকবার করার ফল একই; তাই নিরাপদে আবার পাঠানো যায়।</Term> HTTP-র কোন method নিজে থেকেই এমন, সেটা HTTP lesson-এ দেখেছ (<LessonLink id="m02-l04-http-basics" section="2. Method: কী করতে চাও" />): GET, PUT, DELETE হ্যাঁ, POST না।
+
+### 2. আগে দেখো: কাজটাকেই idempotent করা যায় কি না
+
+Key-এর table, claim, expiry: এগুলোর খরচ আছে। তার আগে চারটা স্বাভাবিক উপায় দেখো, যেগুলো code sample 3-এ চালানো হয়েছে।
+
+**ক. যোগ না করে মান বসাও।** "Cart-এ আরেকটা যোগ করো" (`POST`, `qty = qty + 1`) তিনবার গেলে qty 3। "Cart-এ এটার পরিমাণ 1" (`PUT`, `qty = 1`) তিনবার গেলে qty 1। একই ইচ্ছা, কিন্তু দ্বিতীয়টা নিরাপদ।
+
+**খ. শর্ত দিয়ে অবস্থা বদলাও।** "Payment সফল" event এলে:
+
+```sql
+UPDATE orders SET status = 'paid' WHERE id = 9001 AND status = 'pending';
+```
+
+প্রথম event 1টা row বদলায়। দ্বিতীয়টা আসার সময় status আর pending না, তাই 0টা row; কিছুই হয় না। কয়টা row বদলাল সেটা দেখে বাকি কাজ (stock কমানো, email) করো, তাহলে সেগুলোও একবারই হয়।
+
+**গ. স্বাভাবিক unique key।** প্রতিটা order-এর একটাই payment থাকবে। তাহলে `payments` table-এ `order_id`-এর ওপর <Term name="Unique Constraint">Database-এর নিয়ম যে একটা column বা column-এর জোড়ায় একই মান দুটো row-তে থাকতে পারবে না; দ্বিতীয়টা ঢোকাতে গেলে database নিজেই আটকায়।</Term>। দ্বিতীয় INSERT database নিজেই আটকায়।
+
+**ঘ. DELETE আর "already done"।** একটা item দুবার মুছলে শেষ অবস্থা একই: item নেই। দ্বিতীয়বার 404 এলেও server-এর অবস্থা বদলায়নি।
+
+এই চারটা যেখানে খাটে, সেখানে key লাগে না। কিন্তু "নতুন order বানাও" বা "এই card থেকে 2,499 টাকা কাটো"-তে কোনো স্বাভাবিক শর্ত নেই। একই user আসলেই একই জুতা দুবার কিনতে পারে। Server-এর পক্ষে "এটা retry" আর "এটা নতুন কেনা" আলাদা করার উপায় নেই। এখানেই key।
+
+### 3. Idempotency key: client নাম দেয়
+
+নিয়মটা ছোট:
+
+1. User "Place order" চাপলে app একটা random key বানায়, সাধারণত UUID (যেমন `a1b2c3d4-...`)। Key-টা এই order-এর draft-এর সাথে রেখে দেয়।
+2. প্রতিটা চেষ্টায়, প্রথম থেকে শেষ retry পর্যন্ত, **একই** key পাঠায়: `Idempotency-Key: a1b2c3d4-...` header-এ।
+3. User নতুন কিছু কিনতে চাইলে নতুন key।
+
+কেন client বানায়, server না? কারণ সবচেয়ে খারাপ ঘটনা হলো server-এর উত্তর হারানো। Server key বানিয়ে উত্তরে পাঠালে, সেই উত্তরই তো হারিয়েছে; client key জানেই না।
+
+কেন body-র hash key হিসেবে চলে না? কারণ একই user সত্যিই একই cart দুবার কিনতে পারে, আর দুটোর hash এক। Hash অন্য কাজে লাগে (অংশ 4)।
+
+`Idempotency-Key` header-এর নিয়ম নিয়ে IETF-এ একটা draft চলছে। এখনো RFC হয়নি (সর্বশেষ draft 09, নভেম্বর 2026), কিন্তু Stripe, PayPal, Adyen-এর মতো payment API অনেক আগে থেকেই এই ধারণায় চলে। এই lesson-এর status code-গুলো সেই draft-এর পরামর্শ অনুযায়ী।
+
+### 4. Server কী রাখে
+
+প্রতিটা key-এর জন্য একটা row:
+
+| Column | কী | কেন |
+|---|---|---|
+| `scope` | কোন user বা API key | Key শুধু সেই user-এর ভেতরে অনন্য |
+| `key` | Client-এর পাঠানো key | চেনার জন্য |
+| `fingerprint` | Body-র hash | একই key-তে অন্য body ধরার জন্য |
+| `status` | `processing` বা `done` | কাজ চলছে কি না |
+| `response_code`, `response_body` | প্রথমবারের উত্তর | Retry-তে হুবহু ফেরত দিতে |
+| `created_at` | কখন | মেয়াদ আর আটকে থাকা কাজ চেনার জন্য |
+
+Primary key `(scope, key)`। Scope কেন? দুটো কারণ। এক, দুই আলাদা user-এর app ভুলে একই key বানালে (খারাপ random generator) একজনের order আরেকজনের retry ধরা উচিত না। দুই, নিরাপত্তা: অন্য কারও key অনুমান করে পাঠালে তার রাখা response (ঠিকানা, ফোন) যেন তুমি না পাও।
+
+<Term name="Fingerprint">Request-এর body থেকে বানানো ছোট hash, যাতে একই key-তে অন্য body এলে server ধরতে পারে।</Term> কেন লাগে? App-এ bug: user cart-এ 1টা থেকে 5টা করল, কিন্তু app পুরোনো key-ই পাঠাল। Fingerprint না থাকলে server আগের ফল (1টার order) ফেরত দেবে, আর app দেখাবে "5টার order হয়েছে"। কোনো error নেই, শুধু ভুল। Fingerprint থাকলে server বলে 422, আর bug প্রথম দিনেই ধরা পড়ে।
+
+নিচের diagram-এ পুরো পথ। প্রতিটা ধাপ চালাও, আর component-এ click করে দেখো সে কী করে আর ভাঙলে কী হয়।
+
+<IdempotencyFlowDiagram />
+
+খেয়াল করো ধাপ 3: server gateway-কেও key পাঠায়। কেন, সেটা অংশ 8-এ।
+
+### 5. Race: আগে পড়ে পরে লেখা কেন যথেষ্ট না
+
+প্রথম যে code মাথায় আসে:
+
+```ts
+const row = await db.get('SELECT ... WHERE scope = ? AND key = ?', user, key);
+if (!row) {
+  await db.run("INSERT ... 'processing'");
+  await charge(); // pay and create the order
+}
+```
+
+একের পর এক আসা retry এতে ধরা পড়ে। কিন্তু double click-এ দুটো request প্রায় একসাথে আসে:
+
+| সময় | Request A | Request B |
+|---|---|---|
+| 0 ms | SELECT: key নেই | |
+| 1 ms | | SELECT: key নেই |
+| 5 ms | INSERT, charge | |
+| 6 ms | | INSERT, charge |
+
+দুজনেই "নেই" দেখল, দুজনেই charge করল। এটাকে বলে <Term name="Race Condition">দুটো কাজ একসাথে চললে ফল নির্ভর করে কে আগে কোন ধাপে পৌঁছাল তার ওপর, আর কিছু ক্রমে ফল ভুল হয়।</Term> Race condition নিয়ে পুরো lesson Module 9-এ (<LessonLink id="m09-l07-race-conditions" />); এখানে শুধু এই একটা ঘটনা।
+
+সমাধান: **check আর claim এক ধাপে।** আলাদা SELECT না করে সরাসরি INSERT করো, আর database-কে বলো conflict হলে কিছু না করতে:
+
+```sql
+INSERT INTO idempotency_keys (scope, key, fingerprint, status, created_at)
+VALUES ('user_7', 'a1b2...', 'f1', 'processing', 1767000000000)
+ON CONFLICT DO NOTHING;
+```
+
+তারপর দেখো কয়টা row ঢুকল। `(scope, key)` primary key, তাই দশটা request একসাথে এলেও database ঠিক একটাকে ঢুকতে দেয়। যে 1 পেল, সে কাজ করবে। বাকিরা 0 পেয়ে row-টা পড়ে দেখবে কী উত্তর দিতে হবে। PostgreSQL আর SQLite-এ এই syntax একই। MongoDB-তে একই কাজ unique index আর insert-এর duplicate key error দিয়ে। Redis-এ `SET key value NX`, যা key না থাকলেই শুধু লেখে।
+
+Node.js process-এর ভেতরে একটা `Map` বা lock রাখলে কেন হবে না? কারণ load balancer-এর পেছনে তিনটা server, আর A যায় server 1-এ, B যায় server 2-এ। দুটো process-এর memory আলাদা। যে জিনিস সবাই দেখে (database বা Redis), claim সেখানেই হতে হবে। Code sample 2 race-টা সংখ্যায় দেখায়: পড়ে-তারপর-লেখায় 2 charge, atomic claim-এ 1।
+
+### 6. চার রকম উত্তর
+
+Claim-এর পর server চার অবস্থার একটায় থাকে:
+
+| অবস্থা | উত্তর | Client কী করবে |
+|---|---|---|
+| Header-এ key নেই, অথচ endpoint-এ key বাধ্যতামূলক | **400 Bad Request** | Code ঠিক করো |
+| Key আছে, fingerprint মেলেনি | **422 Unprocessable Content** | Bug; নতুন কাজের জন্য নতুন key |
+| Key আছে, প্রথম request এখনো চলছে | **409 Conflict** | একটু পরে একই key দিয়ে আবার |
+| Key আছে, কাজ শেষ | প্রথমবারের status আর body, হুবহু | কিছু না; এটাই উত্তর |
+
+শেষ লাইনটা খেয়াল করো: retry-তে **প্রথমবারের উত্তরই**, 201 সহ। "Already exists" বা 200 না, কারণ client জানতে চায় তার কাজের ফল কী হয়েছিল। Code sample 1-এ সাথে একটা `Idempotent-Replayed: true` header যোগ করা হয়েছে, যাতে log-এ বোঝা যায় এটা replay।
+
+কোন ফল রাখবে? যে ব্যর্থতা কাজ শুরুর আগেই (ভুল body, validation), সেটা রেখো না: client body ঠিক করে একই key দিয়ে আবার পাঠাতে পারুক। কাজ শুরু হওয়ার পরের ফল, ব্যর্থ হলেও, রাখো। Stripe ঠিক এভাবে চলে: কাজ শুরু হওয়ার পরের উত্তর, এমনকি 500-ও, একই key-তে আবার ফেরত দেয়।
+
+এবার lab-এ প্রতিটা পদ্ধতি চারটা ঘটনায় চালাও।
+
+<DuplicateLab />
+
+### 7. Key কোথায় রাখবে
+
+**একই database, একই transaction-এ।** <Term name="Transaction">কয়েকটা database বদল একসাথে বাঁধা: হয় সবগুলো হয়, নয় একটাও না।</Term> (Transaction নিয়ে পুরো lesson: <LessonLink id="m05-l12-transactions-acid" />।) Order লেখা আর key-কে `done` করা এক transaction-এ হলে, মাঝপথে crash-এ দুটোর কোনোটাই থাকে না। "Order আছে, key processing" বা "key done, order নেই": এমন অর্ধেক অবস্থা হয় না। ছোট আর মাঝারি app-এর জন্য এটাই প্রথম পছন্দ।
+
+**Redis-এ।** দ্রুত, আর `EX` দিয়ে মেয়াদ নিজে থেকে (<LessonLink id="m06-l03-redis-basics" />)। কিন্তু order PostgreSQL-এ আর key Redis-এ মানে দুই জায়গা; একটায় লেখা হলো আর অন্যটায় হলো না, এমন হতে পারে। Redis restart-এ data হারালে key-ও হারায়। তাই Redis সাধারণত বাড়তি স্তর হিসেবে (দ্রুত 409), আর আসল সত্য database-এ।
+
+### 8. Crash: আটকে থাকা processing আর বাইরের service
+
+সবচেয়ে কঠিন ঘটনা: server key claim করল, gateway থেকে টাকা কাটাল, তারপর order লেখার আগেই process মরে গেল।
+
+- Key-এর row `processing`-এ আটকে। Retry পায় 409, বারবার। Server জানে না আগেরটা মৃত না শুধু ধীর।
+- তাই `processing` শুরুর সময় রাখো, আর একটা সীমা ঠিক করো (ধরো 60 s, gateway-র সবচেয়ে ধীর উত্তরের চেয়ে অনেক বেশি)। সীমা পেরোলে পরের request key-টা নিজের নামে নিয়ে আবার কাজ শুরু করে।
+- আবার শুরু মানে আবার charge? তোমার key table তোমার database-কে বাঁচায়, gateway-কে না। Gateway-এর কাছে দ্বিতীয় call একদম নতুন।
+
+সমাধান: **gateway-কেও idempotency key পাঠাও,** নিজের key থেকে বানানো (যেমন `order-a1b2...`)। দ্বিতীয় call-এ gateway চিনবে, আগের charge-এর ফলই দেবে। নিয়মটা সাধারণ: idempotency শেষ থেকে শেষ পর্যন্ত, প্রতিটা বাইরের কাজ যেটা আবার হতে পারে, তাকেও নিরাপদ হতে হবে। Email পাঠানো, SMS, অন্য service-এর call: প্রতিটার জন্য ভাবো আবার হলে কী হবে।
+
+যে service key নেয় না? তখন কাজকে ধাপে ভাগ করে প্রতিটা ধাপ শেষ হলে লিখে রাখো ("charge হয়েছে, gateway-র id এই")। Retry শেষ লেখা ধাপ থেকে চলে, শুরু থেকে না। আর আগে gateway-কে জিজ্ঞেস করো "এই order-এর কোনো charge আছে?", যদি সেই সুবিধা থাকে।
+
+Lab-এ "Charge-এর পর server crash" বেছে "Gateway-কেও key পাঠাও" চালু আর বন্ধ করে দেখো।
+
+### 9. কতক্ষণ রাখবে
+
+Key চিরকাল রাখলে table অসীম বাড়ে। খুব কম রাখলে দেরিতে আসা retry নতুন কাজ হয়ে যায়। নিয়ম: **client সবচেয়ে দেরিতে যে retry করতে পারে, key তার চেয়ে বেশি সময় রাখো,** আর সেই সময় API document-এ লিখে দাও। IETF draft কোনো নির্দিষ্ট সময় বলে না, শুধু বলে নীতিটা প্রকাশ করতে। Stripe key অন্তত 24 ঘণ্টা রাখে, তারপর মুছে ফেলে; মুছে ফেলা key আবার এলে নতুন request।
+
+উল্টো দিক থেকেও মেলাও: mobile app offline থাকলে কতক্ষণ পুরোনো order আবার পাঠাবে? 24 ঘণ্টার বেশি হলে app-কে বলো পুরোনো চেষ্টা বাদ দিয়ে user-কে জিজ্ঞেস করতে। পুরোনো row মোছার জন্য একটা background job: `DELETE ... WHERE created_at < now - 24h`।
+
+<KeyRetentionLab />
+
+### 10. Queue আর webhook-এও একই ধারণা
+
+Message queue বেশিরভাগ ক্ষেত্রে একই message কখনো কখনো দুবার দেয়। তখন consumer প্রতিটা message-এর id একটা `processed_messages` table-এ রাখে, unique key সহ, কাজের সাথে একই transaction-এ। Id আগে থেকে থাকলে কাজ বাদ। এটা ঠিক এই lesson-এর claim, শুধু key এখন message-এর id। Queue কখন দুবার দেয় আর "exactly-once" আসলে কী: <LessonLink id="m07-l03-delivery-guarantees" />।
+
+Webhook-এ event-এর id-ই key, আর শর্তসহ UPDATE (অংশ 2-খ) প্রায়ই যথেষ্ট। পুরোটা পরের lesson-এ।
+
+### 11. Idempotency কী না
+
+- **"Exactly once"-এর জাদু না।** Network-এ একবার পাঠানোর নিশ্চয়তা নেই। আমরা যা পাই: পাঠানো হয় এক বা একাধিকবার, আর প্রভাব হয় একবার।
+- **Retry নীতির বদল না।** কতবার, কত দেরিতে, কখন থামবে: আলাদা lesson (<LessonLink id="m12-l02-retry-backoff-jitter" />)। Key শুধু retry-কে নিরাপদ করে।
+- **সব endpoint-এ লাগে না।** GET, PUT, DELETE নিজেই idempotent। Stripe-ও বলে GET আর DELETE-এ key পাঠানোর কোনো প্রভাব নেই। Key লাগে নতুন কিছু বানানো বা টাকা সরানো POST-এ।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা diagram আর দুটো lab। Duplicate lab-এ এই চারটা করে দেখো:
+
+1. "Response হারাল": "আগে পড়ি, পরে লিখি" কি যথেষ্ট? (হ্যাঁ।)
+2. একই পদ্ধতি, "User একসাথে দুবার চাপল": charge কয়বার? এবার atomic claim।
+3. "Bug: একই key, অন্য cart": পড়ে-তারপর-লেখা কোনো error দেয় না অথচ ফল ভুল; atomic claim + fingerprint কী দেয়?
+4. "Charge-এর পর server crash": atomic claim থাকলেও কেন 2 charge? Gateway-কে key দিলে?
+
+Key retention lab-এ key রাখার সময় 24 ঘণ্টা রেখে "client সবচেয়ে দেরিতে retry করে" 30 ঘণ্টা করো।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: key ছাড়া কত টাকা ভুল কাটা যায়।** দোকানে দিনে 20,000 order, প্রতিটা গড়ে 2,499 টাকা। ধরো (বানানো সংখ্যা) 0.5% request-এর উত্তর পথে হারায় আর app আবার পাঠায়, আর 0.2% user দুবার চাপে।
+
+<Calc
+  title="দিনে বাড়তি charge"
+  steps={[
+    { label: 'উত্তর হারিয়ে retry', expression: '20,000 × 0.005', result: '100টা' },
+    { label: 'Double click', expression: '20,000 × 0.002', result: '40টা' },
+    { label: 'মোট বাড়তি charge', expression: '100 + 40', result: '140টা' },
+    { label: 'টাকায়', expression: '140 × 2,499', result: '349,860 টাকা' },
+    { label: 'মাসে (30 দিন)', expression: '349,860 × 30', result: '10,495,800 টাকা' },
+  ]}
+/>
+
+প্রতিদিন 140 জন রাগী customer, refund, আর support-এর সময়। Retry বন্ধ রাখলে উল্টো: যে 100 জনের উত্তর হারিয়েছিল তাদের মধ্যে যাদের request আসলে পৌঁছায়নি, তাদের order-ই নেই। Key দিয়ে দুটো সমস্যাই যায়।
+
+**হিসাব 2: key-এর table কত বড়।** ব্যস্ত সময়ে key সহ POST গড়ে সেকেন্ডে 5টা, প্রতিটা row 500 byte (key 36, user, fingerprint 64, status, ছোট response body, row-এর বাড়তি অংশ)।
+
+<Calc
+  title="24 ঘণ্টা আর 7 দিনে"
+  steps={[
+    { label: 'দিনে row', expression: '5 × 3,600 × 24', result: '432,000' },
+    { label: 'Byte', expression: '432,000 × 500', result: '216,000,000 B' },
+    { label: 'MB-তে', expression: '216,000,000 ÷ 1,000,000', result: '216 MB' },
+    { label: '7 দিন রাখলে', expression: '216 × 7', result: '1,512 MB ≈ 1.5 GB' },
+  ]}
+/>
+
+24 ঘণ্টায় 216 MB: একটা database-এর জন্য ছোট। মেয়াদ ঠিক রাখলে এই table নিয়ে চিন্তার কিছু নেই; ভুলে গেলে বছরে প্রায় 79 GB (216 MB × 365)।
+
+**হিসাব 3: 409-এর পর retry কখন সফল।** Gateway আজ ধীর, কাজে লাগে 1.2 s। User 0.1 s ব্যবধানে দুবার চাপল। দ্বিতীয় request 409 পেলে app 1 s, তারপর আরও 2 s পরে চেষ্টা করে।
+
+<Calc
+  title="দ্বিতীয় request-এর সময়রেখা (শুরু 0.1 s-এ)"
+  steps={[
+    { label: 'প্রথম request শেষ', expression: '0 + 1.2', result: '1.2 s' },
+    { label: 'প্রথম retry', expression: '0.1 + 1', result: '1.1 s, তখনো চলছে: আবার 409' },
+    { label: 'দ্বিতীয় retry', expression: '1.1 + 2', result: '3.1 s, কাজ শেষ: রাখা 201' },
+  ]}
+/>
+
+User একটাই order পায়, 3.1 s-এ দুই tab-এই একই উত্তর।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Idempotency-Key সহ POST /orders"
+  code={keysCode}
+  input={keysInput}
+  output={keysOutput}
+  python={keysPython}
+>
+
+- **first try:** key claim, charge, order 1, ফল রাখা।
+- **retry after timeout:** একই key, একই body: রাখা 201, সাথে `(replayed)`। Charge হয়নি।
+- **same key, other body:** fingerprint মেলেনি: 422।
+- **no key:** 400।
+- **double click:** দুটো request একই key-তে একসাথে। একজন 201, অন্যজন 409।
+- **শেষ লাইন:** দুটো আলাদা key, তাই 2টা order আর 2টা charge; double click বাড়তি charge বানায়নি।
+
+কোথায় লাগে: checkout, payment, টাকা পাঠানো, যেকোনো "নতুন কিছু বানাও" POST যা দুবার হলে ক্ষতি।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Race: আগে পড়ে পরে লেখা বনাম atomic claim"
+  code={raceCode}
+  input={raceInput}
+  output={raceOutput}
+  python={racePython}
+>
+
+- **check-then-insert:** দুজনেই `get` করে "নেই" পেল, তারপর দুজনেই লিখল: 2 charge।
+- **atomic claim:** `insertIfAbsent` এক ধাপ; একজন জিতল, অন্যজন conflict: 1 charge।
+- Fake store-এর প্রতিটা call 5 ms নেয়। এই ফাঁকেই race। Node single-threaded হলেও `await`-এর সময় অন্য request চলে।
+
+কোথায় লাগে: যেকোনো "না থাকলে বানাও" code-এ: key, coupon একবার ব্যবহার, username নেওয়া।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Key ছাড়াই idempotent: মান বসানো আর শর্তসহ UPDATE"
+  code={naturalCode}
+  input={naturalInput}
+  output={naturalOutput}
+  python={naturalPython}
+>
+
+- **POST add, 3 বার:** qty 3। প্রতিটা retry আরেকটা যোগ করে।
+- **PUT set=1, 3 বার:** qty 1। "এখন এটা" যতবারই হোক একই।
+- **first event:** pending থেকে paid, 1টা row; stock-ও একবার।
+- **duplicate event:** status আর pending না: 0টা row, কিছু হলো না।
+
+কোথায় লাগে: cart, settings, webhook আর queue-এর consumer, যেকোনো অবস্থা-বদল।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Duplicate ঠেকানোর উপায়"
+  rows={[
+    {
+      option: 'স্বাভাবিক idempotency (মান বসানো, শর্তসহ UPDATE, unique key)',
+      benefits: 'বাড়তি table নেই, মেয়াদ নেই; database নিজেই নিশ্চিত করে।',
+      costs: 'নতুন কিছু বানানো বা "আরেকবার" ধরনের কাজে খাটে না।',
+      chooseWhen: 'অবস্থা বদল, cart, webhook, queue consumer: প্রথম পছন্দ।',
+    },
+    {
+      option: 'Key একই database-এ, একই transaction-এ',
+      benefits: 'Order আর key একসাথে হয় বা একসাথে না; crash-এ অর্ধেক অবস্থা নেই।',
+      costs: 'প্রতিটা POST-এ বাড়তি লেখা; পুরোনো row মোছার job লাগে।',
+      chooseWhen: 'Order, payment: বেশিরভাগ app-এর জন্য।',
+    },
+    {
+      option: 'Key Redis-এ, TTL সহ',
+      benefits: 'দ্রুত; মেয়াদ নিজে থেকে; অনেক service একটা জায়গায় দেখে।',
+      costs: 'Business data অন্য জায়গায়, তাই দুটোর মিল ভাঙতে পারে; Redis-এর data হারালে key-ও।',
+      chooseWhen: 'খুব বেশি traffic, বা database-এর সামনে দ্রুত 409-এর স্তর হিসেবে।',
+    },
+    {
+      option: 'কিছু না, retry বন্ধ',
+      benefits: 'কোনো কাজ নেই।',
+      costs: 'যার request পৌঁছায়নি তার কাজ কখনো হয় না, আর user নিজে আবার চাপলে duplicate তো হবেই।',
+      chooseWhen: 'শুধু এমন কাজে যা দুবার হলে ক্ষতি নেই, বা একবারও না হলে ক্ষতি নেই।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Stripe:** প্রতিটা POST-এ `Idempotency-Key` header নেয়। Key 255 অক্ষর পর্যন্ত, অন্তত 24 ঘণ্টা রাখে। একই key-তে parameter আলাদা হলে error দেয়। কাজ শুরুর পরের উত্তর, 500 সহ, retry-তে একই ফেরত দেয়।
+- **PayPal, Adyen আর অনেক payment API:** একই ধারণা, প্রায়ই header-এ।
+- **AWS-এর অনেক API:** `ClientToken` নামে একটা client-এর বানানো token, যাতে একই resource দুবার না বানায়।
+- **Kafka:** "idempotent producer" চালু করলে broker producer-এর retry-তে একই message দুবার লেখে না (Module 7)।
+- **দেশি payment gateway-এর integration:** অনেকগুলোতে payment শুরুর call-এ নিজের অনন্য invoice বা order নম্বর পাঠাতে হয়। সেটা প্রতিটা retry-তে একই রাখো; একই ধারণা।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Checkout আর payment-এ: হ্যাঁ, প্রথম দিন থেকে। খরচ একটা table আর 30 লাইনের code (code sample 1), আর না থাকলে প্রথম দুবার-কাটা টাকার ঘটনাতেই user-এর বিশ্বাস যায়। বাকি endpoint-এ আগে স্বাভাবিক উপায় (PUT, শর্তসহ UPDATE)।
+
+## সাধারণ ভুল
+
+1. **প্রতিটা retry-তে নতুন key।** Key বানানো request-এর ভেতরে, কাজ শুরুর সময় না। Server সব retry-কে নতুন কাজ ধরে।
+2. **SELECT তারপর INSERT।** Double click-এ দুজনেই "নেই" দেখে। Unique key-সহ INSERT দিয়ে এক ধাপে claim।
+3. **Process-এর memory-তে key রাখা।** Server তিনটা হলে বা restart হলে কাজ করে না।
+4. **Fingerprint না মেলানো।** Bug-এর কারণে একই key-তে অন্য body এলে চুপচাপ ভুল উত্তর।
+5. **Scope ছাড়া key।** এক user-এর key-তে আরেক user-এর রাখা response।
+6. **Processing-এর সময়সীমা নেই।** Crash-এর পর key চিরকাল 409।
+7. **শুধু নিজের database বাঁচানো।** Retry-তে gateway আবার charge করে, কারণ তাকে key দেওয়া হয়নি।
+8. **মেয়াদ client-এর retry-র চেয়ে কম।** Offline app পরের দিন পাঠালে duplicate।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Duplicate স্বাভাবিক: timeout-এর retry, double click, proxy, queue, webhook। সমাধান গ্রহণ করা পক্ষে।',
+    'আগে কাজটাকেই idempotent করো: যোগ না করে মান বসাও, শর্তসহ UPDATE, স্বাভাবিক unique key।',
+    'নতুন কিছু বানানোর বেলায় client একটা key বানায়, কাজের শুরুতে একবার, প্রতিটা retry-তে একই। Server রাখে (user, key)-এ: fingerprint, status, প্রথম উত্তর।',
+    'Check আর claim এক ধাপে: unique key-সহ INSERT ... ON CONFLICT DO NOTHING, বা Redis-এ SET NX। SELECT তারপর INSERT-এ race।',
+    'উত্তর: key নেই 400, body মেলেনি 422, এখনো চলছে 409, শেষ হলে প্রথমবারের উত্তর হুবহু।',
+    'Crash-এর জন্য processing-এর সময়সীমা, আর gateway-র মতো বাইরের service-কেও key; মেয়াদ client-এর সবচেয়ে দেরির retry-র চেয়ে বেশি।',
+  ]}
+/>
+
+## এরপর কী
+
+Checkout এখন নিরাপদ: যতবারই request আসুক, order একটা। কিন্তু payment-এর অর্ধেক গল্প বাকি। User gateway-এর page-এ টাকা দেয়, আর gateway পরে **তোমার** server-কে খবর দেয় "payment সফল"। এবার request আসছে উল্টো দিক থেকে।
+
+সেই খবর কোন URL-এ আসবে? কীভাবে বুঝবে খবরটা সত্যিই gateway পাঠিয়েছে, অন্য কেউ না? তোমার server বন্ধ থাকলে কী হয়? একই খবর তিনবার এলে, বা "refund" খবর "payment" খবরের আগে এলে?
+
+পরের lesson: <LessonLink id="m03-l09-webhooks" />।

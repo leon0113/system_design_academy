@@ -1,0 +1,397 @@
+import { FieldPickerLab, GraphqlFlowDiagram, NPlusOneLab, NestedCostLab } from './diagrams';
+import { basicsCode, basicsInput, basicsOutput, basicsPython, limitsCode, limitsInput, limitsOutput, limitsPython, nplus1Code, nplus1Input, nplus1Output, nplus1Python } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এর শেষে product page-এ একটা টানাপোড়েন দেখেছ (<LessonLink id="m03-l01-rest-api" section="14. অনেক ছোট request, না একটা বড়" />):
+
+- প্রতিটা resource আলাদা হলে অনেকগুলো request, আর দুর্বল network-এ 1 সেকেন্ডের বেশি অপেক্ষা।
+- `?include=` দিয়ে সব একসাথে দিলে উত্তরের 75% অকাজের।
+- প্রতিটা screen-এর জন্য আলাদা endpoint দিলে screen বদলালেই API বদলাতে হয়।
+
+এখন দোকানে তিনটা client: website-এর product page চায় নাম, দাম, বিবরণ, ছবি, seller আর 3টা review। Mobile app-এর তালিকা চায় শুধু নাম আর দাম। Seller-এর dashboard চায় নিজের product আর সেগুলোর order। আর frontend দল প্রতি সপ্তাহে screen বদলায়।
+
+প্রশ্ন: **প্রতিটা নতুন screen-এর জন্য backend না বদলিয়ে, প্রতিটা client কীভাবে এক request-এ ঠিক যতটুকু data লাগে ততটুকু পাবে?**
+
+## এক লাইনে উত্তর
+
+GraphQL-এ server একটা typed schema দেয়, যেখানে লেখা কোন কোন জিনিস আর field চাওয়া যায়। Client একটা query পাঠিয়ে বলে ঠিক কোন field আর সাথের কোন জিনিস লাগবে; server প্রতিটা field-এর resolver চালিয়ে query-র আকারেই উত্তর দেয়। বিনিময়ে server-কে N+1 query, ভারী query আর cache-এর জটিলতা সামলাতে হয়।
+
+## সহজ উদাহরণ
+
+REST হলো set menu-র রেস্টুরেন্ট। "Menu 3" চাইলে ভাত, ডাল, মাছ, সবজি সব আসে; তোমার শুধু মাছ লাগলেও। আর মিষ্টি আলাদা counter থেকে আনতে হয়।
+
+GraphQL হলো একটা form, যেখানে রান্নাঘরের পুরো তালিকা দেওয়া। তুমি টিক দাও: মাছ, একটু ভাত, আর মিষ্টি। একবারে একটা থালায় ঠিক সেটুকুই আসে।
+
+উদাহরণ কোথায় মেলে না:
+
+- রেস্টুরেন্টে ভিড় বুঝে রাঁধুনি আগে থেকে set menu বানিয়ে রাখতে পারে (cache)। প্রতিটা form আলাদা হলে আগে থেকে রাখা কঠিন। GraphQL-এ cache ঠিক এখানেই কঠিন।
+- কেউ form-এ লিখল "প্রতিটা মাছের সাথে আরেকটা পুরো থালা, প্রতিটার সাথে আবার..."। রান্নাঘরকে আগেই সীমা ঠিক করতে হয়।
+
+## ধাপে ধাপে
+
+### 1. Schema: কী চাওয়া যায়, তার পুরো তালিকা
+
+GraphQL শুরু হয় একটা <Term name="GraphQL Schema">GraphQL API-তে কোন type, কোন field আর কোন argument আছে তার লেখা বর্ণনা; client শুধু এর মধ্যে থেকেই চাইতে পারে।</Term> দিয়ে:
+
+```graphql
+type Seller  { id: ID!, name: String!, rating: Float! }
+type Review  { stars: Int!, text: String! }
+type Product {
+  id: ID!
+  name: String!
+  price: Int!
+  seller: Seller!
+  reviews(first: Int = 3): [Review!]!
+}
+type Query    { product(id: ID!): Product }
+type Mutation { addReview(productId: ID!, stars: Int!, text: String!): Review! }
+```
+
+- `!` মানে null হবে না। `[Review!]!` মানে তালিকা আসবেই, ভেতরে কোনো null review না।
+- Field-এর নিজের argument থাকতে পারে: `reviews(first: 3)`।
+- `Query` হলো পড়ার সব প্রবেশপথ। `Mutation` হলো বদলানোর, REST-এর POST, PUT, PATCH, DELETE-এর জায়গায়। আরেকটা আছে `Subscription`: server থেকে নতুন ঘটনা ঠেলে পাঠানো, সাধারণত WebSocket-এ (<LessonLink id="m08-l03-websocket" />)।
+
+Schema-টা নিজেই চুক্তি। REST-এ যেটা আলাদা করে OpenAPI-তে লিখতে হয়, এখানে সেটা API-র অংশ।
+
+### 2. Query: client বলে কী লাগবে
+
+Website-এর product page:
+
+```graphql
+{ product(id: 42) { name price description seller { name rating } reviews(first: 3) { stars text } } }
+```
+
+Mobile-এর তালিকা:
+
+```graphql
+{ product(id: 42) { name price } }
+```
+
+একই endpoint (`POST /graphql`), একই schema, দুই আকারের উত্তর: code sample 1-এ 269 byte আর 57 byte। উত্তরের JSON হুবহু query-র আকারে, `data`-র ভেতরে।
+
+পরিবর্তনশীল মান query-র ভেতরে জুড়ে না দিয়ে আলাদা `variables`-এ পাঠাও: `mutation($t: String!) { addReview(..., text: $t) }`। SQL-এর মতোই, string জুড়ে query বানালে ভাঙার আর অপব্যবহারের সুযোগ থাকে।
+
+### 3. Resolver: ভেতরে একটা query কীভাবে চলে
+
+Server-এ প্রতিটা field-এর পেছনে একটা function থাকতে পারে: <Term name="Resolver">GraphQL server-এ একটা field-এর মান কোথা থেকে আসবে তা ঠিক করা function; parent object আর argument পায়, ওই field-এর মান ফেরত দেয়।</Term>।
+
+একটা query তিন ধাপে চলে:
+
+1. **Parse:** query-র লেখা থেকে একটা গাছ।
+2. **Validate:** গাছটা schema-র সাথে মেলানো। `colour` বলে কোনো field নেই? এখানেই error, কোনো database ছোঁয়ার আগে (code sample 1-এর শেষ লাইন)।
+3. **Execute:** গাছের ওপর থেকে নিচে। `Query.product` resolver product 42 আনে। তার ফল parent হয়ে যায় `Product.seller` আর `Product.reviews`-এর resolver-এর কাছে। একই স্তরের resolver-গুলো একসাথে চলতে পারে।
+
+`name`-এর মতো field-এর resolver লিখতে হয় না: parent object-এ ওই নামে যা আছে, সেটাই। শুধু যে field অন্য জায়গা থেকে আসে (seller, reviews), সেখানে লিখতে হয়।
+
+পেছনে data কোথা থেকে আসছে, client জানে না। Seller আলাদা service-এ থাকলেও schema-তে সেটা product-এর একটা field মাত্র।
+
+### 4. N+1 সমস্যা
+
+Resolver প্রতিটা object-এর জন্য আলাদা চলে। এই query দেখো:
+
+```graphql
+{ products { name seller { name } } }
+```
+
+20টা product এল। এবার প্রতিটার `seller` resolver নিজে একটা query চালালে:
+
+```text
+SELECT * FROM products LIMIT 20
+SELECT * FROM sellers WHERE id = 1
+SELECT * FROM sellers WHERE id = 2
+...                                     (মোট 1 + 20 = 21টা)
+```
+
+একে বলে <Term name="N+1 Problem">একটা তালিকা আনতে 1টা query, তারপর তালিকার প্রতিটা জিনিসের সাথের data আনতে আলাদা করে আরও N টা query।</Term>। এই query-গুলো একসাথে চলতে পারে, তবু ক্ষতি দুটো:
+
+- Database-এর connection pool সীমিত (<LessonLink id="m05-l18-connection-pooling" />)। 5টা connection-এ 21টা query মানে অপেক্ষা। Code sample 2-এ: 21টা query, 155 ms।
+- Pool সবার ভাগের। একটা request-এর বাড়তি query অন্য সব user-এর অপেক্ষাও বাড়ায়।
+
+সমাধান: <Term name="DataLoader">একই request-এ একই মুহূর্তে চাওয়া সব key জমিয়ে একটা batch query-তে আনা, আর সেই request-এর ভেতরে id ধরে মনে রাখার একটা ছোট layer।</Term>। 20টা `seller` resolver loader-কে id দেয়; loader একটু অপেক্ষা করে (একই tick পর্যন্ত), তারপর একবারে:
+
+```sql
+SELECT * FROM sellers WHERE id IN (1,2,3,4,5)
+```
+
+মোট 2টা query, 60 ms (code sample 2)। প্রতি request-এ নতুন loader বানাও, নইলে এক user-এর data আরেকজনের কাছে যেতে পারে।
+
+এই সমস্যা শুধু GraphQL-এর না। ORM-এ loop-এর ভেতরে query চালালেও একই জিনিস। GraphQL-এ এটা বেশি হয়, কারণ client যেকোনো জোড়া চাইতে পারে।
+
+### 5. Error আর partial response
+
+REST-এ ফল বলে status code। GraphQL-এ একটা বৈধ query সাধারণত HTTP 200 পায়, আর body-তে থাকে দুটো অংশ: `data` আর `errors`।
+
+- Query-ই ভুল (নেই এমন field): `data` নেই বা null, শুধু `errors`।
+- একটা resolver ব্যর্থ (courier API timeout): সেই field `null`, `errors`-এ message আর path (`me.orders.1.tracking`), আর বাকি সব data ঠিকঠাক। একে বলে <Term name="Partial Response">একটা GraphQL উত্তর, যেখানে কিছু field ব্যর্থ হয়ে null, পাশে errors-এ কারণ, আর বাকি data ঠিকঠাক এসেছে।</Term> (code sample 3)।
+
+এর মানে:
+
+- Client-কে শুধু status দেখলে হবে না, `errors`-ও দেখতে হবে।
+- Monitoring-এ HTTP 5xx গুনলে GraphQL-এর ব্যর্থতা চোখেই পড়বে না। `errors` গুনতে হবে।
+- "Stock নেই" বা "coupon মেয়াদ শেষ"-এর মতো প্রত্যাশিত ব্যবসার ফল অনেক দল `errors`-এ না রেখে schema-তে type হিসেবে রাখে (যেমন `OutOfStock`), যাতে client type দেখে আলাদা করে সামলায়।
+
+### 6. Cache কেন কঠিন, আর কী করা যায়
+
+REST-এ `GET /products/42` একটা URL, তাই browser আর CDN তাকে key ধরে রাখে (<LessonLink id="m02-l09-cdn" />)। GraphQL-এ সব query সাধারণত `POST /graphql`-এ, আর প্রতিটার আকার আলাদা। URL দেখে key বানানো যায় না।
+
+তিন জায়গায় cache করা যায়:
+
+- **Client-এ:** Apollo বা Relay-র মতো library উত্তর ভেঙে প্রতিটা object-কে type আর id ধরে রাখে। এক query-তে আসা product 42 আরেক screen-এ আবার না চেয়েই দেখানো যায়। এজন্য প্রতিটা object-এ স্থায়ী `id` থাকা জরুরি।
+- **Network-এ:** <Term name="Persisted Query">Client পুরো query না পাঠিয়ে আগে থেকে server-এ রাখা query-র hash বা id পাঠায়; server শুধু চেনা query চালায়, আর GET দিয়ে পাঠালে CDN cache করতে পারে।</Term>। Public data হলে CDN-এ রাখা যায়।
+- **Server-এ:** resolver-এর ভেতরে Redis-এর মতো cache, আর প্রতি request-এ DataLoader-এর cache।
+
+### 7. ভারী query আর নিরাপত্তা
+
+REST-এ প্রতিটা endpoint-এর কাজ মোটামুটি জানা। GraphQL-এ client নিজে query লেখে, তাই একটা request-ই অনেক ভারী হতে পারে। প্রতিটা order-এ `buyer` আছে, প্রতিটা buyer-এর `orders`:
+
+```graphql
+{ me { orders { buyer { orders { buyer { orders { buyer { orders { id } } } } } } } } }
+```
+
+প্রতি তালিকায় 10টা হলে 10 + 100 + 1,000 + 10,000 = 11,110টা order, একটা request-এ। নিচের lab-এ নিজে বাড়িয়ে দেখো।
+
+রক্ষার উপায়, সবগুলো চালানোর **আগে**:
+
+- **Depth limit:** query কত গভীর যেতে পারবে (code sample 3-এ 5; ওই query-র গভীরতা 9, তাই বাতিল)।
+- **Cost limit:** তালিকার আকার গুণ করে মোট object বা কাজের হিসাব, একটা বাজেটের বেশি হলে বাতিল।
+- **`first`-এর সর্বোচ্চ মান:** কেউ `first: 100000` চাইতে পারবে না।
+- **Timeout:** execute যত সময়ই নিক, একটা সীমার পরে থামো।
+- **Persisted query:** নিজের app-এর জন্য শুধু আগে থেকে জানা query চালাও। অজানা query একদম চলবে না।
+- **<Term name="Introspection">GraphQL server-কে query করে তার পুরো schema জেনে নেওয়ার ব্যবস্থা; tool-এর জন্য দরকারি, কিন্তু খোলা থাকলে বাইরের যে কেউ পুরো API-র মানচিত্র পায়।</Term>:** development-এ দরকারি; private API-তে production-এ বন্ধ রাখার কথা ভাবো।
+- **Field-ভিত্তিক অনুমতি:** একটা endpoint মানে "login করা আছে" দেখলেই হবে না। `order.buyer.phone` কে দেখতে পারবে, সেটা resolver বা তার নিচের layer-এ যাচাই করতে হবে।
+
+Rate limit-ও লাগে, কিন্তু request গুনে না, প্রতিটা query-র cost গুনে।
+
+### 8. Schema বদলানো, version ছাড়া
+
+Client শুধু নিজের চাওয়া field পায়। তাই নতুন field যোগ করলে কোনো পুরোনো client ভাঙে না।
+
+পুরোনো field সরাতে হলে:
+
+```graphql
+type Product {
+  price: Int! @deprecated(reason: "Use priceWithVat")
+  priceWithVat: Int!
+}
+```
+
+- Tool-গুলো deprecated field-এ সতর্কতা দেখায়।
+- Server-এ মাপো কোন client এখনো `price` চাইছে। সবাই সরে গেলে তখন মুছো।
+- কখনো একই নামের field-এর অর্থ বদলাবে না: কেউ error পাবে না, সবাই চুপচাপ ভুল দেখাবে।
+
+এজন্য GraphQL API-তে সাধারণত `/v2` হয় না, একটা schema ধীরে ধীরে বদলায়। Version-এর পুরো আলোচনা <LessonLink id="m03-l07-api-versioning" />-এ।
+
+### 9. কখন GraphQL, কখন না
+
+GraphQL ভালো যখন:
+
+- নিজের অনেক client (web, Android, iPhone), প্রত্যেকের আলাদা আকারের data লাগে।
+- Screen দ্রুত বদলায়, আর প্রতিবার backend বদলানো ধীর।
+- পেছনে অনেক service, আর frontend একটা জোড়া লাগানো দৃশ্য চায়।
+
+REST ভালো যখন:
+
+- Public বা partner API: সবাই চেনে, OpenAPI-তে লেখা যায়, প্রতিটা request-এর খরচ আন্দাজ করা যায়।
+- Data-র আকার সরল, আর CDN cache খুব জরুরি।
+- File upload, download আর stream: এগুলো HTTP-তে সরাসরি করা স্বাভাবিক।
+- ছোট দল, একটা client। GraphQL-এর নিজের tool আর নিয়ম শেখার খরচ আছে।
+
+অনেক কোম্পানি দুটোই চালায়: নিজের app-এর জন্য GraphQL, বাইরের জন্য REST, নিচে একই business logic।
+
+## নিজে চালিয়ে দেখো
+
+একটা query server-এর ভেতরে কীভাবে চলে, ধাপে ধাপে দেখো।
+
+<GraphqlFlowDiagram />
+
+Field বেছে দেখো: query কেমন হয়, আর একই data REST-এ কয়টা request আর কত byte।
+
+<FieldPickerLab />
+
+N+1 নিজে বানাও, তারপর DataLoader দিয়ে সারাও।
+
+<NPlusOneLab />
+
+শেষে একটা nested query কতটা ভারী হতে পারে, আর কোন সীমা কী আটকায়।
+
+<NestedCostLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: product page, REST বনাম GraphQL।** উদাহরণ সংখ্যা: round trip 60 ms, প্রতিটা resolver বা REST handler 20 ms। REST-এ product আগে লাগবে (seller-এর id তার ভেতরে), তারপর seller আর review একসাথে।
+
+<Calc
+  title="Website-এর product page"
+  steps={[
+    { label: 'REST: product, তারপর seller + review একসাথে', expression: '2 × (60 + 20)', result: '160 ms, 3টা request' },
+    { label: 'GraphQL: এক request, ভেতরে product তারপর seller + review', expression: '60 + 20 + 20', result: '100 ms, 1টা request' },
+    { label: 'REST-এ byte (পুরো resource)', expression: '2,000 + 1,200 + 5,000', result: '8,200 byte' },
+    { label: 'GraphQL-এ byte (শুধু চাওয়া field)', expression: 'lab-এর হিসাব', result: '293 byte' },
+    { label: 'Mobile তালিকা: শুধু name আর price', expression: '2,000 বনাম 65', result: '≈ 97% কম' },
+  ]}
+/>
+
+GraphQL-এর ভেতরেও resolver-এর ধাপ থাকে, কিন্তু সেগুলো server-এর ভেতরে, network-এর round trip ছাড়া।
+
+**হিসাব 2: N+1 database-এর ওপর কত চাপ দেয়।** 20টা product, pool-এ 5টা connection, প্রতিটা query 20 ms। দোকানে এই query প্রতি সেকেন্ডে 100 বার।
+
+<Calc
+  title="Seller resolver, loader ছাড়া আর সহ"
+  steps={[
+    { label: 'Loader ছাড়া query', expression: '1 + 20', result: '21টা' },
+    { label: 'অপেক্ষার ধাপ: list, তারপর 20টা ÷ 5 connection', expression: '1 + ⌈20 ÷ 5⌉', result: '5 ধাপ = 100 ms' },
+    { label: 'Loader সহ', expression: '1 + 1', result: '2টা query, 2 ধাপ = 40 ms' },
+    { label: 'প্রতি সেকেন্ডে, loader ছাড়া', expression: '100 × 21', result: '2,100 query/s' },
+    { label: 'প্রতি সেকেন্ডে, loader সহ', expression: '100 × 2', result: '200 query/s' },
+  ]}
+/>
+
+Code sample 2-এ মাপা সময় (155 আর 60 ms) এই হিসাবের চেয়ে বেশি, কারণ Windows-এ timer 20 ms চাইলে প্রায়ই 30 ms-এর মতো ঘুমায়। কিন্তু অনুপাত একই।
+
+**হিসাব 3: nested query।** প্রতি তালিকায় 10টা, order-এর চার স্তর।
+
+<Calc
+  title="একটা query, কতগুলো object"
+  steps={[
+    { label: 'স্তর 1', expression: '10', result: '10' },
+    { label: 'স্তর 2', expression: '10 × 10', result: '100' },
+    { label: 'স্তর 3', expression: '10 × 10 × 10', result: '1,000' },
+    { label: 'স্তর 4', expression: '10⁴', result: '10,000' },
+    { label: 'মোট', expression: '10 + 100 + 1,000 + 10,000', result: '11,110 order' },
+    { label: 'একই query, first: 5', expression: '5 + 25 + 125 + 625', result: '780, 1,000-এর বাজেটে চলবে' },
+  ]}
+/>
+
+গভীরতা একই (9), কিন্তু খরচ 14 গুণ আলাদা। তাই শুধু depth limit যথেষ্ট না; cost-এর হিসাবও লাগে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Schema, resolver, দুই আকারের query আর একটা mutation"
+  code={basicsCode}
+  input={basicsInput}
+  output={basicsOutput}
+  python={basicsPython}
+>
+
+- **Schema:** SDL-এ লেখা, তারপর যে field অন্য জায়গা থেকে আসে (seller, reviews) সেগুলোর resolver।
+- **একটা endpoint:** `POST /graphql`। Body-তে query আর variables।
+- **Web বনাম mobile:** একই product, 269 byte আর 57 byte।
+- **Mutation:** নতুন review যোগ, `variables` দিয়ে text পাঠানো। পরের query-তে প্রথম review সেটাই।
+- **ভুল field:** `colour`। Status 200, শুধু `errors`, কোনো resolver চলেনি।
+
+কোথায় লাগে: আসল project-এ Apollo Server, GraphQL Yoga বা Mercurius-এর মতো library এই কাজ করে, সাথে playground আর tool। ভেতরে এই একই `graphql` engine।
+
+</CodeSample>
+
+<CodeSample
+  title="2. N+1 আর ছোট একটা DataLoader"
+  code={nplus1Code}
+  input={nplus1Input}
+  output={nplus1Output}
+  python={nplus1Python}
+>
+
+- Fake database-এ 5টা connection আর প্রতি query 20 ms, আর প্রতিটা query গোনা হচ্ছে।
+- **Loader ছাড়া:** 21টা query। শেষেরটা `WHERE id = 5`: প্রতিটা product-এর জন্য একটা।
+- **Loader সহ:** 2টা query। শেষেরটা `WHERE id IN (1,2,3,4,5)`। 20টা product, কিন্তু seller মাত্র 5 জন, আর loader একই id দুবার আনে না।
+- Loader-এর কৌশল: প্রথম id এলে একটা microtask বসায়। একই tick-এ বাকি resolver-রা id যোগ করে। Microtask চলার সময় সব একসাথে।
+
+কোথায় লাগে: GraphQL-এর প্রায় প্রতিটা list-এর সাথের field-এ। Node-এ `dataloader` package, Python-এ strawberry-র নিজের `DataLoader`।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Depth limit আর partial response"
+  code={limitsCode}
+  input={limitsInput}
+  output={limitsOutput}
+  python={limitsPython}
+>
+
+- **Normal:** গভীরতা 3, 3টা order, কোনো error নেই।
+- **Partial:** order 1001-এর tracking-এ courier API timeout। সেই field `null`, `errors`-এ message আর path, আর বাকি দুটো order-এর tracking ঠিকঠাক।
+- **Nested:** গভীরতা 9, সীমা 5। কোনো resolver চালানোর আগেই বাতিল।
+
+কোথায় লাগে: যেকোনো GraphQL API যা বাইরের কেউ ডাকতে পারে। Library-তে তৈরি plugin আছে (`graphql-depth-limit`, cost analysis), কিন্তু ভেতরে এই একই হিসাব।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="নিজের app-এর জন্য API: REST না GraphQL"
+  rows={[
+    {
+      option: 'REST, প্রতিটা resource আলাদা',
+      benefits: 'সবাই চেনে; HTTP cache আর CDN বিনা চেষ্টায়; প্রতিটা request-এর খরচ আন্দাজ করা যায়।',
+      costs: 'একটা screen-এ অনেক request বা অকাজের data; screen বদলালে backend বদলাতে হয়।',
+      chooseWhen: 'Public API, একটা বা দুটো client, data-র আকার সরল।',
+    },
+    {
+      option: 'GraphQL',
+      benefits: 'Client নিজে আকার বলে; এক request; schema-ই চুক্তি; version ছাড়া ধীরে ধীরে বদলানো।',
+      costs: 'N+1, ভারী query, cache আর monitoring-এ বাড়তি কাজ; নতুন tool আর নিয়ম শিখতে হয়।',
+      chooseWhen: 'নিজের অনেক client, দ্রুত বদলানো screen, পেছনে অনেক data source।',
+    },
+    {
+      option: 'GraphQL + persisted query',
+      benefits: 'শুধু চেনা query চলে, তাই ভারী query-র ভয় কম; GET দিয়ে CDN cache-ও সম্ভব।',
+      costs: 'Build-এর সময় query তুলে server-এ পাঠানোর ধাপ লাগে; বাইরের কেউ নিজের query চালাতে পারে না।',
+      chooseWhen: 'শুধু নিজের web আর mobile app ব্যবহার করে।',
+    },
+    {
+      option: 'দুটোই: ভেতরে GraphQL, বাইরে REST',
+      benefits: 'প্রত্যেক ধরনের client নিজের সুবিধা পায়; নিচে একই business logic।',
+      costs: 'দুটো API রাখা, দুই রকম নিয়ম আর document।',
+      chooseWhen: 'বড় product, নিজের app আর partner দুই-ই আছে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **GitHub:** একই data-র REST আর GraphQL API দুটোই দেয়। GraphQL-এ request-এর বদলে query-র হিসাবে খরচ গোনে।
+- **Shopify:** দোকানের app বানানোর জন্য GraphQL API, আর query-র cost-ভিত্তিক rate limit।
+- **Meta:** GraphQL এখানেই mobile app-এর জন্য তৈরি হয়েছিল, পরে খোলা মানক হয়েছে।
+- **Next.js আর React দল:** অনেক সময় একটা GraphQL layer কয়েকটা REST service-এর সামনে বসায়, frontend-এর সুবিধার জন্য।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** প্রায়ই না। একটা React app আর একটা Node.js server হলে ভালো REST, দরকারমতো `?include=` বা একটা-দুটো page endpoint যথেষ্ট। GraphQL ভাবো যখন দ্বিতীয়-তৃতীয় client (mobile) এসেছে, আর প্রতিটা screen-এর জন্য backend বদলানো বড় ঝামেলা হয়ে গেছে।
+
+## সাধারণ ভুল
+
+1. **Loader ছাড়া list-এর সাথের field।** 1 + N query; প্রথম দিন কেউ টের পায় না, traffic বাড়লে database বসে যায়।
+2. **সব request-এ একই loader।** এক user-এর cache-এ রাখা data আরেক user পেয়ে যায়।
+3. **Public API-তে depth আর cost-এর সীমা না রাখা।** একটা request-ই server বসিয়ে দেয়।
+4. **শুধু endpoint-এ অনুমতি যাচাই।** Login করা যে কেউ nested field দিয়ে অন্যের phone বা address পর্যন্ত পৌঁছে যায়।
+5. **HTTP status দেখে monitoring।** GraphQL-এর error 200-এর ভেতরে লুকিয়ে থাকে।
+6. **Database-এর table হুবহু schema বানানো।** REST-এর মতোই, client যা দেখে তা বেছে নেওয়া আকার হওয়া উচিত।
+7. **ছোট, এক client-এর app-এ শুধু নতুনত্বের জন্য GraphQL।** লাভ কম, দাম পুরো।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'GraphQL: typed schema, সাধারণত একটা endpoint, আর client query-তে বলে ঠিক কোন field আর সাথের জিনিস লাগবে। উত্তর query-র আকারে।',
+    'Query চলে parse → validate (schema-র সাথে) → execute (প্রতিটা field-এর resolver, parent-এর ফল child-এ)। Mutation বদলায়, subscription ঘটনা ঠেলে পাঠায়।',
+    'N+1: list-এর প্রতিটা জিনিসের জন্য আলাদা query। DataLoader একই tick-এর সব id জমিয়ে একটা IN query করে; প্রতি request-এ নতুন loader।',
+    'Error: সাধারণত HTTP 200, সাথে data আর errors; একটা field ব্যর্থ হলে বাকি data আসে (partial)। Client আর monitoring দুটোকেই errors দেখতে হয়।',
+    'Cache কঠিন (একটা POST URL): client-এর normalized cache, persisted query, server-এর ভেতরের cache। ভারী query আটকাতে depth, cost, first-এর সীমা আর field-ভিত্তিক অনুমতি।',
+    'নতুন field যোগ নিরাপদ, পুরোনোটা @deprecated দিয়ে ধীরে সরাও। নিজের অনেক client হলে GraphQL; public বা সরল API-তে REST।',
+  ]}
+/>
+
+## এরপর কী
+
+REST আর GraphQL দুটোই মূলত browser আর mobile app-এর জন্য, JSON আর HTTP-র ওপর। কিন্তু দোকান বড় হলে order service, warehouse service আর payment service নিজেদের মধ্যে প্রতি সেকেন্ডে হাজার হাজার বার কথা বলবে। সেখানে মানুষ পড়ে না, শুধু program।
+
+সেখানে কি অন্য service-এর function ডাকাটা নিজের function ডাকার মতোই হতে পারে? দ্রুত, typed, নিজে থেকে বানানো client-সহ? আর network-এর ওপারের function কেন কখনো পুরোপুরি নিজের function-এর মতো হয় না? পরের lesson: <LessonLink id="m03-l03-rpc-grpc" />।

@@ -1,0 +1,390 @@
+import { JourneyFlowDiagram, JourneyLab } from './diagrams';
+import { revisitCode, revisitInput, revisitOutput, revisitPython, servertimingCode, servertimingInput, servertimingOutput, servertimingPython, timingCode, timingInput, timingOutput, timingPython } from './code';
+
+## আজকের সমস্যা
+
+M02-তে নয়টা lesson-এ তুমি নয়টা আলাদা টুকরো শিখেছ: IP আর port, DNS, TCP, HTTP, HTTP/2 আর HTTP/3, TLS, proxy, Nginx আর CDN (<LessonLink id="m02-l09-cdn" />)।
+
+কিন্তু customer এসব আলাদা করে দেখে না। সে শুধু browser-এ `shop.example.com` লেখে, Enter চাপে, আর কিছুক্ষণ পরে product-এর তালিকা দেখে।
+
+এখন ধরো customer বলল: "আপনার site ধীর।" তুমি কোথায় দেখবে?
+
+- DNS ধীর? Server দূরে? Certificate-এ সমস্যা? CDN কাজ করছে না? Database ধীর?
+- প্রতিটার সমাধান আলাদা। ভুল জায়গায় সময় দিলে কিছুই বদলাবে না।
+
+প্রশ্ন: **Enter চাপা থেকে page দেখা পর্যন্ত ঠিক কোন ক্রমে কী ঘটে, আর প্রতিটা ধাপে কত সময় যায়?**
+
+## এক লাইনে উত্তর
+
+একটা page আসে পাঁচটা ধাপে: DNS দিয়ে নাম থেকে IP, সেই IP-র সাথে TCP আর TLS connection, HTML, HTML-এ লেখা CSS আর JavaScript, তারপর JavaScript-এর API call। প্রতিটা ধাপের সময় = কতগুলো round trip × প্রতিটা কত লম্বা + server-এর নিজের সময়। Page দ্রুত করা মানে কোনো ধাপের round trip ছোট করা বা ধাপটাই বাদ দেওয়া।
+
+## সহজ উদাহরণ
+
+তুমি প্রথমবার একটা বড় পাইকারি বাজারের এক দোকান থেকে মাল কিনবে।
+
+1. দোকানের নাম জানো, ঠিকানা জানো না। তাই আগে কাউকে জিজ্ঞেস করে ঠিকানা নাও (**DNS**)।
+2. বাজারের গেটে পরিচয় দেখিয়ে ঢোকো, দোকানদারও তোমাকে নিজের লাইসেন্স দেখায় (**TCP আর TLS**)।
+3. দোকানের সামনের কাউন্টার থেকে আজকের তালিকা চাও। তালিকা রোজ বদলায়, তাই কাউন্টারের লোক ভেতরের অফিস থেকে নতুনটা আনে (**HTML**)।
+4. তালিকা দেখে বোঝো কোন কোন জিনিস লাগবে। সাধারণ জিনিসগুলো কাউন্টারেই মজুত, সাথে সাথে দেয় (**CSS আর JS, edge-এর cache থেকে**)।
+5. তোমার জন্য আলাদা দাম জানতে চাইলে কাউন্টার গুদামে খোঁজ নেয় (**API, origin আর database**)।
+
+পরের দিন আবার গেলে ঠিকানা মনে আছে, সাধারণ জিনিস ঘরেই আছে। শুধু আজকের তালিকা আর দাম জানতে হয়।
+
+উদাহরণ কোথায় মেলে না:
+
+- বাজারে একবারে একটা কাজ। Browser এক connection-এ অনেকগুলো file একসাথে চাইতে পারে (HTTP/2)।
+- আসল বাজারে প্রতিটা ধাপে কয়েক মিনিট। এখানে কয়েক millisecond, আর সবচেয়ে বড় খরচ হলো আসা-যাওয়ার সংখ্যা, কথার পরিমাণ না।
+
+## ধাপে ধাপে
+
+এই lesson-এর পুরো হিসাব একজন Dhaka-র customer-এর জন্য, সংখ্যাগুলো আগের lesson-গুলোর মতোই উদাহরণ: কাছের CDN edge 10 ms দূরে, Singapore-এর origin 60 ms দূরে, পুরো DNS lookup 130 ms।
+
+M02-এর শেষে দোকানের architecture এমন: customer → DNS → CDN edge → Nginx → Node.js → database। এটাই নিচের সব ধাপের মঞ্চ।
+
+### 1. Enter চাপার পরে, network-এর আগে
+
+Browser প্রথমে নিজের কাছে দেখে, কিছু কাজ আগে থেকেই করা আছে কি না।
+
+- **URL বোঝা:** `shop.example.com` লিখলে browser ধরে নেয় তুমি website চাও, আর সামনে scheme বসায়।
+- **HSTS:** এই domain আগে `Strict-Transport-Security` header দিয়ে থাকলে বা preload তালিকায় থাকলে, browser সরাসরি `https://`-এ যায়। `http://`-এর একটা অপ্রয়োজনীয় redirect বাঁচে, আর পথের কেউ মাঝখানে ঢুকতে পারে না (<LessonLink id="m02-l06-tls-https" />)।
+- **Browser-এর cache:** page বা file আগে রাখা থাকলে আর মেয়াদ থাকলে network-এ যাওয়াই লাগে না।
+
+প্রথম visit-এ এর কিছুই নেই। তাই সব ধাপ পুরোটা হয়।
+
+### 2. DNS: নাম থেকে edge-এর IP
+
+Browser-এর নিজের DNS cache খালি। Operating system-এর cache-ও খালি। তাই প্রশ্ন যায় resolver-এর কাছে (ISP-এর বা 1.1.1.1-এর মতো)।
+
+Resolver-এর cache-এও নেই ধরো। তখন সে পুরো পথ ঘোরে (<LessonLink id="m02-l02-dns" />):
+
+1. Root server বলে: `.com`-এর server ওখানে।
+2. `.com`-এর TLD server বলে: `example.com`-এর authoritative server ওখানে।
+3. Authoritative server উত্তর দেয়: `shop.example.com` আসলে একটা CNAME, `shop.cdn.example.net`।
+4. Resolver এবার CDN-এর নামটা খোঁজে। CDN-এর DNS দেখে প্রশ্নটা Dhaka-র দিক থেকে এসেছে, আর দেয় কাছের edge-এর IP: `203.0.113.10`।
+
+খেয়াল করো: customer origin-এর IP কখনো দেখেই না। সে শুধু edge-কে চেনে। এই উদাহরণে পুরো খোঁজে লাগে 130 ms। Resolver উত্তরটা TTL পর্যন্ত মনে রাখে, তাই একই এলাকার পরের customer অনেক কম সময়ে পায়।
+
+### 3. TCP আর TLS: কাছের edge-এর সাথে
+
+এবার browser `203.0.113.10`-এর port 443-এ connection খোলে।
+
+- **TCP handshake:** SYN যায়, SYN-ACK আসে। এক round trip, 10 ms। তারপরেই browser data পাঠাতে পারে (<LessonLink id="m02-l03-tcp-udp" />)।
+- **TLS 1.3 handshake:** browser ClientHello পাঠায়। তাতে SNI-তে লেখা `shop.example.com`, যাতে edge ঠিক certificate বাছে। সাথে <Term name="ALPN">TLS handshake-এর সময় client জানায় কোন কোন protocol বোঝে (যেমন h2, http/1.1), আর server একটা বেছে নেয়; আলাদা round trip লাগে না।</Term>-এ লেখা "h2 আর http/1.1 বুঝি"। Edge certificate পাঠায়, h2 বাছে। Browser certificate যাচাই করে: নাম মেলে, মেয়াদ আছে, বিশ্বস্ত CA-র সই। আরও এক round trip, 10 ms।
+
+মোট 20 ms। Edge কাছে না থাকলে এই দুটো round trip Singapore পর্যন্ত যেত: 2 × 60 = 120 ms। CDN-এর প্রথম লাভ এখানেই।
+
+HTTP/3 হলে QUIC দুটো handshake একসাথে করে, এক round trip। কিন্তু প্রথম visit-এ browser সাধারণত জানেই না HTTP/3 আছে; সেটা জানে আগের response-এর `Alt-Svc` header বা DNS-এর HTTPS record থেকে (<LessonLink id="m02-l05-http2-http3" />)।
+
+### 4. HTML: edge যায় origin-এ
+
+Connection encrypted, HTTP/2 চলছে। Browser পাঠায় `GET /`।
+
+HTML-এর ভেতরেই লেখা থাকে কোন version-এর JavaScript চালাতে হবে। তাই origin HTML-কে খুব ছোট cache দেয় বা `no-cache` (রাখা যাবে, কিন্তু প্রতিবার যাচাই করতে হবে)। ফলে edge নিজের কাছে থেকে দিতে পারে না, origin-এ যায় (<LessonLink id="m02-l09-cdn" />)।
+
+এখানে দুটো জিনিস সময় বাঁচায়:
+
+- Edge আর origin-এর মধ্যে connection আগে থেকে খোলা থাকে। নতুন TCP বা TLS লাগে না, শুধু এক round trip: 60 ms।
+- Origin-এর Nginx `location /` মিলিয়ে disk থেকে `index.html` পাঠায়, gzip করে, `ETag` বসিয়ে। প্রায় 5 ms (<LessonLink id="m02-l08-nginx" />)।
+
+এই ধাপ: browser থেকে edge 10 + edge থেকে origin 60 + Nginx 5 = 75 ms।
+
+### 5. HTML থেকে page: CSS, JavaScript আর একই connection
+
+HTML আসতে শুরু করলেই browser পড়তে থাকে। পড়তে পড়তে দেখে:
+
+```html
+<link rel="stylesheet" href="/assets/style.8e1d47.css">
+<script type="module" src="/assets/app.3f9c2a.js"></script>
+```
+
+- দুটো file-ই একই domain-এ, তাই নতুন DNS, TCP বা TLS লাগে না। একই HTTP/2 connection-এ দুটো request একসাথে যায় (multiplexing)।
+- নামের ভেতরে content-এর hash, তাই origin এদের এক বছরের `immutable` cache দিয়েছে। Edge-এ আছে: HIT। এক round trip, 10 ms।
+- CSS না আসা পর্যন্ত browser page আঁকে না, নইলে style ছাড়া page একবার দেখিয়ে আবার বদলাতে হতো। এ কারণে CSS-কে render আটকানো file বলা হয়।
+
+অন্য domain-এর file হলে (ধরো `fonts.example.net`) সেই domain-এর জন্য আবার DNS, TCP আর TLS। প্রতিটা নতুন domain মানে কয়েকটা বাড়তি round trip।
+
+### 6. API call: Nginx, Node.js আর database
+
+JavaScript চালু হয়ে product-এর তালিকা চায়: `fetch('/api/products')`। Request যায় সেই একই connection-এ।
+
+- **Edge:** নিয়ম আছে `/api/` cache হবে না (BYPASS), কারণ উত্তর user ভেদে আলাদা হতে পারে, আর দাম বা stock বদলায়। তাই origin-এ পাঠায়: 60 ms।
+- **Nginx:** `location /api/` মিলিয়ে `proxy_pass` করে Node.js-এ। সাথে `X-Forwarded-For`-এ customer-এর আসল IP (<LessonLink id="m02-l07-forward-reverse-proxy" />)।
+- **Node.js:** database থেকে product পড়ে, JSON বানায়। এখানে ধরো 40 ms।
+- উত্তর একই পথে ফেরে: Node.js → Nginx → edge → browser।
+
+এই ধাপ: 10 + 60 + 40 = 110 ms। JSON হাতে পেয়ে JavaScript তালিকাটা page-এ আঁকে। Customer এখন product দেখছে।
+
+### 7. সব মিলিয়ে: waterfall পড়া
+
+ধাপগুলো একটার পর একটা সময়ের দাগে বসালে একটা ছবি হয়, যার নাম <Term name="Waterfall">একটা page load-এর প্রতিটা request কখন শুরু হলো আর কতক্ষণ চলল তা সময়ের দাগে পরপর সাজানো ছবি; কোন ধাপ কোনটার জন্য অপেক্ষা করে তা চোখে পড়ে।</Term>।
+
+| ধাপ | কী অপেক্ষা করে | সময় |
+|---|---|---|
+| DNS | Root → TLD → authoritative → CDN-এর DNS | 130 ms |
+| TCP + TLS | কাছের edge-এর সাথে 2 round trip | 20 ms |
+| HTML | Edge → origin → Nginx | 75 ms |
+| CSS আর JS | Edge-এর cache, 1 round trip | 10 ms |
+| API | Edge → origin → Node.js → database | 110 ms |
+| **মোট** | | **345 ms** |
+
+প্রতিটা ধাপে দুটো আলাদা অংশ। **Network-এর অংশ** = round trip-এর সংখ্যা × দূরত্ব। **Server-এর অংশ** = Nginx বা Node.js-এর নিজের সময়। প্রতিটা request-এর জন্য browser একটা বিশেষ সংখ্যা দেখায়: <Term name="Time to First Byte">Request পাঠানো থেকে response-এর প্রথম byte আসা পর্যন্ত সময়; network-এর round trip আর server-এর উত্তর বানানোর সময় দুটোই এর ভেতরে।</Term> (TTFB)।
+
+এখানে সবচেয়ে বড় দুটো অংশ DNS আর origin পর্যন্ত দুইবার যাওয়া (2 × 60 = 120 ms)। Server-এর নিজের সময় মাত্র 45 ms।
+
+আসল page-এ ধাপগুলো কিছুটা একটার ওপর আরেকটা পড়ে (HTML পুরো আসার আগেই CSS চাওয়া শুরু হয়), আর bandwidth আর JavaScript চালানোর সময়ও যোগ হয়। কিন্তু ক্রম আর মূল খরচ একই।
+
+### 8. দ্বিতীয় visit: কী বাদ যায়
+
+পরের দিন একই customer আসে।
+
+- **DNS:** browser-এর নিজের cache-এর মেয়াদ হয়তো শেষ, কিন্তু resolver-এর cache-এ আছে। 130 থেকে 10 ms।
+- **TCP + TLS:** নতুন connection, তাই আবার 20 ms। (TLS-এর session resumption-এ certificate পাঠানো বাদ যায়, কিন্তু round trip একই থাকে।)
+- **HTML:** browser-এর কাছে আছে, কিন্তু `no-cache`, তাই `If-None-Match` দিয়ে জিজ্ঞেস করে। না বদলালে origin দেয় `304 Not Modified`, body ছাড়া। এই যাচাইয়ের নাম <Term name="Revalidation">Cache-এ রাখা copy ব্যবহারের আগে server-কে জিজ্ঞেস করা "এটা কি এখনো ঠিক আছে?"; না বদলালে server body ছাড়া 304 দেয়।</Term>। Round trip একই 75 ms, কিন্তু byte প্রায় শূন্য।
+- **CSS আর JS:** browser-এর cache-এ, `immutable`, মেয়াদ এক বছর। Request-ই যায় না: 0 ms।
+- **API:** নতুন data, তাই আবার 110 ms।
+
+মোট 215 ms। আর download 268 KB থেকে কয়েক দশ byte (code sample 2)।
+
+### 9. কোথায় ভাঙতে পারে, আর কেমন দেখায়
+
+প্রতিটা ধাপ ভাঙলে customer আলাদা চেহারার error দেখে। চেহারা দেখেই ধাপ চেনা যায়।
+
+| ধাপ | কী ভাঙল | Customer কী দেখে |
+|---|---|---|
+| DNS | নাম নেই, বা DNS provider বন্ধ | "This site can't be reached", `ERR_NAME_NOT_RESOLVED` |
+| TCP | Server বন্ধ বা firewall আটকায় | Connection refused, বা অনেকক্ষণ ঘুরে timeout |
+| TLS | Certificate-এর মেয়াদ শেষ বা নাম মেলে না | পুরো পাতা জুড়ে certificate-এর সতর্কতা |
+| Edge → origin | Origin বন্ধ বা ধীর | CDN-এর 502 বা 504 পাতা |
+| Nginx → Node.js | App বন্ধ বা ধীর | 502 Bad Gateway, 504 Gateway Timeout |
+| App বা database | Code-এ ভুল, query ব্যর্থ | 500, বা page আসে কিন্তু তালিকা খালি |
+
+### 10. ধীর page কীভাবে খুঁজবে
+
+অনুমান না করে প্রতিটা ধাপ মাপো।
+
+1. **Browser-এর DevTools → Network tab:** যেকোনো request-এ click করে Timing দেখো। সেখানে আলাদা করে দেখায় DNS lookup, initial connection, SSL, waiting for server response (TTFB) আর content download।
+2. **বড় অংশটা ধরো।** DNS বা connection বড় হলে সমস্যা পথে: CDN নেই, অনেক আলাদা domain, বা DNS-এর TTL খুব ছোট। Waiting বড় হলে সমস্যা origin-এ।
+3. **Origin-এর ভেতরে ঢোকো।** App response-এ <Term name="Server-Timing">Server যে HTTP header-এ জানায় request-টার কোন অংশে কত ms গেল (যেমন db;dur=35); browser-এর DevTools এটা দেখায়।</Term> header দিলে DevTools-এ দেখা যায় database-এ কত, বাকি code-এ কত (code sample 3)। পুরো trace-এর আলোচনা <LessonLink id="m15-l05-logs-metrics-traces" />-এ।
+
+একটা page-এ অনেক service থাকলে প্রতিটার সময় একসাথে মেলানো কঠিন হয়। তখন লাগে distributed tracing, যা পরে আসবে।
+
+## Video: পুরো যাত্রা
+
+<LessonVideo title="Video: Enter থেকে page, একটা request-এর পুরো যাত্রা" />
+
+## নিজে চালিয়ে দেখো
+
+পুরো যাত্রা ধাপে ধাপে। প্রতিটা component-এ click করে দেখো সে কী করে আর বন্ধ হলে কী হয়।
+
+<JourneyFlowDiagram />
+
+এবার নিজে অবস্থা বদলাও। London বেছে CDN বন্ধ আর চালু করে দেখো: কোন ধাপ কমে, কোনটা একটুও কমে না?
+
+<JourneyLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: প্রথম visit, Dhaka।** উদাহরণ সংখ্যা: edge 10 ms, origin 60 ms, DNS 130 ms, Nginx 5 ms, Node.js আর database 40 ms।
+
+<Calc
+  title="Enter থেকে product-এর তালিকা"
+  steps={[
+    { label: 'DNS, পুরো খোঁজ', expression: '130', result: '130 ms' },
+    { label: 'TCP + TLS 1.3, কাছের edge-এর সাথে', expression: '2 × 10', result: '20 ms' },
+    { label: 'HTML: edge → origin → Nginx', expression: '10 + 60 + 5', result: '75 ms' },
+    { label: 'CSS আর JS: edge-এ HIT', expression: '1 × 10', result: '10 ms' },
+    { label: 'API: edge → origin → Node.js → database', expression: '10 + 60 + 40', result: '110 ms' },
+    { label: 'মোট', expression: '130 + 20 + 75 + 10 + 110', result: '345 ms' },
+  ]}
+/>
+
+**হিসাব 2: CDN কতটা বাঁচায়, আর কতটা পারে না।** CDN না থাকলে প্রতিটা round trip Singapore পর্যন্ত: connection 2 × 60, HTML 60 + 5, file 60, API 60 + 40।
+
+<Calc
+  title="CDN ছাড়া বনাম CDN সহ"
+  steps={[
+    { label: 'Dhaka, CDN ছাড়া', expression: '130 + 120 + 65 + 60 + 100', result: '475 ms' },
+    { label: 'Dhaka, CDN সহ (হিসাব 1)', expression: '345', result: '345 ms, 27% কম' },
+    { label: 'London (origin 170 ms), CDN ছাড়া', expression: '130 + 340 + 175 + 170 + 210', result: '1,025 ms' },
+    { label: 'London, CDN সহ', expression: '130 + 20 + 185 + 10 + 220', result: '565 ms, 45% কম' },
+    { label: 'CDN সহও London বনাম Dhaka', expression: '(170 − 60) × 2', result: '220 ms বেশি' },
+  ]}
+/>
+
+CDN দূরের customer-কে বেশি বাঁচায়। কিন্তু HTML আর API-র জন্য origin পর্যন্ত যাওয়া থেকেই যায়, আর সেটাই London-এর বাকি 220 ms। এটা কমাতে হলে origin-কেই কাছে আনতে হয় (<LessonLink id="m12-l08-multi-region" />), বা কম origin call লাগে এমন page বানাতে হয়।
+
+**হিসাব 3: দ্বিতীয় visit।**
+
+<Calc
+  title="পরের দিন, একই customer"
+  steps={[
+    { label: 'DNS, resolver-এর cache', expression: '10', result: '10 ms' },
+    { label: 'TCP + TLS, নতুন connection', expression: '2 × 10', result: '20 ms' },
+    { label: 'HTML, 304 (round trip একই)', expression: '10 + 60 + 5', result: '75 ms' },
+    { label: 'CSS আর JS, browser-এর cache', expression: '0', result: '0 ms' },
+    { label: 'API', expression: '10 + 60 + 40', result: '110 ms' },
+    { label: 'মোট', expression: '10 + 20 + 75 + 0 + 110', result: '215 ms' },
+    { label: 'Download (code sample 2)', expression: '268,104 → 46 byte', result: '99.98% কম' },
+  ]}
+/>
+
+**হিসাব 4: HTTP/3-এর লাভ এখানে কত।** QUIC connection-এ এক round trip বাঁচায়।
+
+<Calc
+  title="HTTP/2 থেকে HTTP/3, Dhaka, CDN সহ"
+  steps={[
+    { label: 'বাঁচে এক round trip, কাছের edge-এর', expression: '1 × 10', result: '10 ms' },
+    { label: 'মোটের কত ভাগ', expression: '10 ÷ 345', result: '≈ 2.9%' },
+    { label: 'CDN ছাড়া London-এ একই বদল', expression: '170 ÷ 1,025', result: '≈ 16.6%' },
+  ]}
+/>
+
+একই optimization এক জায়গায় প্রায় কিছু না, আরেক জায়গায় বড়। তাই আগে মাপো, তারপর ঠিক করো কোথায় সময় দেবে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. একটা আসল URL-এর প্রতিটা ধাপ মাপা"
+  code={timingCode}
+  input={timingInput}
+  output={timingOutput}
+  python={timingPython}
+>
+
+Browser যা করে, সেটাই হাতে করা হয়েছে, আর প্রতিটা ধাপের সময় আলাদা করে মাপা হয়েছে:
+
+- **DNS:** এখানে OS-এর cache থেকে আসায় মাত্র কয়েক ms।
+- **TCP:** প্রায় 10 ms, মানে CDN-এর edge কাছেই।
+- **TLS:** এক round trip আর certificate যাচাইয়ের কাজ। Output-এ TLS 1.3 আর certificate-এর নাম দেখা যাচ্ছে।
+- **Request:** TTFB। `x-cache: HIT, HIT` মানে CDN-এর দুই স্তরেই file ছিল। একবার চালানোর সময় `HIT, MISS` আর 308 ms এসেছিল: কাছের edge-এ ছিল না, ভেতরের স্তর থেকে আনতে হয়েছে।
+- **Again:** একই connection-এ দ্বিতীয় request। DNS, TCP, TLS কিছুই লাগে না, শুধু এক round trip। Connection খোলা রাখা কেন জরুরি, এই সংখ্যাটাই দেখায়।
+
+এখানে `HEAD` ব্যবহার হয়েছে, যাতে body ছাড়া শুধু header আসে, আর header-এর শেষে ফাঁকা লাইন দেখেই বোঝা যায় response কোথায় শেষ।
+
+কোথায় লাগে: কোনো API বা third-party service ধীর মনে হলে এভাবে দেখো সময়টা DNS-এ, connection-এ না server-এ যাচ্ছে। `curl -w` দিয়েও একই কাজ করা যায়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. দ্বিতীয় visit: 304 আর browser-এর cache"
+  code={revisitCode}
+  input={revisitInput}
+  output={revisitOutput}
+  python={revisitPython}
+>
+
+Origin তিন রকম header দেয়, আর ছোট একটা "browser cache" সেগুলো মেনে চলে:
+
+- `/` (HTML): `no-cache` আর `ETag`। প্রথমবার 200, পরের দিন `If-None-Match` পাঠায় আর পায় 304, 0 byte।
+- `app.3f9c2a.js`: `immutable`, এক বছর। পরের দিন request-ই যায় না।
+- `/api/products`: `no-store`। প্রতিবার নতুন করে আসে।
+
+ফল: 268,104 byte থেকে 46 byte। সাথে একটা request পুরো বাদ।
+
+কোথায় লাগে: Vite বা Next.js build নিজেই file-এর নামে hash বসায়। তোমার কাজ server বা CDN-এ ঠিক header দেওয়া, আর DevTools-এ দেখে নেওয়া যে দ্বিতীয় visit-এ JS-এর পাশে "(disk cache)" বা "(memory cache)" লেখা আসছে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Server-Timing: origin-এর ভেতরে কত সময়"
+  code={servertimingCode}
+  input={servertimingInput}
+  output={servertimingOutput}
+  python={servertimingPython}
+>
+
+App নিজের ভেতরের সময় মেপে `Server-Timing` header-এ লিখে দেয়: database-এ কত (`db`), পুরো handler-এ কত (`app`)। Client নিজে মাপে মোট কত অপেক্ষা করল।
+
+- মোট অপেক্ষা থেকে app-এর সময় বাদ দিলে বাকিটা app-এর বাইরে: network, HTTP layer।
+- এখানে সব এক machine-এ, তাই বাইরের অংশ কয়েক ms। আসল দোকানে customer-এর দিক থেকে মাপলে তাতে edge আর origin-এর round trip-ও ঢুকবে।
+- `setTimeout(35)` বা `asyncio.sleep(0.035)` চাইলেও কখনো কখনো 40-50 ms লাগে, কারণ timer ঠিক সময়ে জাগে না। Header সেটাই দেখায় যা আসলে ঘটেছে।
+
+কোথায় লাগে: DevTools-এর Timing tab-এ এই সংখ্যা নিজে থেকেই দেখায়। Customer "ধীর" বললে এক নজরে বোঝা যায় দোষ database-এর, না network-এর। Header-এ শুধু সময় রাখো, query বা ভেতরের নাম না, কারণ এটা সবাই দেখতে পায়।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Page দ্রুত করার রাস্তা, কোন ধাপে কাজ করে"
+  rows={[
+    {
+      option: 'CDN (edge-এ TLS আর static file)',
+      benefits: 'Connection আর file-এর round trip কাছের edge-এর; দূরের customer সবচেয়ে বেশি লাভবান।',
+      costs: 'HTML আর API-র origin trip থেকে যায়; আরেকটা নির্ভরতা আর header-এর ভুলের ঝুঁকি।',
+      chooseWhen: 'প্রায় সব public site-এ, বিশেষ করে customer ছড়িয়ে থাকলে।',
+    },
+    {
+      option: 'ঠিক cache header (hash-ওয়ালা file-এ immutable, HTML-এ ETag)',
+      benefits: 'দ্বিতীয় visit-এ file-এর request বাদ, HTML-এ body বাদ; খরচ প্রায় শূন্য।',
+      costs: 'ভুল হলে পুরোনো file বা অন্যের data; build-এ hash লাগবে।',
+      chooseWhen: 'সবসময়। এটা প্রথম কাজ।',
+    },
+    {
+      option: 'কম origin call (প্রথম data HTML-এর ভেতরে, বা server-side render)',
+      benefits: 'API-র আলাদা round trip বাদ; দূরের customer-এর জন্য বড় লাভ।',
+      costs: 'Server-এ বেশি কাজ; HTML-এর cache আরও কঠিন হয়।',
+      chooseWhen: 'প্রথম screen-এর data সবার জন্য দরকারি আর origin দূরে।',
+    },
+    {
+      option: 'HTTP/3 আর preconnect',
+      benefits: 'নতুন connection-এ একটা round trip কম; preconnect অন্য domain-এর handshake আগেভাগে সেরে রাখে।',
+      costs: 'কাছের edge থাকলে লাভ সামান্য; প্রথম visit-এ HTTP/3 প্রায়ই চলে না।',
+      chooseWhen: 'Mobile বা দূরের customer বেশি; page-এ অন্য domain-এর জরুরি file আছে।',
+    },
+    {
+      option: 'আরেকটা region-এ origin',
+      benefits: 'HTML আর API-র round trip-ও ছোট।',
+      costs: 'Data কোথায় থাকবে, কীভাবে মিলবে: অনেক জটিলতা আর খরচ।',
+      chooseWhen: 'অনেক customer দূরের দেশে, আর বাকি সব রাস্তা শেষ।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **"What happens when you type a URL" interview প্রশ্ন:** প্রায় প্রতিটা web developer interview-তে কোনো না কোনো রূপে আসে। এই lesson-এর পাঁচ ধাপ সেই উত্তরের কাঠামো।
+- **DevTools-এর Network tab আর Lighthouse:** waterfall আর TTFB দেখায়। Core Web Vitals-এর মতো মাপ এই ধাপগুলোর ওপরেই দাঁড়ায়।
+- **`<link rel="preconnect">`:** HTML-এ লিখে browser-কে বলা যায় অন্য domain-এর (font, payment SDK) DNS, TCP আর TLS আগেভাগে সেরে রাখতে।
+- **Monitoring service:** অনেক uptime বা synthetic monitoring tool বিভিন্ন শহর থেকে ঠিক এই ধাপগুলো আলাদা করে মাপে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** মাপার অভ্যাস এখনই লাগবে। DevTools খুলে নিজের site-এর প্রথম আর দ্বিতীয় visit-এর waterfall দেখো। দ্বিতীয় visit-এ JS আর CSS cache থেকে না এলে header ঠিক করো। API ধীর হলে Server-Timing বসাও। এগুলোতে কোনো খরচ নেই।
+
+## সাধারণ ভুল
+
+1. **ধীর page দেখেই server বড় করা।** অনেক সময় দেরি DNS বা দূরত্বে; বড় server সেটা কমায় না। আগে waterfall দেখো।
+2. **শুধু নিজের computer থেকে মাপা।** তুমি হয়তো origin-এর কাছে, আর cache গরম। দূরের শহর আর প্রথম visit আলাদা করে মাপো।
+3. **অনেক আলাদা domain থেকে file আনা।** প্রতিটা নতুন domain-এ DNS, TCP আর TLS আবার।
+4. **HTML-এ লম্বা cache।** নতুন deploy-এর পরেও পুরোনো JS-এর নাম চলতে থাকে।
+5. **প্রথম screen-এর জন্য একটার পর একটা API call।** প্রতিটা call origin পর্যন্ত একটা পুরো round trip; তিনটা পরপর মানে তিনগুণ।
+6. **CDN থাকলেই সব দ্রুত ভাবা।** HTML আর API এখনো origin পর্যন্ত যায়।
+7. **শুধু গড় দেখা।** কিছু customer-এর DNS miss, কারও দূরের edge; p95 আর p99 দেখো (<LessonLink id="m01-l05-latency-throughput-percentiles" />)।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'একটা page পাঁচ ধাপে আসে: DNS (নাম থেকে edge-এর IP) → TCP আর TLS (কাছের edge-এর সাথে) → HTML → CSS আর JS → API।',
+    'প্রতিটা ধাপের সময় = round trip-এর সংখ্যা × দূরত্ব + server-এর সময়। উদাহরণে Dhaka থেকে প্রথম visit 345 ms, যার বড় অংশ DNS আর origin পর্যন্ত দুইবার যাওয়া।',
+    'CDN connection আর static file কাছে আনে, কিন্তু HTML আর API-র origin trip থেকে যায়; তাই London-এর customer CDN সহও 220 ms বেশি অপেক্ষা করে।',
+    'দ্বিতীয় visit: DNS cache, immutable file-এর request বাদ, HTML-এ ETag আর 304। উদাহরণে 345 থেকে 215 ms, আর 268 KB থেকে 46 byte।',
+    'ধীর page-এ অনুমান না: DevTools-এর Timing দিয়ে বড় ধাপ ধরো, origin-এর ভেতরে Server-Timing দিয়ে দেখো।',
+    'প্রতিটা ধাপের error-এর নিজের চেহারা: DNS-এ name not resolved, TLS-এ certificate সতর্কতা, origin বা app-এ 502, 504, 500।',
+  ]}
+/>
+
+## এরপর কী
+
+M02 শেষ। এখন তুমি জানো একটা request কীভাবে customer-এর browser থেকে তোমার Node.js পর্যন্ত পৌঁছায় আর ফেরে।
+
+কিন্তু শেষ ধাপটা খেয়াল করো: `GET /api/products`। এই URL কেমন হবে? Product যোগ করতে কোন method? এক page-এ 20টা product, পরের page কীভাবে চাইবে? Mobile app আর website কি একই API ব্যবহার করবে? ভুল করে একই order দুবার পাঠালে কী হবে?
+
+Request পৌঁছানো শিখেছ, এবার শিখবে request-টা কেমন হওয়া উচিত। M03 শুরু হচ্ছে API design দিয়ে: <LessonLink id="m03-l01-rest-api" />।

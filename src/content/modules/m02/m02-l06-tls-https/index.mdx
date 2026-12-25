@@ -1,0 +1,425 @@
+import { CertLab, EavesdropLab, HandshakeDiagram } from './diagrams';
+import { certcheckCode, certcheckInput, certcheckOutput, certcheckPython, httpsCode, httpsInput, httpsOutput, httpsPython, proxyCode, proxyInput, proxyOutput, proxyPython } from './code';
+
+## আজকের সমস্যা
+
+<LessonLink id="m02-l04-http-basics" />-এ দেখেছ, HTTP request wire-এ খোলা লেখা। `POST /api/orders`, `Cookie: session=…`, body-তে address আর phone number: সবই সাধারণ অক্ষরে যায়।
+
+এখন একজন customer Dhanmondi-র একটা café-তে বসে তোমার দোকানে অর্ডার দিচ্ছে। Wi-Fi খোলা, password নেই। তার packet যাচ্ছে café-র router, ISP-র কয়েকটা router, তারপর তোমার server।
+
+এই পথে যে কেউ তিনটা জিনিস করতে পারে।
+
+1. **পড়া:** cookie কপি করে নিলে সে customer হয়ে login থাকতে পারে।
+2. **বদলানো:** delivery address বদলে দেওয়া, বা page-এ নিজের script ঢুকিয়ে দেওয়া।
+3. **সাজা:** নিজেকে তোমার server সাজিয়ে পুরো নকল checkout page দেখানো।
+
+<LessonLink id="m02-l05-http2-http3" />-এ বারবার TLS-এর কথা এসেছে: browser HTTP/2 শুধু HTTPS-এ চালায়, QUIC-এর ভেতরে TLS 1.3 জোড়া। আজ দেখব সেটা ভেতরে কী করে।
+
+প্রশ্ন: **অচেনা, অবিশ্বস্ত পথ দিয়ে কীভাবে এমনভাবে কথা বলা যায় যে কেউ পড়তে, বদলাতে বা সাজতে না পারে?**
+
+## এক লাইনে উত্তর
+
+TLS হলো TCP-র ওপরের একটা স্তর। Handshake-এ দুই পক্ষ খোলা পথেই একটা গোপন key ঠিক করে, আর server একটা certificate দেখিয়ে প্রমাণ করে যে সে আসলেই ওই domain-এর মালিক। তারপর সব data ওই key দিয়ে encrypted আর যাচাই-চিহ্ন সহ যায়। HTTPS মানে এই TLS-এর ভেতর দিয়ে চলা HTTP।
+
+## সহজ উদাহরণ
+
+তুমি courier-এ একটা দামি জিনিস পাঠাচ্ছ।
+
+- **তালা দেওয়া বাক্স:** পথের কেউ খুলে দেখতে পারে না। (Encryption)
+- **Seal করা ঢাকনা:** কেউ খুললে seal ছিঁড়ে যায়, প্রাপক বুঝে ফেলে। (Integrity)
+- **প্রাপকের NID যাচাই:** courier জিনিস দেওয়ার আগে দেখে যে লোকটা আসলেই প্রাপক, আর NID-টা সরকারের দেওয়া, নিজের বানানো না। (Certificate আর CA)
+
+উদাহরণ কোথায় মেলে না:
+
+- বাক্সের গায়ে **ঠিকানা লেখা থাকে**, সবাই দেখে। HTTPS-এও IP address দেখা যায়, আর সাধারণত domain-ও।
+- NID শুধু প্রমাণ করে **লোকটা কে**, সে সৎ কি না না। Certificate-ও শুধু প্রমাণ করে তুমি domain-এর মালিকের সাথে কথা বলছ। প্রতারক site-এরও বৈধ certificate থাকতে পারে।
+- আসল TLS-এ তালার চাবি আগে থেকে কারো কাছে থাকে না। দুই পক্ষ খোলা পথেই চাবি বানায়। এটাই সবচেয়ে চমকপ্রদ অংশ, আর courier-এর জগতে এর কোনো মিল নেই।
+
+## ধাপে ধাপে
+
+### 1. TLS কী, HTTPS কী
+
+<Term name="TLS">Transport Layer Security: TCP-র ওপরের একটা স্তর, যা data encrypted রাখে, পথে বদলানো ধরে ফেলে আর server-এর পরিচয় প্রমাণ করে।</Term>
+
+<Term name="HTTPS">TLS-এর ভেতর দিয়ে চলা HTTP; সাধারণত port 443।</Term>
+
+```text
+HTTP          HTTPS
+──────        ──────
+HTTP          HTTP        ← একই method, status, header
+              TLS         ← নতুন স্তর
+TCP           TCP
+IP            IP
+```
+
+HTTP-র ভেতরে কিছুই বদলায় না। তোমার Express বা FastAPI route একই থাকে। TLS শুধু HTTP-র byte-গুলো নিয়ে encrypt করে TCP-কে দেয়, আর ওপাশে খুলে HTTP-কে ফেরত দেয়।
+
+আগে এর নাম ছিল SSL। SSL-এর সব version অনেক আগেই অনিরাপদ ঘোষণা করা হয়েছে। লোকে এখনো "SSL certificate" বলে, কিন্তু আসলে চলে TLS 1.2 বা 1.3।
+
+পথে বসে দুই পক্ষকে ধোঁকা দেওয়াকে বলে <Term name="Man-in-the-middle">পথে বসে দুই পক্ষের কথা পড়া বা বদলানো, আর দুই দিককে বোঝানো যে সে-ই অন্য পক্ষ।</Term> TLS-এর পুরো নকশা এই আক্রমণ থামানোর জন্য।
+
+### 2. দুই রকম key, দুই কাজ
+
+**কাজ 1: data দ্রুত encrypt করা।** এর জন্য <Term name="Symmetric Encryption">একই key দিয়ে তালা দেওয়া আর খোলা; দ্রুত, কিন্তু দুই পক্ষকে আগে থেকে key জানতে হয়।</Term> TLS-এ AES-GCM বা ChaCha20-Poly1305। এগুলো encrypt করার সাথে সাথে প্রতিটা টুকরার একটা যাচাই-চিহ্নও বানায়। একটা byte বদলালে চিহ্ন মেলে না, প্রাপক connection ভেঙে দেয়। Integrity এভাবেই আসে।
+
+সমস্যা: café-র Wi-Fi-তে বসা customer-এর browser আর তোমার server আগে কখনো কথা বলেনি। একই key কোথা থেকে আসবে? Key খোলা পথে পাঠালে পথের লোকও পেয়ে যাবে।
+
+**কাজ 2: পরিচয় প্রমাণ।** এর জন্য একজোড়া key।
+
+- <Term name="Private Key">একজোড়া key-র গোপন অংশ, যা শুধু মালিকের কাছে থাকে; এটা দিয়ে sign করা হয়।</Term>
+- <Term name="Public Key">একজোড়া key-র যে অংশ সবাইকে দেওয়া যায়; এটা দিয়ে sign যাচাই হয়, কিন্তু sign বানানো যায় না।</Term>
+
+তোমার server private key দিয়ে কিছু একটা sign করে। Browser public key দিয়ে মিলিয়ে দেখে। মিললে প্রমাণ হলো: যার কাছে private key, সে-ই পাঠিয়েছে। Public key থেকে private key বের করা বাস্তবে অসম্ভব, তাই নকল sign বানানো যায় না।
+
+**কাজ 3: খোলা পথে গোপন key ঠিক করা।** এর জন্য <Term name="Key Exchange">খোলা পথে কিছু প্রকাশ্য সংখ্যা বিনিময় করে দুই পক্ষের একই গোপন key হিসাব করা, যা পথের লোক বের করতে পারে না।</Term>
+
+TLS 1.3-এ এটা হয় ECDHE দিয়ে (Elliptic-curve Diffie-Hellman, ephemeral)।
+
+1. Browser একটা এলোমেলো গোপন সংখ্যা বানায়, তা থেকে একটা প্রকাশ্য অংশ হিসাব করে পাঠায়।
+2. Server নিজেও তাই করে।
+3. দুই পক্ষ "নিজের গোপন + অন্যের প্রকাশ্য" মিলিয়ে হিসাব করে। গণিতের নিয়মে দুই দিকে একই ফল আসে।
+4. পথের লোক দুটো প্রকাশ্য অংশই দেখেছে। কিন্তু কোনো গোপন অংশ ছাড়া একই ফলে পৌঁছানো বাস্তবে অসম্ভব।
+
+ফল থেকে symmetric key বানানো হয়। বাকি সব data সেই key দিয়ে যায়।
+
+তাহলে দুটো কেন? Public key-র হিসাব ধীর, শুধু handshake-এ কয়েকবার লাগে। Symmetric encryption অনেক দ্রুত, আর আধুনিক CPU-তে এর জন্য বিশেষ instruction আছে। তাই key pair দিয়ে পরিচয় আর key ঠিক করা, symmetric key দিয়ে data।
+
+### 3. Forward secrecy: আজকের key চুরি, কালকের রেকর্ড নিরাপদ
+
+"Ephemeral" মানে প্রতিটা connection-এর জন্য নতুন এলোমেলো সংখ্যা, কাজ শেষে মুছে ফেলা। Server-এর স্থায়ী private key শুধু sign করে, কোনো data encrypt করে না।
+
+ফলে <Term name="Forward Secrecy">প্রতিটা connection-এর key আলাদা আর কাজ শেষে মুছে ফেলা হয়, তাই পরে server-এর private key চুরি হলেও পুরোনো রেকর্ড করা traffic খোলা যায় না।</Term>
+
+কেউ এক বছর ধরে তোমার দোকানের সব traffic রেকর্ড করল, তারপর server hack করে private key পেল। সে রেকর্ড খুলতে পারবে না। তবে এখন থেকে সে নিজেকে তোমার দোকান সাজাতে পারবে, তাই তখনই certificate বাতিল করে নতুন key বানাতে হয়।
+
+TLS 1.2 পর্যন্ত একটা পুরোনো পদ্ধতি চলত (RSA key exchange), যেখানে private key দিয়েই session key খোলা যেত। TLS 1.3 এটা পুরোপুরি বাদ দিয়েছে।
+
+### 4. Certificate আর CA: public key-টা আসলেই তোমার?
+
+একটা ফাঁক থেকে গেল। Server বলল "এই আমার public key"। কিন্তু café-র লোকও তো নিজের public key পাঠিয়ে বলতে পারে "আমিই shop.example.com"।
+
+সমাধান <Term name="Certificate">একটা domain-এর নাম, তার public key আর মেয়াদ লেখা একটা দলিল, যাতে একটা CA sign করে কথা দেয়।</Term>
+
+আর CA মানে <Term name="Certificate Authority">যে প্রতিষ্ঠান যাচাই করে যে domain তোমার, তারপর তোমার certificate-এ sign করে; browser আর OS-এ এদের root-এর তালিকা আগে থেকে থাকে।</Term>
+
+Certificate-এ যা থাকে:
+
+```text
+Subject Alternative Names: shop.example.com, www.shop.example.com
+Public key:                (EC P-256 key)
+Valid:                     not before ... not after ...
+Issuer:                    Some Issuing CA
+Signature:                 (Issuer-এর private key দিয়ে)
+```
+
+**Chain of trust।** Root CA-র private key খুব যত্নে offline রাখা হয়। Root একটা বা কয়েকটা intermediate CA-কে sign করে। Intermediate তোমার certificate (leaf) sign করে।
+
+```text
+shop.example.com (leaf)  ← sign করেছে →  Intermediate CA  ← sign করেছে →  Root CA
+     server পাঠায়                          server পাঠায়                   device-এ আগে থেকে
+```
+
+Browser leaf থেকে শুরু করে প্রতিটা sign মিলিয়ে ওপরে যায়। শেষে এমন একটা root-এ পৌঁছাতে হবে যা তার trust store-এ আছে (OS বা browser-এর সাথে আসা বিশ্বস্ত root-এর তালিকা)।
+
+**Server-কে leaf আর intermediate দুটোই পাঠাতে হয়।** Root পাঠাতে হয় না, device-এ আগে থেকে আছে। Intermediate না পাঠালে কিছু browser নিজে খুঁজে আনে, তাই browser-এ সব ঠিক দেখায়। কিন্তু Node.js, Python, curl আর অনেক mobile app খোঁজে না, ভেঙে যায়। Nginx-এ এজন্য `cert.pem` না, `fullchain.pem` দিতে হয়।
+
+### 5. Browser-এর তিন যাচাই
+
+Certificate পেলে browser দেখে:
+
+1. **Chain:** বিশ্বস্ত root পর্যন্ত sign-এর শিকল মেলে কি না। না মিললে `NET::ERR_CERT_AUTHORITY_INVALID`।
+2. **নাম:** যে domain খোলা হয়েছে, সেটা certificate-এর Subject Alternative Names তালিকায় আছে কি না। না থাকলে `NET::ERR_CERT_COMMON_NAME_INVALID`। Wildcard `*.shop.example.com` ঠিক একটা অংশ ঢাকে: `api.shop.example.com` চলবে, `shop.example.com` বা `v2.api.shop.example.com` না।
+3. **মেয়াদ:** আজকের তারিখ মেয়াদের মধ্যে কি না। না হলে `NET::ERR_CERT_DATE_INVALID`। User-এর phone-এর ঘড়ি ভুল থাকলেও এটা আসে।
+
+এর পরে handshake-এ server-এর sign মেলাতে হয়। এটাই প্রমাণ করে যে certificate চুরি করে আনা কপি না, server-এর কাছে আসলেই private key আছে।
+
+চতুর্থ একটা যাচাই আছে: certificate মেয়াদের আগেই বাতিল (revoke) হয়েছে কি না, যেমন key চুরি হলে। বাস্তবে এই যাচাই নির্ভরযোগ্য না: browser প্রায়ই উত্তর না পেলে চালিয়ে যায়। এজন্যই পুরো industry certificate-এর মেয়াদ ধাপে ধাপে ছোট করছে: চুরি হলেও certificate বেশিদিন কাজে লাগে না।
+
+### 6. Certificate কোথা থেকে আসে: ACME আর automation
+
+Let's Encrypt-এর মতো CA বিনা খরচে certificate দেয়, পুরোটা automation দিয়ে। নিয়মের নাম ACME।
+
+1. তোমার server-এর ACME client (যেমন certbot, বা Caddy-র ভেতরেরটা) CA-কে বলে "shop.example.com-এর certificate চাই"।
+2. CA বলে "প্রমাণ করো domain তোমার": একটা নির্দিষ্ট file `http://shop.example.com/.well-known/acme-challenge/…`-তে রাখো, অথবা DNS-এ একটা TXT record বসাও।
+3. CA নিজে সেটা খুঁজে দেখে। পেলে certificate দেয়।
+4. Client মেয়াদ শেষ হওয়ার অনেক আগেই নিজে থেকে নতুন certificate আনে।
+
+এখানে শুধু **domain-এর নিয়ন্ত্রণ** যাচাই হলো, ব্যবসা না। তাই তালা চিহ্ন মানে "এই site সৎ" না।
+
+মেয়াদ যত ছোট হচ্ছে, হাতে renew করা তত অসম্ভব হচ্ছে। Cloud load balancer, CDN আর Vercel-এর মতো platform এটা নিজে করে। নিজের server-এ certbot বা Caddy। আর মেয়াদ শেষের আগে alert রাখো।
+
+### 7. TLS 1.3 handshake: এক round trip
+
+TCP connection খোলার পরে (<LessonLink id="m02-l03-tcp-udp" />):
+
+```text
+Browser                                          Server
+   │── ClientHello ────────────────────────────────▶│  version, cipher, key share,
+   │                                                │  SNI: shop.example.com, ALPN: h2
+   │◀──────────────────────────────── ServerHello ──│  key share
+   │◀── { Certificate, CertificateVerify, Finished }│  { } = encrypted
+   │   যাচাই: chain, নাম, মেয়াদ, sign              │
+   │── { Finished } { GET /api/me } ───────────────▶│
+   │◀────────────────────────────── { 200 OK … } ───│
+```
+
+ClientHello-তে browser আগাম key share পাঠিয়ে দেয়, অনুমান করে যে server কোন ধরন বাছবে। তাই এক round trip-এই key ঠিক হয়ে যায়। TLS 1.2-তে এর জন্য দুই round trip লাগত।
+
+দুটো জিনিস ClientHello-তে খোলা যায়:
+
+- <Term name="SNI">Server Name Indication: TLS handshake-এর শুরুতে client জানায় কোন domain চায়, যাতে এক IP-তে অনেক site থাকলে server সঠিক certificate দিতে পারে।</Term> একটা CDN-এর একটা IP-র পেছনে হাজারো site থাকে, তাই এটা দরকার।
+- **ALPN:** browser বলে "h2 আর http/1.1 বুঝি", server একটা বাছে। HTTP/2 এভাবেই ঠিক হয় (<LessonLink id="m02-l05-http2-http3" section="7. Browser কীভাবে জানে কোন version" />)।
+
+**আবার ফিরে এলে:** server আগের connection-এ একটা session ticket দিয়ে রাখে। পরেরবার browser সেটা দেখিয়ে certificate যাচাই ছাড়াই key ঠিক করে (resumption)। চাইলে প্রথম request ClientHello-র সাথেই পাঠায় (0-RTT)। তবে আগের lesson-এ দেখেছ, 0-RTT replay হতে পারে, তাই শুধু নিরাপদ request।
+
+### 8. পথের লোক কী দেখে, কী দেখে না
+
+HTTPS-এ লুকানো: পুরো URL path আর query, সব header (cookie, Authorization সহ), body, status code।
+
+দেখা যায়:
+
+- **IP address আর port।** Router-দের packet পৌঁছাতে হলে পড়তেই হয়।
+- **Domain।** DNS প্রশ্নে (<LessonLink id="m02-l02-dns" />) আর ClientHello-র SNI-তে খোলা লেখা থাকে।
+- **কত বড়, কখন।** কোন page-এর response কত বড়, তা থেকে কখনো কখনো আন্দাজ করা যায় কী দেখা হচ্ছে।
+
+Domain-ও লুকাতে দুটো নতুন জিনিস আছে: encrypted DNS (DNS over HTTPS বা TLS), আর ECH (Encrypted Client Hello), যা SNI-কেও encrypt করে। ECH নতুন; কিছু browser আর CDN চালু করেছে, সবখানে না।
+
+### 9. HSTS আর mixed content
+
+**প্রথম request-এর ফাঁক।** User address bar-এ শুধু `shop.example.com` লিখল। Browser প্রথমে `http://`-তে যেতে পারে। তোমার server 301 দিয়ে `https://`-তে পাঠাবে। কিন্তু সেই প্রথম HTTP request খোলা। পথের লোক redirect-টাই আটকে দিয়ে user-কে HTTP-তে রেখে দিতে পারে, আর নিজে পেছনে তোমার সাথে HTTPS-এ কথা বলে। একে SSL stripping বলে।
+
+সমাধান <Term name="HSTS">Server-এর একটা header, যা browser-কে বলে এই domain-এ নির্দিষ্ট সময় ধরে শুধু HTTPS-এ আসতে, HTTP-তে কখনো না।</Term>
+
+```text
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+```
+
+একবার এটা পাওয়ার পর browser max-age পর্যন্ত `http://` link-ও নিজে `https://` করে নেয়, কোনো packet বের হওয়ার আগেই। আর certificate-এ সমস্যা হলে user "তবু যাও" বোতামও পায় না।
+
+একদম প্রথম visit-ও ঢাকতে domain-টা browser-এর HSTS preload তালিকায় তোলা যায় (header-এ `preload` যোগ করে আবেদন)। সাবধান: তালিকা থেকে নামতে অনেক সময় লাগে, আর তখন প্রতিটা subdomain-এ HTTPS বাধ্যতামূলক।
+
+**Mixed content:** HTTPS page-এর ভেতরে `http://` থেকে script, CSS বা API call। এটা পুরো page-এর নিরাপত্তা ভেঙে দেয়, কারণ পথের লোক সেই script বদলাতে পারে। Browser এগুলো block করে দেয়। ছবি বা video-র মতো জিনিস browser HTTPS-এ upgrade করার চেষ্টা করে, না পারলে block। সমাধান: সব link `https://`।
+
+### 10. TLS কোথায় শেষ হয়: termination
+
+বেশিরভাগ app-এ browser-এর TLS connection তোমার Node.js process পর্যন্ত যায় না। শেষ হয় সামনে:
+
+<Term name="TLS Termination">Load balancer, CDN বা Nginx-এ TLS খুলে ফেলা, তারপর ভেতরের app-এর কাছে সাধারণ HTTP-তে পাঠানো।</Term>
+
+```text
+Browser ══ HTTPS ══▶ Load Balancer / CDN / Nginx ── HTTP ──▶ Node.js app :3000
+                     (certificate আর private key এখানে)       (private network)
+```
+
+লাভ: certificate আর renewal এক জায়গায়। App server-এ TLS-এর কোনো কাজ নেই। Load balancer request-এর ভেতর দেখতে পারে, তাই path দেখে routing করতে পারে (<LessonLink id="m02-l07-forward-reverse-proxy" />, <LessonLink id="m02-l08-nginx" />)।
+
+**নতুন একটা ভুল আসে।** App-এর কাছে এখন সব request HTTP, আর সব আসছে load balancer-এর IP থেকে।
+
+- "HTTP হলে HTTPS-এ redirect" নিয়ম থাকলে app HTTPS request-কেও redirect করবে। Browser আবার আসবে, আবার redirect: "too many redirects"।
+- `secure` cookie set হবে না।
+- Log আর rate limiting-এ সব user-এর IP একটাই।
+
+সমাধান: load balancer দুটো header যোগ করে: `X-Forwarded-Proto: https` আর `X-Forwarded-For: <আসল client IP>`। App-কে বলতে হয় এগুলো বিশ্বাস করো, **কিন্তু শুধু নিজের load balancer থেকে এলে**। নইলে যে কেউ নিজে header বানিয়ে IP-ভিত্তিক নিয়ম পার হয়ে যাবে। নিচে code 3-এ এটা দেখবে।
+
+**ভেতরেও encrypt করবে?** Private network-এ এক data center-এর ভেতরে অনেকে HTTP রাখে। কিন্তু cloud-এর অনেক machine, অনেক team, আর payment-এর মতো নিয়ম থাকলে ভেতরের পথও encrypt করা হয়। তখন অনেক সময় দুই দিকই certificate দেখায়: <Term name="mTLS">Mutual TLS: শুধু server না, client-ও নিজের certificate দেখিয়ে পরিচয় প্রমাণ করে; সাধারণত service থেকে service-এ।</Term> এর বিস্তারিত পরে <LessonLink id="m14-l07-encryption" />-এ।
+
+### 11. খরচ কোথায়
+
+TLS-এর খরচ মূলত **handshake-এ**, encryption-এ না।
+
+- নতুন connection-এ TLS 1.3 এক round trip যোগ করে।
+- Key exchange আর sign-এ কিছু CPU লাগে।
+- Data encrypt করা hardware-এ চলে, খরচ খুব কম।
+
+তাই সমাধান TLS বন্ধ করা না, **connection বারবার ব্যবহার করা**: keep-alive, connection pool আর session resumption। একটা handshake তখন হাজারো request-এর কাজে লাগে।
+
+## নিজে চালিয়ে দেখো
+
+প্রথমে café-র Wi-Fi-তে একটা handshake ধাপে ধাপে দেখো। প্রতিটা component-এ click করলে সে কী করে আর ব্যর্থ হলে কী হয়, দেখাবে।
+
+<HandshakeDiagram />
+
+এবার certificate-এর তিন যাচাই নিজে ভাঙো। শেষে intermediate বন্ধ করে browser আর Node.js-এর পার্থক্য দেখো: এটাই production-এ সবচেয়ে বিভ্রান্তিকর ভুলগুলোর একটা।
+
+<CertLab />
+
+শেষে দেখো café-র লোক কী পড়তে পারে।
+
+<EavesdropLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: নতুন connection-এ প্রথম byte কখন।** Customer-এর phone থেকে server পর্যন্ত RTT 70 ms (আগের lesson-এর মতো), server-এর নিজের সময় বাদ।
+
+<Calc
+  title="প্রথম response আসা পর্যন্ত কত round trip"
+  steps={[
+    { label: 'HTTP: TCP + request', expression: '(1 + 1) × 70', result: '140 ms' },
+    { label: 'HTTPS, TLS 1.2: TCP + TLS 2 + request', expression: '(1 + 2 + 1) × 70', result: '280 ms' },
+    { label: 'HTTPS, TLS 1.3: TCP + TLS 1 + request', expression: '(1 + 1 + 1) × 70', result: '210 ms' },
+    { label: 'TLS 1.3, resumption + 0-RTT: TCP + request ClientHello-র সাথে', expression: '(1 + 1) × 70', result: '140 ms' },
+  ]}
+/>
+
+TLS 1.3 HTTP-র চেয়ে মাত্র 70 ms বেশি, আর সেটাও শুধু নতুন connection-এ। একই connection-এ পরের request-গুলোতে প্রায় কোনো পার্থক্য নেই।
+
+**হিসাব 2: payment gateway-তে প্রতিবার নতুন connection।** তোমার Node.js server মিনিটে 600 বার একটা payment gateway-কে HTTPS call করে। দুইয়ের মধ্যে RTT 40 ms (ধরে নেওয়া)।
+
+<Calc
+  title="Connection reuse ছাড়া বনাম 10টা connection-এর pool"
+  steps={[
+    { label: 'প্রতি call-এ নতুন TCP + TLS 1.3', expression: '2 × 40', result: '80 ms বাড়তি' },
+    { label: 'মিনিটে মোট বাড়তি অপেক্ষা', expression: '600 × 80', result: '48,000 ms = 48 সেকেন্ড' },
+    { label: 'Pool-এ 10টা connection, একবার করে handshake', expression: '10 × 80', result: '800 ms, শুধু শুরুতে' },
+  ]}
+/>
+
+প্রতিটা call 80 ms ধীর, আর প্রতিটা call-এ server-এর CPU handshake করছে। Node.js-এর নতুন version-এ `fetch` আর `https.Agent` সাধারণত keep-alive করে; কিন্তু প্রতি call-এ নতুন client বা agent বানালে লাভ চলে যায়। একটা client বানিয়ে বারবার ব্যবহার করো।
+
+**হিসাব 3: HSTS কত দিনের, আর কত সময় বাঁচায়।** উপরের header-এ `max-age=31536000`। User address bar-এ শুধু domain লেখে, RTT 70 ms।
+
+<Calc
+  title="HSTS-এর max-age আর প্রথম request-এর পথ"
+  steps={[
+    { label: 'max-age দিনে', expression: '31,536,000 ÷ 86,400', result: '365 দিন' },
+    { label: 'HSTS ছাড়া: HTTP-তে TCP + 301, তারপর HTTPS-এ TCP + TLS + request', expression: '(1 + 1 + 1 + 1 + 1) × 70', result: '350 ms' },
+    { label: 'HSTS থাকলে: সরাসরি HTTPS', expression: '(1 + 1 + 1) × 70', result: '210 ms' },
+  ]}
+/>
+
+HSTS নিরাপত্তার জন্য, কিন্তু সাথে প্রতিটা "শুধু domain লিখে আসা" visit-এ 140 ms বাঁচে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. নিজের HTTPS server আর client-এর তিন যাচাই"
+  code={httpsCode}
+  input={httpsInput}
+  output={httpsOutput}
+  python={httpsPython}
+>
+
+প্রথমে `openssl` দিয়ে একটা self-signed certificate বানানো হলো, নাম `shop.local`, `localhost` আর `127.0.0.1`। তারপর একই server-এ তিনবার connect:
+
+1. **Default trust store:** কোনো CA এটা sign করেনি, তাই client থামিয়ে দিল (`DEPTH_ZERO_SELF_SIGNED_CERT`)। Browser হলে দেখাত `NET::ERR_CERT_AUTHORITY_INVALID`।
+2. **এই certificate-কে বিশ্বস্ত বলে দেওয়া, সঠিক নাম:** সফল। Output-এ TLS version আর cipher দেখা যাচ্ছে: TLSv1.3, AES-256-GCM।
+3. **বিশ্বস্ত, কিন্তু ভুল নাম (`pay.local`):** নাম যাচাই ব্যর্থ (`ERR_TLS_CERT_ALTNAME_INVALID`)। Python-এ "Hostname mismatch"।
+
+কোথায় লাগে: local-এ HTTPS দরকার হলে (যেমন secure cookie বা কিছু browser API পরীক্ষা), আর ভেতরের service-এর নিজস্ব CA থাকলে। লক্ষ করো, ভুল সমাধান হলো যাচাই বন্ধ করা (`rejectUnauthorized: false` বা `NODE_TLS_REJECT_UNAUTHORIZED=0`)। ঠিক সমাধান হলো `ca` দিয়ে নির্দিষ্ট certificate বা CA-কে বিশ্বাস করা, যেমন code-এ।
+
+</CodeSample>
+
+<CodeSample
+  title="2. একটা আসল site-এর certificate পড়া"
+  code={certcheckCode}
+  input={certcheckInput}
+  output={certcheckOutput}
+  python={certcheckPython}
+>
+
+দুটো আসল site-এ connect করে certificate পড়া হলো:
+
+- **নামের তালিকা:** example.com-এ `example.com` আর `*.example.com`। Wikipedia-র certificate-এ 41টা নাম, একটাই certificate অনেক domain ঢাকে।
+- **Chain:** leaf থেকে root পর্যন্ত প্রতিটা ধাপ। Wikipedia-র chain-এ Let's Encrypt-এর intermediate দেখা যাচ্ছে।
+- **মেয়াদ:** কত দিন বাকি। তুমি চালালে সংখ্যা আলাদা আসবে।
+- **ALPN h2:** handshake-এই HTTP/2 ঠিক হয়েছে।
+
+কোথায় লাগে: monitoring। এই রকম একটা ছোট script cron-এ চালিয়ে "মেয়াদ 14 দিনের কম হলে alert" দিলে renewal ভেঙে গেলেও customer-এর আগে তুমি জানবে। `openssl s_client -connect shop.example.com:443 -servername shop.example.com` দিয়ে terminal-এও দেখা যায়।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Load balancer-এর পেছনে app: trust proxy"
+  code={proxyCode}
+  input={proxyInput}
+  output={proxyOutput}
+  python={proxyPython}
+>
+
+এখানে একটা ছোট fake load balancer request-এ `X-Forwarded-Proto: https` আর `X-Forwarded-For: 198.51.100.23` বসিয়ে app-কে পাঠায়, যেমন আসল load balancer করে।
+
+- **trust proxy বন্ধ:** app ভাবে request HTTP, তাই 301 দিয়ে HTTPS-এ পাঠায়। Browser আবার আসত, আবার 301: redirect loop।
+- **trust proxy চালু (শুধু loopback থেকে):** app ঠিক বোঝে protocol `https`, আর client-এর আসল IP `198.51.100.23`। সাথে HSTS header যায়।
+
+Express-এ `app.set('trust proxy', 'loopback')`, FastAPI-তে uvicorn-এর `ProxyHeadersMiddleware` (`trusted_hosts` সহ)। Production-এ `loopback`-এর জায়গায় তোমার load balancer-এর IP range দাও। `true` দিলে সবাইকে বিশ্বাস করা হয়, তখন যে কেউ `X-Forwarded-For` বানিয়ে rate limit পার হতে পারবে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="TLS কোথায় শেষ করবে"
+  rows={[
+    {
+      option: 'CDN বা load balancer-এ termination, ভেতরে HTTP',
+      benefits: 'Certificate আর renewal এক জায়গায়, প্রায়ই managed; app-এ কোনো TLS কাজ নেই; path দেখে routing আর cache করা যায়।',
+      costs: 'ভেতরের পথ খোলা; ভেতরের network-এ কেউ ঢুকলে পড়তে পারে। App-কে forwarded header বিশ্বাস করাতে হয়।',
+      chooseWhen: 'বেশিরভাগ web app-এর default, ভেতরের network private আর নিয়ন্ত্রিত হলে।',
+    },
+    {
+      option: 'Termination, তারপর ভেতরে আবার TLS (re-encrypt)',
+      benefits: 'পুরো পথ encrypted; load balancer তবু request দেখে routing করতে পারে।',
+      costs: 'ভেতরের প্রতিটা server-এ certificate আর renewal; একটু বেশি latency আর CPU।',
+      chooseWhen: 'Payment বা স্বাস্থ্যের data, compliance-এর নিয়ম, অথবা অনেক team-এর shared cloud network।',
+    },
+    {
+      option: 'Passthrough: load balancer শুধু TCP পার করে, TLS app-এ শেষ',
+      benefits: 'Private key শুধু app server-এ; মাঝের কেউ data দেখে না।',
+      costs: 'Load balancer path বা header দেখতে পারে না (শুধু L4 routing); প্রতিটা app server-এ certificate।',
+      chooseWhen: 'মাঝের device-কে বিশ্বাস করা যায় না, বা client certificate (mTLS) app নিজে যাচাই করবে।',
+    },
+    {
+      option: 'Service থেকে service-এ mTLS',
+      benefits: 'দুই দিকের পরিচয় প্রমাণিত; চুরি করা network access দিয়ে অন্য service-কে call করা যায় না।',
+      costs: 'প্রতিটা service-এর certificate বানানো, বিলি আর ঘোরানো; সাধারণত service mesh বা আলাদা tooling লাগে।',
+      chooseWhen: 'অনেক microservice, zero-trust নীতি, বা নিয়ন্ত্রিত শিল্প।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Hosting platform:** Vercel, Netlify, Cloudflare, AWS ALB/CloudFront: custom domain দিলে certificate নিজে বানায় আর renew করে।
+- **নিজের VPS-এ Nginx:** certbot দিয়ে Let's Encrypt, `fullchain.pem` আর `privkey.pem`, renewal-এর timer (<LessonLink id="m02-l08-nginx" />)। Caddy নিজে থেকে পুরোটা করে।
+- **Express বা FastAPI:** সরাসরি HTTPS চালানো কম হয়। বেশি হয় load balancer-এর পেছনে `trust proxy`, `secure` cookie আর HSTS header (`helmet` package বা middleware)।
+- **বাইরের API call:** payment gateway, SMS gateway: সবসময় HTTPS, যাচাই চালু, একটা client বারবার ব্যবহার।
+- **Monitoring:** certificate-এর মেয়াদের alert। Renewal নিঃশব্দে ভাঙা খুব সাধারণ একটা outage।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, প্রথম দিন থেকেই। HTTPS আর ঐচ্ছিক না: browser HTTP site-কে "Not secure" দেখায়, HTTP/2, service worker, location-এর মতো অনেক API শুধু HTTPS-এ চলে। ভালো খবর হলো platform বা certbot দিয়ে এটা বিনা খরচে আর প্রায় স্বয়ংক্রিয়। তোমার কাজ: সব link `https://`, HSTS header, load balancer থাকলে `trust proxy`, আর মেয়াদের alert।
+
+## সাধারণ ভুল
+
+1. **`NODE_TLS_REJECT_UNAUTHORIZED=0` বা `rejectUnauthorized: false` দিয়ে error "ঠিক" করা।** এতে পুরো authentication বন্ধ; যে কেউ মাঝে বসতে পারে। নির্দিষ্ট CA-কে `ca` দিয়ে বিশ্বাস করো।
+2. **Intermediate না পাঠানো।** Browser-এ ঠিক, Node.js বা mobile app-এ ভাঙে। `fullchain.pem` দাও।
+3. **Renewal হাতে করা।** একদিন ভুলে যাবে, পুরো site বন্ধ। Automation আর alert।
+4. **Load balancer-এর পেছনে `trust proxy` না দেওয়া, বা `true` দিয়ে সবাইকে বিশ্বাস করা।** প্রথমটায় redirect loop আর ভুল IP; দ্বিতীয়টায় বানানো IP দিয়ে rate limit পার।
+5. **ভাবা যে HTTPS-এ সব লুকানো।** IP, domain, আকার আর সময় দেখা যায়। আর URL-এ token বা password রাখলে সেটা server log আর browser history-তে থেকে যায়।
+6. **তালা চিহ্ন দেখে site-কে বিশ্বাস করা।** Certificate শুধু domain-এর নিয়ন্ত্রণ প্রমাণ করে।
+7. **HTTPS page-এ `http://` script বা API।** Mixed content, browser block করবে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'TLS-এর তিন কাজ: গোপন রাখা (encryption), বদলানো ধরা (integrity), server-এর পরিচয় প্রমাণ (certificate)। HTTPS = HTTP TLS-এর ভেতরে।',
+    'Handshake-এ key exchange (ECDHE) দিয়ে খোলা পথে গোপন key ঠিক হয়, private key শুধু sign করে; তারপর data যায় দ্রুত symmetric key-তে। প্রতি connection-এ নতুন key মানে forward secrecy।',
+    'Browser-এর তিন যাচাই: chain বিশ্বস্ত root পর্যন্ত, নাম SAN তালিকায় (wildcard এক অংশ), আর মেয়াদ। Server-কে leaf আর intermediate দুটোই পাঠাতে হয়।',
+    'TLS 1.3-এ handshake এক round trip (TLS 1.2-তে দুই); resumption আর 0-RTT আরও কম। খরচ মূলত handshake-এ, তাই connection বারবার ব্যবহার করো।',
+    'পথের লোক IP, সাধারণত domain (DNS আর SNI), আকার আর সময় দেখে; path, header, cookie, body দেখে না। HSTS প্রথম HTTP request-এর ফাঁক বন্ধ করে।',
+    'সাধারণত CDN বা load balancer-এ TLS termination; পেছনের app-কে X-Forwarded-Proto আর X-Forwarded-For শুধু নিজের proxy থেকে বিশ্বাস করতে বলো।',
+  ]}
+/>
+
+## এরপর কী
+
+এই lesson-এ বারবার একটা জিনিস এসেছে যার ভেতরটা আমরা দেখিনি: browser আর app-এর মাঝখানে বসা একটা server, যে TLS খোলে, header যোগ করে, তারপর request সামনে পাঠায়।
+
+এই মাঝের server আসলে কী? Customer-এর দিকে বসলে তাকে কী বলে, আর তোমার server-এর দিকে বসলে কী? সে আর কী কী কাজ করতে পারে, আর কখন সে নিজেই সমস্যা হয়ে যায়? পরের lesson: <LessonLink id="m02-l07-forward-reverse-proxy" />।

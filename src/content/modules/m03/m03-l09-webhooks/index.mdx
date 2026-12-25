@@ -1,0 +1,347 @@
+import { DeliveryLab, SignatureLab, WebhookFlowDiagram } from './diagrams';
+import { receiverCode, receiverInput, receiverOutput, receiverPython, senderCode, senderInput, senderOutput, senderPython, verifyCode, verifyInput, verifyOutput, verifyPython } from './code';
+
+## আজকের সমস্যা
+
+Idempotency lesson-এ checkout নিরাপদ হলো: একই order যতবারই আসুক, একবার হয় (<LessonLink id="m03-l08-idempotency" section="10. Queue আর webhook-এও একই ধারণা" />)। কিন্তু payment-এর অর্ধেক গল্প বাকি।
+
+দোকান card-এর তথ্য নিজে নেয় না। User-কে payment gateway-এর page-এ পাঠায়, সেখানে সে card বা wallet দিয়ে টাকা দেয়। তারপর gateway user-কে আমাদের site-এ ফেরত পাঠায় (redirect)। এতদিন দোকান ধরে নিত: redirect এলে payment সফল।
+
+এক সপ্তাহে 37টা order-এ ঝামেলা: টাকা কাটা হয়েছে, অথচ order pending। কারণ user টাকা দিয়েই tab বন্ধ করেছে, বা phone-এর network চলে গেছে; redirect আর আসেনি। আর আরেকটা ভয়: কেউ নিজেই redirect-এর URL বানিয়ে খুলে দিলে কী?
+
+প্রশ্ন: **অন্য একটা system-এ কিছু ঘটলে (টাকা এল, parcel পৌঁছাল) সেটা আমাদের server নিজে কীভাবে, বিশ্বাসযোগ্যভাবে, আর ঠিক একবার জানবে?**
+
+## এক লাইনে উত্তর
+
+<Term name="Webhook">অন্য একটা system কোনো ঘটনা ঘটলে আমাদের দেওয়া একটা URL-এ নিজেই HTTP POST করে খবর পাঠায়; আমাদের বারবার জিজ্ঞেস করতে হয় না।</Term> ভালো receiver চারটা কাজ করে: signature দিয়ে যাচাই করে খবরটা সত্যিই পাঠানো পক্ষের, event save করে সাথে সাথে 200 দেয়, event id দিয়ে duplicate বাদ দেয়, আর একটা reconciliation job দিয়ে হারানো খবর মিলিয়ে নেয়।
+
+## সহজ উদাহরণ
+
+Courier-এ parcel পাঠিয়ে তুমি প্রতি ঘণ্টায় ফোন করতে পারো: "পৌঁছেছে?" বেশিরভাগ ফোনের উত্তর "না"। এটা polling। অথবা courier বলে, "পৌঁছালে আমরা SMS দেব।" এটা webhook।
+
+উদাহরণ কোথায় মেলে না: SMS-টা যে কেউ পাঠাতে পারে, "আপনার parcel পৌঁছেছে" লিখে। তাই আমাদের দরকার এমন একটা সিল, যা শুধু courier বানাতে পারে (signature)। আর courier-এর system কখনো একই SMS দুবার পাঠায়, কখনো দেরিতে, কখনো আগের খবর পরে; একটা SMS একেবারে না-ও আসতে পারে। এগুলো সবই সামলাতে হয়।
+
+## ধাপে ধাপে
+
+### 1. Polling বনাম webhook
+
+Webhook ছাড়া উপায় polling: প্রতি 5 s-এ gateway-কে জিজ্ঞেস করা "order 9001-এর টাকা এসেছে?"
+
+| | Polling | Webhook |
+|---|---|---|
+| কে শুরু করে | আমরা, নির্দিষ্ট সময় পর পর | Gateway, ঘটনা ঘটলে |
+| বেশিরভাগ request | "না, এখনো না" | প্রতিটাই আসল খবর |
+| দেরি | গড়ে interval-এর অর্ধেক | প্রায় সাথে সাথে |
+| আমাদের যা লাগে | শুধু client code | একটা public endpoint, যা সবসময় চালু |
+| খবর হারালে | পরের poll-এ পাব | Provider-এর retry-এর ভরসা, তারপর reconciliation |
+
+হিসাব 1-এ সংখ্যা: 1,000টা অপেক্ষমাণ payment মানে সেকেন্ডে 200টা request, প্রায় সবই অকাজের। Webhook-এ একটা payment, একটা request।
+
+তবু polling পুরোপুরি বাদ যায় না। নিচে দেখবে, ধীর কিন্তু নিয়মিত একটা polling (reconciliation) webhook-এর পাশে নিরাপত্তার জাল হিসেবে থাকে।
+
+### 2. একটা event দেখতে কেমন
+
+Gateway-এর dashboard-এ আমরা একটা URL দিই, যেমন `https://shop.example.com/webhooks/payments`, আর কোন ধরনের event চাই বেছে নিই। তারপর প্রতিটা ঘটনায় একটা POST:
+
+```http
+POST /webhooks/payments HTTP/1.1
+Content-Type: application/json
+Payment-Signature: t=1767000000,v1=146805fac6505e...
+
+{
+  "id": "evt_1",
+  "type": "payment.succeeded",
+  "created": 1767000000,
+  "data": { "orderId": 9001, "amount": 2499 }
+}
+```
+
+- **`id`:** event-এর অনন্য নাম। একই event আবার এলেও একই id। Duplicate চেনার চাবি।
+- **`type`:** কী ঘটল। আমাদের code শুধু যেগুলো চেনে সেগুলোয় কাজ করে, অচেনা type পেলেও 200 দেয় (নইলে gateway অকারণে retry করবে)।
+- **`created`:** কখন ঘটল, পাঠানোর সময় না।
+- **`data`:** কোন জিনিস নিয়ে। কিছু provider পুরো object পাঠায় ("fat"), কিছু শুধু id ("thin"), যাতে আমরা API থেকে সর্বশেষ অবস্থা এনে নিই।
+- **Signature header:** অংশ 3।
+
+### 3. Signature: খবরটা কি সত্যিই gateway-এর
+
+আমাদের webhook URL গোপন থাকে না: log-এ, document-এ, ভুল করে commit করা config-এ। যে কেউ সেখানে `{"type":"payment.succeeded","data":{"orderId":9001}}` POST করে বিনা টাকায় order paid করাতে পারে। HTTPS এটা আটকায় না; HTTPS শুধু পথে কেউ পড়তে বা বদলাতে না পারার ব্যবস্থা, পাঠানো কে সেটা বলে না।
+
+সমাধান <Term name="HMAC">একটা গোপন key আর message মিলিয়ে বানানো ছোট code; key ছাড়া কেউ ঠিক code বানাতে পারে না, আর message-এর এক অক্ষর বদলালেও code পুরো বদলে যায়।</Term> দিয়ে signature:
+
+1. Webhook চালুর সময় gateway আমাদের একটা secret দেয় (যেমন `whsec_...`)। আমরা সেটা env variable-এ রাখি; জানে শুধু gateway আর আমরা।
+2. পাঠানোর সময় gateway হিসাব করে `HMAC-SHA256(secret, timestamp + "." + body)`, আর header-এ বসায় timestamp আর ফলটা।
+3. আমরা পাওয়া body আর timestamp থেকে নিজে একই হিসাব করি, আর header-এর সাথে মেলাই। মিললে মানি, না মিললে 400।
+
+তিনটা খুঁটিনাটি, যেগুলোতে আসল bug হয়:
+
+- **Raw body দিয়ে মেলাও।** Signature byte-এর ওপর। Express-এ `express.json()` আগে চললে body object হয়ে যায়; আবার `JSON.stringify` করলে space বা key-এর ক্রম বদলাতে পারে, আর আসল event-ও বাতিল হয়। তাই webhook route-এ `express.raw()`, FastAPI-তে `await request.body()`। Code sample 1-এর শেষ case ঠিক এটা।
+- **সময় দেখো।** কেউ একটা আসল request copy করে রেখে পরে আবার পাঠাতে পারে (replay)। Signature ঠিকই মিলবে, কারণ byte হুবহু আসল। কিন্তু timestamp-ও sign করা, বদলানো যায় না। তাই 5 মিনিটের বেশি পুরোনো হলে বাতিল। Stripe-এর library-গুলোর default tolerance-ও 5 মিনিট।
+- **Constant-time তুলনা।** সাধারণ `===` প্রথম অমিল অক্ষরেই থামে, তাই কতক্ষণ লাগল মেপে একজন attacker অক্ষর ধরে ধরে signature অনুমান করতে পারে। `crypto.timingSafeEqual` (Node) বা `hmac.compare_digest` (Python) সবসময় পুরোটা তুলনা করে।
+
+Secret বদলানোর (rotation) সময় কিছুক্ষণ দুটো secret-ই মানো, যাতে মাঝপথের event বাতিল না হয়। কিছু provider এজন্য header-এ একাধিক signature পাঠায়। Secret কোথায় আর কীভাবে রাখবে: <LessonLink id="m14-l08-secrets-management" />।
+
+একটা সাধারণ রূপও আছে: Standard Webhooks নামে একটা খোলা spec, যেখানে header-এর নাম `webhook-id`, `webhook-timestamp` আর `webhook-signature`, আর sign হয় `id.timestamp.body`। ধারণা একই।
+
+<SignatureLab />
+
+### 4. আগে save, তারপর 200, কাজ পরে
+
+Gateway অল্প সময় অপেক্ষা করে। GitHub স্পষ্ট বলে দেয়, 10 s-এর মধ্যে 2xx দিতে হবে। Stripe বলে জটিল কাজের আগেই দ্রুত 2xx দিতে। উত্তর না এলে provider ধরে নেয় delivery ব্যর্থ, আর পরে আবার পাঠায়।
+
+এখন handler-এ যদি order update, PDF invoice, email মিলিয়ে 15 s লাগে:
+
+- 10 s-এ gateway অপেক্ষা ছেড়ে দেয়: "ব্যর্থ"।
+- আমাদের handler কিন্তু থামেনি; 15 s-এ কাজ শেষ করল।
+- Gateway retry পাঠাল। আবার 15 s, আবার timeout, আবার কাজ।
+
+ফল: একই order-এ বারবার email, আর gateway-এর চোখে আমাদের endpoint ভাঙা। কিছু provider বারবার ব্যর্থ endpoint বন্ধও করে দেয়।
+
+নিয়ম: **request-এর ভেতরে শুধু তিনটা কাজ।** Signature যাচাই, event-টা database-এ save (id-র ওপর unique key), তারপর 200। আসল কাজ একটা worker পরে করে, save করা event পড়ে। Save-ই ব্যর্থ হলে 500 দাও, যাতে gateway পরে আবার পাঠায়। **Save-এর আগে কখনো 200 না:** তারপর crash করলে event চিরতরে হারাল, কারণ gateway ভাবছে পৌঁছে গেছে।
+
+Worker-টা এখানে একটা সাধারণ loop বা cron হতে পারে। বড় হলে queue (Module 7: <LessonLink id="m07-l01-why-queue" />)।
+
+### 5. Duplicate: at-least-once
+
+Provider-এর দিক থেকে ভাবো। সে POST পাঠাল, উত্তর পেল না। সে কি জানে event পৌঁছেছে? না, ঠিক আমাদের checkout-এর timeout-এর মতো। তাই নিরাপদ পথ: আবার পাঠানো। এর মানে প্রতিটা event **অন্তত একবার** আসে, কখনো একাধিকবার। Provider-রা নিজেরাই এটা লিখে দেয়: একই event কখনো কখনো একাধিকবার আসতে পারে।
+
+Idempotency lesson-এর ধারণাই এখানে:
+
+- **Event id-তে unique key।** `INSERT INTO webhook_events (id, ...) ON CONFLICT DO NOTHING`। দ্বিতীয়বার 0টা row: আগেই আছে, শুধু 200 দাও।
+- **শর্তসহ UPDATE।** `UPDATE orders SET status='paid' WHERE id=9001 AND status='pending'`: দ্বিতীয় স্তরের সুরক্ষা, যদি একই ঘটনার জন্য provider দুটো আলাদা id-র event বানায়।
+
+<WebhookFlowDiagram />
+
+### 6. ক্রম: আগের খবর পরে আসে
+
+Gateway দুটো event পাঠাল: 10:00:10-এ "payment সফল", 10:00:50-এ "refund সফল"। প্রথমটা আমাদের server-এ পৌঁছানোর সময় একটা ছোট গোলমাল হলো, retry হলো 2 মিনিট পরে। ফলে refund আগে পৌঁছাল, payment পরে।
+
+অন্ধ handler প্রতিটা event apply করলে: আগে refunded, তারপর paid। শেষ অবস্থা **paid**, অথচ টাকা ফেরত গেছে। Stripe সরাসরি বলে দেয়, event যে ক্রমে তৈরি হয়েছে সেই ক্রমে পৌঁছানোর নিশ্চয়তা নেই।
+
+তিনটা উপায়:
+
+1. **পুরোনো খবর নতুন অবস্থা মুছবে না।** প্রতিটা order-এ শেষ যে event apply হয়েছে তার সময় (বা provider যদি দেয়, version নম্বর) রাখো। `WHERE last_event_at < ?` দিয়ে শুধু নতুনতর event apply করো। Code sample 2-এ ঠিক এটা: পরে আসা payment event "skipped"। একই সেকেন্ডের দুটো event-এ সময় সমান হতে পারে, তাই version থাকলে সেটাই ভালো।
+2. **অবস্থার নিয়ম।** Refunded থেকে paid-এ যাওয়ার নিয়মই নেই; এমন বদল চাইলে উপেক্ষা করো।
+3. **Webhook-কে শুধু ঘণ্টা ধরো।** Event এলে gateway-এর API থেকে payment-এর **বর্তমান** অবস্থা এনে নাও। ক্রম তখন অপ্রাসঙ্গিক, কারণ API সবসময় সর্বশেষটা দেয়। খরচ: প্রতিটা event-এ একটা বাড়তি API call।
+
+### 7. হারানো খবর আর reconciliation
+
+Provider চিরকাল retry করে না। Stripe live mode-এ 3 দিন পর্যন্ত চেষ্টা করে, ক্রমে দেরি বাড়িয়ে। GitHub ব্যর্থ delivery নিজে থেকে আবার পাঠায়ই না; আমাদের হাতে বা API দিয়ে আবার চাইতে হয়। আর provider-এরও bug থাকে।
+
+তাই webhook-এর পাশে একটা ধীর <Term name="Reconciliation">নিয়মিত সময় পর পর দুই system-এর তথ্য মিলিয়ে দেখা আর অমিল ঠিক করা, যাতে হারানো বা ভুল খবর শেষ পর্যন্ত ধরা পড়ে।</Term> job: প্রতি ঘণ্টায় gateway-এর API থেকে শেষ কয়েক ঘণ্টার সফল payment-এর তালিকা আনো, আর আমাদের যে order এখনো pending সেগুলোর সাথে মেলাও। Webhook দেয় দ্রুততা, reconciliation দেয় সঠিকতা। Reconciliation অনেক অমিল খুঁজে পেলে alert, কারণ মানে webhook-এর পথ ভাঙা।
+
+নিচের lab-এ দুটো toggle আর দুটো slider দিয়ে অংশ 4, 5 আর 7 একসাথে দেখো।
+
+<DeliveryLab />
+
+### 8. উল্টো দিক: আমরা যখন webhook পাঠাই
+
+দোকান বড় হয়ে marketplace হলো। Seller-রা চায় নতুন order এলে তাদের system-এ খবর যাক। এবার আমরা provider। যা যা লাগে:
+
+- **খবর হারানো চলবে না।** Order লেখা আর "এই event পাঠাতে হবে" লেখা একই transaction-এ, একটা outbox table-এ। আলাদা worker সেখান থেকে পাঠায়। এই pattern-এর পুরো lesson: <LessonLink id="m10-l16-outbox" />।
+- **ছোট timeout আর retry।** প্রতিটা চেষ্টায় ধরো 10 s, তারপর অপেক্ষা 30 s, 1 মিনিট, 2 মিনিট... দ্বিগুণ হয়ে 6 ঘণ্টায় থামে, মোট কয়েক দিন। প্রতিটা অপেক্ষায় jitter (অর্ধেক থেকে পুরো সময়ের মধ্যে random), যাতে একটা seller-এর server ফিরলে হাজার retry একই মুহূর্তে না আছড়ে পড়ে। Retry-এর পুরো তত্ত্ব: <LessonLink id="m12-l02-retry-backoff-jitter" />।
+- **কোন উত্তরে থামবে।** Timeout, 5xx, 408, 429: আবার চেষ্টা। 400, 401, 404-এর মতো বাকি 4xx: আবার পাঠালেও একই হবে, থামো আর seller-কে জানাও। 410 Gone মানে "এই URL আর নেই": endpoint বন্ধ।
+- **একজনের জন্য বাকিরা আটকাবে না।** Endpoint-প্রতি আলাদা queue বা সীমা। একটা seller-এর server ধীর হলে তার event জমে, বাকিদের না।
+- **SSRF ঠেকাও।** Seller নিজের URL দেয়। কেউ দিল `http://169.254.169.254/...` (cloud-এর metadata service, যেখানে credential থাকে) বা `http://10.0.0.5/admin`। আমাদের server সরল মনে request পাঠালে নিজের ভেতরের network-এ ঢুকে পড়ল। এটাকে বলে <Term name="SSRF">Server-Side Request Forgery: attacker আমাদের server-কে দিয়ে এমন address-এ request পাঠায় যেখানে সে নিজে পৌঁছাতে পারে না, যেমন ভেতরের service।</Term> উপায়: DNS-এর পরে পাওয়া IP দেখে private আর internal range বাদ, redirect না মানা। Security module-এ বিস্তারিত।
+- **দেখা আর আবার পাঠানো।** Seller-এর dashboard-এ delivery log (কখন, কী status, কত ms) আর "আবার পাঠাও" button। অনেক দিন টানা ব্যর্থ হলে endpoint বন্ধ করে email।
+- **Sign করো।** প্রতিটা seller-এর আলাদা secret, অংশ 3-এর নিয়মে।
+
+Code sample 3-এ এর তিনটা অংশ: SSRF check, retry-এর সময়সূচি, আর কোন উত্তরে থামা। পুরো webhook delivery system design problem হিসেবে পরে আসবে।
+
+### 9. নিজের laptop-এ test
+
+Gateway তোমার `localhost`-এ POST করতে পারে না। দুটো প্রচলিত উপায়: provider-এর নিজের CLI (যেমন Stripe CLI), যা event তোমার local server-এ পৌঁছে দেয়; অথবা একটা tunnel, যা একটা public URL থেকে তোমার laptop-এ request পাঠায়। আর unit test-এ code sample 1-এর মতো নিজেই sign করা request বানাও।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা diagram আর দুটো lab। Delivery lab-এ ক্রমে:
+
+1. কাজ 15 s, দুটো toggle বন্ধ: আসল কাজ কয়বার হলো? Gateway শেষ পর্যন্ত 200 পেল?
+2. শুধু "Event id দিয়ে duplicate বাদ" চালু: কাজ কয়বার, 200 কখন?
+3. শুধু "আগে save করে 200": এখন?
+4. দুটোই চালু, তারপর server বন্ধ 120 মিনিট: কোন চেষ্টায় পৌঁছায়? তারপর 4,500 মিনিট (3 দিনের বেশি)।
+
+Signature lab-এ পাঁচটা ঘটনাই চালাও। "পুরোনো আসল request" বেছে tolerance 3,600 s-এর বেশি করলে কী হয়, আর কেন tolerance বড় রাখা বিপদ?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: polling-এর খরচ।** একই সময়ে গড়ে 1,000টা payment অপেক্ষায়, প্রতিটা গড়ে 60 s পরে শেষ হয়। প্রতি 5 s-এ poll।
+
+<Calc
+  title="Polling বনাম webhook"
+  steps={[
+    { label: 'Polling request, প্রতি সেকেন্ডে', expression: '1,000 ÷ 5', result: '200টা' },
+    { label: 'একটা payment-এ poll', expression: '60 ÷ 5', result: '12টা' },
+    { label: 'এর মধ্যে অকাজের ("এখনো না")', expression: '12 − 1', result: '11টা' },
+    { label: 'গড় বাড়তি দেরি', expression: '5 ÷ 2', result: '2.5 s' },
+    { label: 'Webhook-এ একটা payment-এ', expression: '1 event', result: '1টা request, দেরি প্রায় নেই' },
+  ]}
+/>
+
+92% request অকাজের (11 ÷ 12)। আর interval 5 s থেকে 1 s করলে দেরি কমে, কিন্তু request হয় সেকেন্ডে 1,000টা।
+
+**হিসাব 2: retry-এর সময়সূচি।** Code sample 3-এর নিয়ম: প্রথম চেষ্টা সাথে সাথে, তারপর অপেক্ষা 30 s থেকে প্রতিবার দ্বিগুণ, 6 ঘণ্টায় থামে, 3 দিন পর্যন্ত (jitter ছাড়া সবচেয়ে লম্বা অপেক্ষা ধরে)।
+
+<Calc
+  title="কোন চেষ্টা কখন"
+  steps={[
+    { label: 'প্রথম 4টা অপেক্ষা', expression: '30 + 60 + 120 + 240', result: '450 s = 7.5 মিনিটে চেষ্টা 5' },
+    { label: '10টা অপেক্ষা পর্যন্ত', expression: '30 × (2^10 − 1) = 30 × 1,023', result: '30,690 s ≈ 8.5 ঘণ্টা' },
+    { label: 'এরপর প্রতিটা অপেক্ষা', expression: 'min(6 h, 30 × 2^10 s = 8.5 h)', result: '6 ঘণ্টা' },
+    { label: '3 দিনে আর কয়টা', expression: '(72 − 8.5) ÷ 6 = 10.6', result: '10টা' },
+    { label: 'মোট চেষ্টা', expression: '1 + 10 + 10', result: '21টা' },
+  ]}
+/>
+
+অর্থাৎ 2 ঘণ্টার outage-এ event 2.13 ঘণ্টায় পৌঁছায় (চেষ্টা 9, 30 × 255 = 7,650 s)। 3 দিনের বেশি বন্ধ থাকলে শুধু reconciliation ভরসা।
+
+**হিসাব 3: ধীর handler-এ কয়বার কাজ।** কাজে 15 s, provider 10 s অপেক্ষা করে, কোনো duplicate check নেই।
+
+<Calc
+  title="প্রতিটা চেষ্টাই timeout"
+  steps={[
+    { label: 'প্রতিটা চেষ্টায়', expression: '15 s > 10 s', result: 'provider-এর চোখে ব্যর্থ, কাজ কিন্তু হয়' },
+    { label: '3 দিনে চেষ্টা', expression: 'হিসাব 2', result: '21টা' },
+    { label: 'একই order-এর কাজ', expression: '21 × 1', result: '21 বার email, 21 বার stock কমানো' },
+    { label: 'আগে save করে 200 দিলে', expression: 'save ≈ 20 ms < 10 s', result: 'প্রথম চেষ্টায় সফল, কাজ 1 বার' },
+  ]}
+/>
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Signature যাচাই: HMAC, timestamp আর raw body"
+  code={verifyCode}
+  input={verifyInput}
+  output={verifyOutput}
+  python={verifyPython}
+>
+
+- **genuine event:** নিজের হিসাব আর header মিলল: `ok`।
+- **amount changed to 1:** body-র একটা সংখ্যা বদলাতেই signature পুরো আলাদা।
+- **same event 1 hour later:** signature ঠিক, কিন্তু 300 s-এর বেশি পুরোনো: replay হিসেবে বাতিল।
+- **signed with another secret:** secret ছাড়া ঠিক signature বানানো যায় না।
+- **parsed then re-stringified:** মান একই, byte না: আসল event-ও বাতিল। তাই raw body।
+
+কোথায় লাগে: প্রতিটা webhook receiver-এর প্রথম লাইনে। Provider-এর SDK থাকলে তার verify function ব্যবহার করো; ভেতরে এটাই করে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Receiver: যাচাই, save, 200, তারপর worker"
+  code={receiverCode}
+  input={receiverInput}
+  output={receiverOutput}
+  python={receiverPython}
+>
+
+- **`express.raw` / `request.body()`:** signature-এর জন্য raw byte।
+- **refund arrives first, payment arrives late:** দুটোই save, 200।
+- **payment redelivered:** একই `evt_1`, INSERT-এ 0টা row: `duplicate: true`, কাজ নেই।
+- **forged event:** ভুল secret: 400, save-ও না।
+- **worker:** refund apply হলো; পরে আসা পুরোনো payment `skipped`, কারণ `last_event_at` তার চেয়ে নতুন।
+- **শেষ অবস্থা refunded,** ক্রম উল্টো আসা সত্ত্বেও।
+
+কোথায় লাগে: payment, courier, SMS gateway-এর delivery report, GitHub-এর push event।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Sender: SSRF check, retry-এর সময়সূচি আর কখন থামবে"
+  code={senderCode}
+  input={senderInput}
+  output={senderOutput}
+  python={senderPython}
+>
+
+- **IP check:** documentation-এর public উদাহরণ (203.0.113.10) চলে; 10.x, 127.x, 169.254.x, 172.16-31.x বাদ।
+- **retry 1-4:** অপেক্ষা 30 s থেকে দ্বিগুণ, প্রতিটার অর্ধেক থেকে পুরো সময়ের মধ্যে jitter।
+- **retry 11-12:** অপেক্ষা 6 ঘণ্টায় আটকে; 12টা retry-তে সবচেয়ে খারাপ ক্ষেত্রে 20.5 ঘণ্টা।
+- **503, timeout, 500:** আবার; **200:** পৌঁছেছে।
+- **400, 401, 410:** থামো; **429:** একটু পরে আবার।
+
+কোথায় লাগে: যখন তোমার platform অন্যদের খবর পাঠায়: marketplace, SaaS, payment-এর মতো service।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="অন্য system-এর খবর কীভাবে পাবে"
+  rows={[
+    {
+      option: 'Polling (নিয়মিত জিজ্ঞেস)',
+      benefits: 'Public endpoint লাগে না; খবর হারায় না, পরের poll-এ পাওয়া যায়; নিয়ন্ত্রণ আমাদের হাতে।',
+      costs: 'বেশিরভাগ request অকাজের; দেরি interval-এর অর্ধেক; অনেক জিনিস দেখতে হলে provider-এর rate limit।',
+      chooseWhen: 'অল্প জিনিস, দেরি চলে, বা provider webhook দেয় না।',
+    },
+    {
+      option: 'Webhook',
+      benefits: 'প্রায় সাথে সাথে; শুধু খবর থাকলে request।',
+      costs: 'চালু public endpoint; signature, duplicate, ক্রম সামলানো; লম্বা outage-এ খবর হারাতে পারে।',
+      chooseWhen: 'Payment, delivery, push: দ্রুত জানা জরুরি।',
+    },
+    {
+      option: 'Webhook + reconciliation',
+      benefits: 'দ্রুততা আর নিশ্চয়তা দুটোই; হারানো খবর কয়েক ঘণ্টার মধ্যে ধরা পড়ে।',
+      costs: 'দুটো পথ রাখতে হয়, আর দুটো একই order একসাথে বদলাতে পারে, তাই শর্তসহ UPDATE লাগে।',
+      chooseWhen: 'টাকা-পয়সা বা যেখানে একটা খবর হারানোও চলে না।',
+    },
+    {
+      option: 'Webhook, শুধু ঘণ্টা হিসেবে (এলে API থেকে বর্তমান অবস্থা)',
+      benefits: 'ক্রমের ঝামেলা নেই; fat payload-এর পুরোনো তথ্যের ভয় নেই।',
+      costs: 'প্রতিটা event-এ বাড়তি API call; provider-এর rate limit।',
+      chooseWhen: 'Event অনেক ক্রমে আসে, অবস্থা ঘন ঘন বদলায়।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Payment gateway:** payment সফল, ব্যর্থ, refund, dispute। Stripe live mode-এ 3 দিন পর্যন্ত retry করে, `Stripe-Signature` header-এ `t=` আর `v1=` দেয়, আর বলে দেয় event-এর ক্রম আর একবার আসার নিশ্চয়তা নেই।
+- **GitHub:** push, pull request, issue-এর খবর CI বা bot-কে। 10 s-এর মধ্যে উত্তর চায়; প্রতিটা delivery-র একটা অনন্য id `X-GitHub-Delivery` header-এ, আর ব্যর্থ delivery নিজে আবার পাঠায় না।
+- **Courier আর SMS gateway:** parcel-এর অবস্থা, SMS পৌঁছানোর report।
+- **Chat platform:** কেউ bot-কে message দিলে bot-এর server-এ খবর।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Online payment নিলে হ্যাঁ, প্রথম দিন থেকে: redirect-এর ওপর order নিশ্চিত করা বিপজ্জনক। শুরুতে যথেষ্ট: signature যাচাই, event table-এ unique id, শর্তসহ UPDATE, আর দিনে কয়েকবার চলা একটা reconciliation script। নিজে webhook পাঠানো লাগে কেবল যখন অন্যরা তোমার platform-এর ওপর কিছু বানায়।
+
+## সাধারণ ভুল
+
+1. **Redirect দেখে order paid করা।** Tab বন্ধ হলে খবর হারায়, আর redirect URL নকল করা যায়।
+2. **Signature যাচাই না করা।** যে কেউ "payment সফল" পাঠায়।
+3. **Parse করা body দিয়ে signature মেলানো।** আসল event-ও বাতিল, তারপর কেউ যাচাই বন্ধ করে দেয়।
+4. **Timestamp না দেখা।** পুরোনো আসল request আবার পাঠিয়ে replay।
+5. **Request-এর ভেতরে ভারী কাজ।** Timeout, retry, একই কাজ বারবার।
+6. **Save-এর আগে 200।** Crash-এ event চিরতরে হারায়।
+7. **Duplicate ধরে না নেওয়া।** দুবার stock কমা, দুবার email।
+8. **আসার ক্রমে ভরসা।** Refunded order আবার paid।
+9. **শুধু webhook, কোনো reconciliation না।** লম্বা outage-এর পর pending order চুপচাপ পড়ে থাকে।
+10. **নিজে পাঠানোর সময় seller-এর URL অন্ধভাবে call করা।** SSRF।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Webhook: ঘটনা ঘটলে অন্য system আমাদের URL-এ POST করে। Polling-এর অপচয় আর দেরি নেই, কিন্তু একটা চালু public endpoint লাগে।',
+    'Signature: secret দিয়ে timestamp + raw body-র HMAC; নিজে হিসাব করে constant-time তুলনা, আর 5 মিনিটের বেশি পুরোনো হলে বাতিল।',
+    'Request-এ শুধু যাচাই, save, 200; কাজ worker-এ। Save-এর আগে কখনো 200 না।',
+    'Delivery at-least-once: event id-তে unique key, আর শর্তসহ UPDATE।',
+    'ক্রমের নিশ্চয়তা নেই: পুরোনো event নতুন অবস্থা মুছবে না, বা API থেকে বর্তমান অবস্থা আনো। আর reconciliation job হারানো খবর ধরে।',
+    'নিজে পাঠালে: outbox, ছোট timeout, backoff + jitter, কোন উত্তরে থামবে, endpoint-প্রতি আলাদা, SSRF check, delivery log।',
+  ]}
+/>
+
+## এরপর কী
+
+দোকানের API এখন অনেক রকম: website আর app-এর REST, partner-দের version করা API, gateway থেকে আসা webhook, ভেতরে gRPC-র কয়েকটা service। প্রতিটা service নিজে নিজে login যাচাই করে, rate limit রাখে, log লেখে, CORS আর TLS সামলায়।
+
+একই code পাঁচ জায়গায়, পাঁচ রকম bug। আর mobile app-কে জানতে হয় কোন service কোন ঠিকানায়। এই সব সাধারণ কাজ এক জায়গায়, সব request-এর একটাই দরজা দিয়ে করা যায় কি?
+
+পরের lesson: <LessonLink id="m03-l10-api-gateway" />।

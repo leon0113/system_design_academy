@@ -1,0 +1,311 @@
+import { DnsSkewLab, FailoverCompareLab, LoadBalancerFlowDiagram } from './diagrams';
+import { dnsCode, dnsInput, dnsOutput, dnsPython, growCode, growInput, growOutput, growPython, lbCode, lbInput, lbOutput, lbPython } from './code';
+
+## আজকের সমস্যা
+
+M01-এর শেষে দোকানের চেহারা ছিল: browser, তারপর app server, আর আলাদা machine-এ database। App server stateless, session Redis-এ। তারপর M02-তে request-এর পথ আর M03-তে API-র ভাষা শিখেছ। এখন এই module-এ শুরুর অবস্থা:
+
+```text
+Customer ──▶ app server (একটা) ──▶ database
+```
+
+Horizontal scaling lesson-এ দেখেছ, একটা machine বড় করার একটা সীমা আছে, আর তারপর আরও machine যোগ করতে হয় (<LessonLink id="m01-l11-vertical-horizontal-scaling" section="3. Horizontal scaling: আরও machine যোগ করো" />)। তাই Eid sale-এর আগে দোকান তিনটা একই রকম app server চালু করল, প্রতিটার নিজের IP: `203.0.113.11`, `.12`, `.13`।
+
+এখন প্রশ্ন উঠল খুব সাধারণ একটা: customer-এর browser জানে শুধু `shop.example.com`। সে কোন server-এ যাবে? তিনটাই কি সমান কাজ পাবে? আর sale-এর মাঝখানে `.13` crash করলে, যারা `.13`-এ যাচ্ছিল তাদের কী হবে?
+
+প্রশ্ন: **একই কাজের কয়েকটা server থাকলে প্রতিটা request কে, কীভাবে ঠিক server-এ পাঠাবে, যাতে ভাগ সমান হয় আর মরা server-এ কেউ না যায়?**
+
+## এক লাইনে উত্তর
+
+সব server-এর সামনে একটা <Term name="Load Balancer">যে component আসা request-গুলো কয়েকটা server-এর মধ্যে ভাগ করে দেয়।</Term> বসাও। Customer শুধু load balancer-এর একটা public ঠিকানা জানে; load balancer প্রতিটা request ধরে পেছনের <Term name="Server Pool">একটা load balancer যে server-গুলোর মধ্যে request ভাগ করে, তাদের তালিকা; server যোগ বা বাদ দিলে এই তালিকাই বদলায়।</Term>-এর একটা সুস্থ server-এ পাঠায়, মরা server বাদ দেয়, আর নতুন server যোগ হলে তাকেও কাজ দেয়, customer কিছু না জেনেই।
+
+## সহজ উদাহরণ
+
+ব্যাংকের শাখায় পাঁচটা counter। দরজায় একজন token দেন আর বলে দেন "3 নম্বরে যান"। কোনো counter-এর কর্মী চা খেতে উঠলে তিনি সেখানে আর কাউকে পাঠান না। নতুন counter খুললে সেখানে পাঠাতে শুরু করেন। Customer-কে কোন counter কবে খোলা, জানতে হয় না।
+
+উদাহরণ কোথায় মেলে না: দরজার মানুষটা counter-এর দিকে তাকিয়ে দেখেন কে ব্যস্ত। Load balancer দেখতে পায় না; সে জানে শুধু যা মাপে (কয়টা connection খোলা, health check-এর উত্তর)। আর দরজার মানুষ অসুস্থ হলে কেউ একজন তাঁর জায়গা নেন; load balancer-এর বেলায় সেটা আগে থেকে সাজিয়ে রাখতে হয় (অংশ 7)।
+
+## ধাপে ধাপে
+
+### 1. Load balancer ছাড়া একমাত্র পথ: DNS round robin
+
+DNS lesson-এ দেখেছ, একটা নামের জন্য কয়েকটা A record রাখা যায়, আর DNS প্রতিটা প্রশ্নে তাদের ক্রম ঘুরিয়ে দেয় (<LessonLink id="m02-l02-dns" section="7. DNS দিয়ে traffic ভাগ" />)। Client সাধারণত প্রথম IP নেয়। তাই কোনো নতুন জিনিস ছাড়াই traffic মোটামুটি ভাগ হয়।
+
+কোনো খরচ নেই, তাই প্রথমে লোভনীয়। কিন্তু সেই lesson-এ তিনটা সমস্যার কথা বলা হয়েছিল। এবার সংখ্যা দিয়ে দেখি, কারণ এই সংখ্যাগুলোই load balancer-এর পক্ষের যুক্তি।
+
+### 2. সমস্যা 1: ভাগ সমান হয় না
+
+DNS-কে প্রশ্ন করে user না, তার ISP বা অফিসের resolver। Resolver উত্তর পেয়ে TTL পর্যন্ত মনে রাখে, আর তার সব user-কে একই উত্তর দেয়।
+
+ধরো দোকানের 10,000 user চারটা resolver দিয়ে আসে: ISP-A-তে 6,000, ISP-B-তে 2,500, ISP-C-তে 1,000, একটা অফিসে 500। এক TTL-এ প্রতিটা resolver একবার প্রশ্ন করে, আর DNS ঘুরিয়ে উত্তর দেয়:
+
+| Resolver | পেল প্রথমে | User |
+|---|---|---|
+| ISP-A | `.11` | 6,000 |
+| ISP-B | `.12` | 2,500 |
+| ISP-C | `.13` | 1,000 |
+| office | `.11` | 500 |
+
+`.11` পেল 65%, `.13` মাত্র 10%। DNS ঠিকই ঘুরিয়েছে, কিন্তু ভাগের একক resolver, আর resolver-রা আকারে সমান না। পরের TTL-এ বোঝাটা আরেকজনের ঘাড়ে যায় (code sample 2)। ফলে প্রতিটা server-কে 65%-এর জন্য তৈরি থাকতে হয়, যদিও গড় 33%।
+
+<DnsSkewLab />
+
+### 3. সমস্যা 2 আর 3: মরা server আর দেরি
+
+`.13` মারা গেল। DNS জানে না; সাধারণ A record server-এর স্বাস্থ্য দেখে না। কেউ টের পেয়ে record মুছতে ধরো 2 মিনিট। তারপরও যে resolver সবে উত্তর cache করেছে, সে আরও পুরো TTL (ধরো 300 s) পুরোনো IP দেয়।
+
+- **কতক্ষণ:** সবচেয়ে খারাপ ক্ষেত্রে 120 + 300 = 420 s, 7 মিনিট।
+- **কতজন:** যে resolver-গুলোর cache-এ `.13` প্রথমে। আগের উদাহরণের তৃতীয় TTL-এ সেটা 65% user।
+
+কিছু browser একটা IP-তে connect না হলে তালিকার পরের IP চেষ্টা করে, তাতে কিছুটা রক্ষা হয়। কিন্তু mobile app-এর অনেক HTTP library তা করে না, আর server যদি মরে না গিয়ে শুধু খুব ধীর হয়, তাহলে কেউই অন্য IP চেষ্টা করে না।
+
+TTL 30 s করলে? ঝোঁকের সময় ছোট হয়, কিন্তু DNS-এ প্রশ্ন বাড়ে, আর কিছু resolver খুব ছোট TTL মানেই না। মূল সমস্যা থাকে: সিদ্ধান্ত হয় resolver ধরে, কয়েক মিনিটের জন্য, request ধরে না।
+
+### 4. Load balancer: একটা public ঠিকানা, পেছনে private pool
+
+সমাধান হলো সিদ্ধান্তটা DNS থেকে সরিয়ে একটা machine-এ আনা, যে **প্রতিটা request** দেখে:
+
+1. DNS-এ `shop.example.com` এখন একটাই IP দেয়: load balancer-এর `203.0.113.10`।
+2. App server-গুলো চলে যায় <Term name="Private Network">একটা data center বা cloud account-এর ভেতরের network, যেখানে machine-গুলো নিজেদের মধ্যে কথা বলে কিন্তু internet থেকে সরাসরি পৌঁছানো যায় না।</Term>-এ: `10.0.1.11`, `.12`, `.13`। Internet থেকে এদের সরাসরি পথ নেই।
+3. Load balancer প্রতিটা request নিয়ে pool থেকে একটা server বাছে, request পাঠায়, উত্তর ফেরত দেয়।
+
+এটা আসলে reverse proxy-র ধারণা (<LessonLink id="m02-l07-forward-reverse-proxy" section="3. Reverse proxy: server-এর পক্ষে" />), শুধু মনোযোগ একটা প্রশ্নে: কোন copy। Proxy-র পেছনের server-কে যেমন <Term name="Upstream">Proxy-র পেছনের যে server-এ সে request পাঠায়, যেমন Node.js app।</Term> বলে, এখানেও তাই; load balancer-এর জগতে "backend" বা "target"-ও বলে।
+
+<LoadBalancerFlowDiagram />
+
+### 5. Load balancer কী কী করে
+
+**ভাগ করা।** সবচেয়ে সাধারণ নিয়ম পালা করে (round robin): 1, 2, 3, 1, 2, 3। আরও নিয়ম আছে (কম ব্যস্তটা, IP অনুযায়ী): lesson 3।
+
+**মরা server বাদ দেওয়া।** দুইভাবে টের পায়। Request পাঠাতে গিয়ে connect না হলে (code sample 1-এ ঠিক এটা: app-2 বন্ধ, প্রথম ব্যর্থতায় বাদ, একই request app-3-এ)। অথবা নিয়মিত health check পাঠিয়ে। পুরোটা lesson 4-এ।
+
+**Server যোগ আর বাদ।** Pool বদলালেই নতুন server কাজ পায়; customer বা DNS-এ কিছু বদলায় না, TTL-এর অপেক্ষাও নেই (code sample 3)। এটাই auto scaling সম্ভব করে (<LessonLink id="m09-l09-auto-scaling" />)।
+
+**বাড়তি সুবিধা,** reverse proxy হওয়ার কারণে: TLS এখানে শেষ করা, আসল client IP `X-Forwarded-For`-এ পাঠানো, ধীর client-এর buffer। কোন load balancer HTTP-র ভেতর দেখে আর কোনটা দেখে না, সেই পার্থক্য lesson 2-এ।
+
+### 6. তিন রকম load balancer
+
+| ধরন | উদাহরণ | কে চালায় |
+|---|---|---|
+| Hardware | আলাদা বিশেষ যন্ত্র, data center-এ | নিজের network দল |
+| Software | Nginx, HAProxy, Envoy | নিজে, নিজের server-এ |
+| Cloud managed | AWS-এর Application আর Network Load Balancer, Google Cloud Load Balancing, Azure Load Balancer | Cloud provider; তুমি শুধু configure করো |
+
+ছোট দলের জন্য cloud-এ managed load balancer সাধারণত প্রথম পছন্দ: provider আগেই একে অনেক machine আর availability zone-এ চালায়, নিজে scale হয়, health check আর auto scaling-এর সাথে জোড়া। খরচ ঘণ্টা আর traffic অনুযায়ী। একটা VPS-এ চললে Nginx-ই load balancer (<LessonLink id="m02-l08-nginx" />)।
+
+### 7. Load balancer নিজেও একটা single point of failure
+
+সব traffic এখন এক জায়গা দিয়ে যায়। সেটা একটা machine হলে, তার বন্ধ হওয়া মানে দোকান বন্ধ (<LessonLink id="m01-l13-single-point-of-failure" />)। দুটো প্রচলিত পথ:
+
+- **জোড়া:** দুটো load balancer, একটা চালু একটা অপেক্ষায়, আর একটা ভাসমান IP। চালুটা বন্ধ হলে অপেক্ষারটা IP নিজের নামে নিয়ে নেয়।
+- **Managed:** cloud-এর load balancer একটা machine না, অনেক machine-এ চলা একটা সেবা।
+
+কীভাবে টের পায় আর বদলায়: lesson 4।
+
+### 8. ভাগ মানে বাড়তি ক্ষমতা না: headroom
+
+Load balancer traffic সরায়, capacity বানায় না। তিনটা server, peak-এ প্রতিটা 60% ব্যস্ত। একটা মরলে তার ভাগ বাকি দুটোয়: 60 × 3 ÷ 2 = 90%। টিকে যায়, তবে ধার ঘেঁষে। দুটো server, প্রতিটা 60%: একটা মরলে বাকিটায় 120%, সে-ও ভাঙে।
+
+তাই pool-এর আকার ঠিক করতে হয় এমনভাবে, যাতে একটা server কম থাকলেও বাকিরা নিরাপদ সীমার নিচে থাকে: <Term name="N+1 Redundancy">যতগুলো machine দরকার, তার চেয়ে একটা বেশি রাখা, যাতে একটা বন্ধ হলেও চলে।</Term> আর ইচ্ছা করে খালি রাখা অংশটাই <Term name="Headroom">Capacity-র যে অংশ ইচ্ছা করে খালি রাখা হয়, হঠাৎ বাড়তি traffic বা failure সামলাতে।</Term>। হিসাব 2-এ পুরো অঙ্ক।
+
+নিচের lab-এ তিনটা পদ্ধতি পাশাপাশি দেখো: একটা server, DNS round robin, load balancer।
+
+<FailoverCompareLab />
+
+### 9. Load balancer কোথায় কোথায় বসে
+
+শুধু website-এর সামনে না। প্রায় প্রতিটা স্তরে একই প্রশ্ন: কোন copy?
+
+- **Region বাছাই:** DNS বা anycast, কোন দেশের data center (<LessonLink id="m12-l08-multi-region" />)।
+- **Web আর API server:** এই lesson-এর load balancer।
+- **Service থেকে service:** ভেতরের load balancer, অথবা client নিজে বাছে (gRPC lesson-এ দেখেছ)।
+- **এক machine-এর ভেতরে:** Node.js cluster বা PM2 কয়েকটা process-এ connection ভাগ করে।
+
+আর gateway? API gateway-ও load balancer-এর পরিবারের (<LessonLink id="m03-l10-api-gateway" />)। সাধারণ সাজানো: cloud load balancer, তার পেছনে gateway-এর copy, তার পেছনে service, আর প্রতিটা service-এর copy-গুলোর সামনে আবার ভাগ।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা diagram আর দুটো lab।
+
+1. DNS skew lab-এ সবচেয়ে বড় ISP 90% করো। কোনো একটা server কি কখনো 33%-এর কাছে থাকে?
+2. Failover lab-এ "DNS round robin", TTL 300 s, বড় resolver চালু: 10 মিনিটে মোট কত ব্যর্থ? TTL 30 s করলে?
+3. একই lab-এ "Load balancer", 3টা server: ব্যর্থতা কতক্ষণ?
+4. Server 2টা, ব্যস্ততা 60%: বাকি server-এর কী হয়? কত % পর্যন্ত 2টা server-এ নিরাপদ?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: একটা server মরলে কতজন কতক্ষণ ভোগে।** 3টা server, 10 মিনিটের window, প্রথম মিনিটে একটা মরে। কেউ টের পেয়ে কাজ করতে 120 s, DNS TTL 300 s, load balancer-এর health check 10 s-এ টের পায় (5 s পর পর পরীক্ষা, পরপর 2 বার ব্যর্থ)।
+
+<Calc
+  title="10 মিনিটে ব্যর্থ request-এর ভাগ"
+  steps={[
+    { label: 'DNS: কতক্ষণ', expression: '120 + 300', result: '420 s' },
+    { label: 'DNS: কত ভাগ (সমান ভাগ ধরে)', expression: '1 ÷ 3 × 420 ÷ 600', result: '0.233 = 23.3%' },
+    { label: 'DNS, বড় resolver-এ 65%', expression: '0.65 × 420 ÷ 600', result: '0.455 = 45.5%' },
+    { label: 'Load balancer: কতক্ষণ', expression: '2 × 5', result: '10 s' },
+    { label: 'Load balancer: কত ভাগ', expression: '1 ÷ 3 × 10 ÷ 600', result: '0.0056 = 0.56%' },
+  ]}
+/>
+
+23.3% থেকে 0.56%: প্রায় 42 গুণ কম। আর load balancer প্রথম ব্যর্থ request-টা অন্য server-এ আবার পাঠালে (code sample 1) GET-এর বেলায় user প্রায় কিছুই টের পায় না।
+
+**হিসাব 2: কয়টা server লাগবে।** Peak-এ 1,800 request/s। একটা server ধরো 600 request/s পর্যন্ত ঠিকঠাক latency দেয়, আর আমরা কোনো server-কে 80%-এর বেশি ব্যস্ত দেখতে চাই না, এমনকি একটা মরলেও।
+
+<Calc
+  title="N+1 হিসাব"
+  steps={[
+    { label: 'প্রতিটা server-এর নিরাপদ সীমা', expression: '600 × 0.8', result: '480 request/s' },
+    { label: 'চালু থাকতে হবে অন্তত', expression: '1,800 ÷ 480 = 3.75', result: '4টা' },
+    { label: 'একটা মরলেও চলতে', expression: '4 + 1', result: '5টা' },
+    { label: 'সব চালু থাকলে প্রতিটায়', expression: '1,800 ÷ 5 = 360 ÷ 600', result: '60%' },
+    { label: 'একটা মরলে প্রতিটায়', expression: '1,800 ÷ 4 = 450 ÷ 600', result: '75%, সীমার নিচে' },
+  ]}
+/>
+
+সাধারণ দিনে প্রতিটা server মাত্র 60% ব্যস্ত দেখে মনে হতে পারে অপচয়। ওই খালি 20-40%-ই failure-এর দিনের বীমা।
+
+**হিসাব 3: DNS-এর ঝোঁকে কত বড় machine।** DNS round robin-এ একটা server-কে 65% পর্যন্ত নিতে হতে পারে (অংশ 2), load balancer-এ 33%। একই 1,800 request/s, 3টা server (সরলতার জন্য N+1 ছাড়া), আর কোনো server 80%-এর বেশি ব্যস্ত না।
+
+<Calc
+  title="সবচেয়ে ভারী server-এর জন্য তৈরি থাকা"
+  steps={[
+    { label: 'Load balancer: প্রতিটা server-এ', expression: '1,800 ÷ 3', result: '600 request/s' },
+    { label: 'তার জন্য machine-এর capacity', expression: '600 ÷ 0.8', result: '750 request/s' },
+    { label: 'DNS: সবচেয়ে ভারীটায়', expression: '1,800 × 0.65', result: '1,170 request/s' },
+    { label: 'তার জন্য machine-এর capacity', expression: '1,170 ÷ 0.8', result: '1,462.5 request/s' },
+    { label: 'অনুপাত', expression: '1,462.5 ÷ 750', result: '1.95, প্রায় 2 গুণ বড় machine' },
+  ]}
+/>
+
+অর্থাৎ DNS-এর "বিনা খরচ" আসলে প্রতিটা server বড় রাখার খরচে আদায় হয়। একটা managed load balancer সাধারণত তার চেয়ে অনেক সস্তা।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. 40 লাইনের round robin load balancer"
+  code={lbCode}
+  input={lbInput}
+  output={lbOutput}
+  python={lbPython}
+>
+
+- **প্রথম 6টা:** app-1, 2, 3, 1, 2, 3: পালা করে।
+- **app-2 বন্ধ:** পরের request app-2-তে connect হলো না; load balancer তাকে pool থেকে বাদ দিল আর একই request পরের server-এ পাঠাল। Client-এর সব 6টা সফল।
+- **সব বন্ধ:** কোনো সুস্থ server নেই: 503।
+
+বাস্তবে আরও দুটো জিনিস লাগে: বাদ দেওয়া server ফিরে এলে আবার যোগ করা (health check, lesson 4), আর শুধু নিরাপদ request আবার পাঠানো। এখানে GET, তাই আবার পাঠানো নিরাপদ; POST হলে idempotency key ছাড়া না (<LessonLink id="m03-l08-idempotency" />)।
+
+কোথায় লাগে: নিজে load balancer লিখবে না; Nginx, HAProxy বা cloud-এর load balancer ভেতরে এটাই করে। Code পড়ে বোঝো তাদের config-এর পেছনে কী ঘটে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. DNS round robin: resolver আর TTL-এর ঝোঁক"
+  code={dnsCode}
+  input={dnsInput}
+  output={dnsOutput}
+  python={dnsPython}
+>
+
+- **তিনটা TTL window:** প্রতিবার একটা server 65%, একটা 25%, একটা 10%; বোঝাটা শুধু হাত বদলায়।
+- **`.13` মরল:** তৃতীয় window-এ যাদের cache-এ `.13`, সেই 6,500 user (65%) সেখানেই চেষ্টা করে।
+- **সবচেয়ে খারাপ অপেক্ষা:** 120 + 300 = 420 s।
+
+কোথায় লাগে: DNS round robin এখনো ব্যবহার হয়, কিন্তু সাধারণত কয়েকটা load balancer-এর মধ্যে বাছাইয়ে, যারা নিজেরাই redundant, app server-এর মধ্যে না।
+
+</CodeSample>
+
+<CodeSample
+  title="3. চালু অবস্থায় server যোগ"
+  code={growCode}
+  input={growInput}
+  output={growOutput}
+  python={growPython}
+>
+
+- **2টা server:** 12টা request, 6 আর 6।
+- **app-3 চালু, admin endpoint দিয়ে pool-এ যোগ।**
+- **3টা server:** 4, 4, 4। Client একই ঠিকানায় পাঠিয়ে গেছে।
+
+কোথায় লাগে: sale-এর আগে server বাড়ানো, auto scaling, আর deploy-এর সময় পুরোনো server সরিয়ে নতুন যোগ।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কয়েকটা server-এ traffic ভাগ করার উপায়"
+  rows={[
+    {
+      option: 'একটা বড় server (ভাগ না করা)',
+      benefits: 'কিছু ভাগ করার নেই; সবচেয়ে কম অংশ।',
+      costs: 'Machine-এর আকারের সীমা; বন্ধ হলে সব বন্ধ।',
+      chooseWhen: 'শুরুর দিকে, কম traffic, অল্প downtime চলে।',
+    },
+    {
+      option: 'DNS round robin',
+      benefits: 'বাড়তি component নেই; বিনা খরচ।',
+      costs: 'Resolver ধরে অসমান ভাগ; মরা server TTL পর্যন্ত traffic পায়; স্বাস্থ্য জানে না।',
+      chooseWhen: 'কয়েকটা redundant load balancer বা region-এর মধ্যে বাছাই।',
+    },
+    {
+      option: 'নিজে চালানো load balancer (Nginx, HAProxy)',
+      benefits: 'পুরো নিয়ন্ত্রণ; এক VPS-এ সস্তা।',
+      costs: 'নিজের redundancy নিজেকে বানাতে হয়; update আর monitoring নিজের।',
+      chooseWhen: 'নিজের server, cloud-এর বাইরে, বা বিশেষ নিয়ম দরকার।',
+    },
+    {
+      option: 'Cloud managed load balancer',
+      benefits: 'আগেই redundant আর scale হয়; health check আর auto scaling-এর সাথে জোড়া।',
+      costs: 'ঘণ্টা আর traffic-এর খরচ; provider-এর সীমার ভেতরে থাকতে হয়।',
+      chooseWhen: 'Cloud-এ কয়েকটা server: বেশিরভাগ দলের জন্য।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **প্রায় সব production web app:** cloud-এর load balancer, তার পেছনে কয়েকটা app server বা container।
+- **Kubernetes:** Service আর Ingress আসলে load balancer-এর স্তর; বাইরের traffic cloud load balancer দিয়ে ঢোকে (<LessonLink id="m15-l02-kubernetes" />)।
+- **নিজের data center:** HAProxy বা Nginx-এর জোড়া, ভাসমান IP সহ।
+- **Database-এর read replica:** অনেক সময় একটা load balancer বা driver পড়ার query কয়েকটা replica-তে ভাগ করে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** একটা server থাকলে না। দ্বিতীয় app server যোগের দিন থেকেই হ্যাঁ, আর সেদিনই DNS round robin না দিয়ে একটা load balancer নাও। Cloud-এ managed load balancer; এক VPS-এ Nginx-ই কাজটা করে। শর্ত একটাই, যা M01-এ শিখেছ: app stateless হতে হবে, নইলে পরের request অন্য server-এ গেলে user logout (<LessonLink id="m04-l05-sticky-sessions" />)।
+
+## সাধারণ ভুল
+
+1. **DNS round robin-কে load balancer ভাবা।** মরা server-এ মিনিট ধরে traffic, আর 65:10-এর মতো ভাগ।
+2. **App server-এর public IP খোলা রাখা।** কেউ load balancer এড়িয়ে সরাসরি একটা server-এ চাপ দেয়, বা নিরাপত্তার নিয়ম এড়ায়।
+3. **Headroom না রাখা।** একটা server মরলে বাকিরা ভারে একে একে পড়ে।
+4. **একটা machine-এ load balancer।** নতুন single point of failure।
+5. **App-এ state রাখা।** পরের request অন্য server-এ গেলে session বা upload-এর অর্ধেক হারায়।
+6. **সব request আবার পাঠানো।** POST-এর retry মানে দুটো order।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'কয়েকটা server হলে প্রতিটা request কোথায় যাবে, কাউকে ঠিক করতে হয়। Load balancer ছাড়া সেটা DNS।',
+    'DNS round robin: ভাগ resolver ধরে, তাই অসমান (65:25:10); মরা server টের পায় না; cache-এর জন্য বদল TTL পর্যন্ত দেরি।',
+    'Load balancer: একটা public IP, পেছনে private IP-র pool। প্রতিটা request ধরে ভাগ, মরা server বাদ, server যোগ-বাদ customer না জেনে।',
+    'Hardware, software (Nginx, HAProxy, Envoy) আর cloud managed; ছোট দলের জন্য সাধারণত managed।',
+    'Load balancer নিজেও single point of failure: জোড়া আর ভাসমান IP, বা managed সেবা।',
+    'Load balancer capacity বানায় না: একটা server কম থাকলেও বাকিরা নিরাপদ সীমার নিচে থাকে, এমন সংখ্যা রাখো (N+1)।',
+  ]}
+/>
+
+## এরপর কী
+
+Load balancer প্রতিটা request কোনো একটা server-এ পাঠায়। কিন্তু "request পাঠানো" মানে ঠিক কী? সে কি শুধু TCP connection-টা পরের server-এ জুড়ে দেয়, ভেতরে কী আছে না দেখে? নাকি HTTP খুলে path আর header পড়ে, `/api/orders` এক server-এ আর `/images` আরেকটায় পাঠায়?
+
+এই দুই পথে খরচ, গতি আর ক্ষমতা অনেক আলাদা। একটা gRPC connection-এ হাজার request থাকলে এক রকম load balancer সবগুলো একই server-এ ফেলে দেয়।
+
+পরের lesson: <LessonLink id="m04-l02-l4-vs-l7" />।

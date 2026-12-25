@@ -1,0 +1,346 @@
+import { DeepPageLab, ShiftLab } from './diagrams';
+import { apiCode, apiInput, apiOutput, apiPython, deepCode, deepInput, deepOutput, deepPython, shiftCode, shiftInput, shiftOutput, shiftPython } from './code';
+
+## আজকের সমস্যা
+
+REST lesson-এ `GET /api/products?category=shoes&sort=-price` বানিয়েছ (<LessonLink id="m03-l01-rest-api" section="6. Filter, sort আর query parameter" />)। Shop-এ তখন কয়েকশো product ছিল।
+
+এখন 50 হাজার। প্রতিটার JSON প্রায় 500 byte। `GET /api/products` সব একসাথে দিলে প্রতিটা request-এ 25 MB। Mobile-এ এটা কয়েক সেকেন্ড থেকে কয়েক মিনিট। Server-এ প্রতিটা request-এর জন্য 50 হাজার object memory-তে। আর user দেখে প্রথম 20টা।
+
+তাই ভাগ করতে হবে: একবারে অল্প, তারপর "আরও"।
+
+প্রশ্ন: **তালিকাকে page-এ কীভাবে ভাগ করবে, যাতে page 2,000-ও দ্রুত আসে, আর দুই page-এর মাঝে নতুন product এলেও user কোনোটা দুবার না দেখে বা কোনোটা না হারায়?**
+
+## এক লাইনে উত্তর
+
+<Term name="Pagination">লম্বা তালিকাকে ছোট ছোট page-এ ভাগ করে দেওয়া, সাথে পরের page আনার উপায়।</Term>-এর দুই উপায়: offset ("প্রথম 40টা বাদ দিয়ে 20টা") সরল, যেকোনো page-এ লাফানো যায়, কিন্তু পেছনের page-এ ধীর আর তালিকা বদলালে ভুল দেখায়; cursor ("শেষ যেটা দেখেছ তার পর থেকে 20টা") প্রতিটা page সমান দ্রুত আর তালিকা বদলালেও ঠিক থাকে, কিন্তু নির্দিষ্ট page-এ লাফাতে পারে না।
+
+## সহজ উদাহরণ
+
+লম্বা একটা বই পড়ছ।
+
+- **Offset:** বন্ধু বলল "পৃষ্ঠা 200 থেকে পড়ো", কিন্তু বইয়ে পৃষ্ঠা নম্বর নেই। তুমি শুরু থেকে 199টা পাতা গুনে উল্টাও। আর কেউ মাঝে দুটো নতুন পাতা ঢুকিয়ে দিলে তুমি দুটো পাতা আবার পড়বে।
+- **Cursor:** বইয়ে একটা bookmark। বন্ধ করে আবার খুললে সরাসরি bookmark-এর পাতায়। নতুন পাতা আগে ঢুকলেও bookmark-এর জায়গা বদলায় না।
+
+উদাহরণ কোথায় মেলে না: bookmark দিয়ে "পৃষ্ঠা 37" খোলা যায় না, কিন্তু আসল বইয়ে আঙুল দিয়ে মাঝখানে খোলা যায়। Cursor pagination-এ মাঝখানে লাফানোর কোনো উপায় নেই।
+
+## ধাপে ধাপে
+
+### 1. Limit আর offset
+
+সবচেয়ে প্রচলিত উপায় <Term name="Offset Pagination">কতগুলো item বাদ দিয়ে কতগুলো দিতে হবে বলে page চাওয়া, যেমন LIMIT 20 OFFSET 40; page নম্বর থেকে offset হিসাব হয়।</Term>:
+
+```http
+GET /api/products?page=3&limit=20
+```
+
+Server হিসাব করে offset = (3 − 1) × 20 = 40, তারপর:
+
+```sql
+SELECT id, name, price FROM products
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 40;
+```
+
+MongoDB-তে একই কাজ: `find().sort({ createdAt: -1, _id: -1 }).skip(40).limit(20)`।
+
+লাভগুলো সত্যি: বুঝতে সরল, যেকোনো page-এ লাফানো যায় ("page 37"), আর page নম্বর দেখানো যায়। Admin panel-এর table-এ, বা কয়েক হাজার row-এর তালিকায় এটা প্রায়ই যথেষ্ট।
+
+সমস্যা দুটো। দুটোই বড় তালিকায় দেখা দেয়।
+
+### 2. সমস্যা 1: পেছনের page ধীর
+
+`OFFSET 40000` মানে database-কে প্রথম 40,000টা row খুঁজে, এক এক করে পার হয়ে, ফেলে দিতে হয়। তারপর 20টা দেয়। Offset বলে না "এখান থেকে শুরু", বলে "এতগুলো গুনে বাদ দাও"। গোনার কোনো shortcut নেই।
+
+তাই কাজ বাড়ে offset-এর সাথে সমানুপাতে। Page 1-এ 20টা row, page 2,000-এ 40,000টা। Code sample 1-এ real SQLite-এ মাপা হয়েছে: page 9,000-এ offset cursor-এর চেয়ে প্রায় 150-250 গুণ ধীর।
+
+কে page 2,000 দেখে? মানুষ প্রায় কেউ না। কিন্তু search engine-এর crawler, scraper, আর "সব data export" করা script ঠিক এটাই করে, আর তারা database-এর সবচেয়ে দামি query-গুলো চালায়।
+
+<DeepPageLab />
+
+### 3. সমস্যা 2: তালিকা সরে যায়
+
+User নতুন product-এর page 1 দেখছে: #30 থেকে #21। পড়তে পড়তে এক মিনিট। এর মধ্যে দুজন seller দুটো নতুন product দিল: #31, #32। User page 2 খুলল, `OFFSET 10`।
+
+এখন তালিকার শুরুতে দুটো নতুন, তাই সবাই দুই ঘর নিচে সরেছে। 10টা বাদ দিলে আসে #22 থেকে। User #22 আর #21 আবার দেখে। Infinite scroll-এ একই product পরপর দুবার।
+
+উল্টোটাও হয়: page 1-এর কোনো product মুছে গেলে সবাই এক ঘর উপরে ওঠে, আর page 2-এর প্রথম product (#20) page 1-এ চলে যায়। User সেটা কখনো দেখেই না।
+
+Offset গোনে **অবস্থান**, জিনিস না। আর তালিকা বদলালে অবস্থান বদলায়।
+
+<ShiftLab />
+
+### 4. Cursor: "শেষ যেটা দেখেছ, তার পর থেকে"
+
+<Term name="Cursor Pagination">শেষ দেখা item-এর sort key মনে রেখে পরের page চাওয়া ("এর পর থেকে 20টা"); একে keyset pagination-ও বলে।</Term> অবস্থান গোনে না। Page 1-এর শেষ product #21, তৈরি হয়েছে `created_at = 1021`-এ। পরের page:
+
+```sql
+SELECT id, name, price FROM products
+WHERE (created_at, id) < (1021, 21)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
+```
+
+দুটো জিনিস একসাথে কাজ করে:
+
+- **Index।** <Term name="Index">Database-এর ভেতরে একটা সাজানো তালিকা, যা দিয়ে পুরো table না পড়েই নির্দিষ্ট মান বা ক্রমের row খুঁজে পাওয়া যায়।</Term> `(created_at DESC, id DESC)`-এর ওপর থাকলে database সরাসরি `(1021, 21)`-এর জায়গায় যায়, আর পরের 20টা পড়ে। Page 1 হোক বা page 9,000, কাজ প্রায় একই। Index কীভাবে এত দ্রুত খোঁজে, সেটা database module-এ (<LessonLink id="m05-l09-btree-index" />)।
+- **জিনিস দিয়ে মাপা।** নতুন product #31, #32 এলে তারা `(1021, 21)`-এর আগে, তাই এই walk-এ আসে না। #25 মুছলে কিছু সরে না, কারণ শুরুর জায়গা একটা মান, অবস্থান না। Shift lab-এ cursor-এর দিকটা দেখো: কোনো duplicate নেই, কিছু হারায়ও না।
+
+MongoDB-তে tuple তুলনা নেই, তাই দুই ভাগে লিখতে হয়:
+
+```js
+db.products.find({
+  $or: [
+    { createdAt: { $lt: lastCreatedAt } },
+    { createdAt: lastCreatedAt, _id: { $lt: lastId } },
+  ],
+}).sort({ createdAt: -1, _id: -1 }).limit(21);
+// with an index on { createdAt: -1, _id: -1 }
+```
+
+### 5. Tie-breaker: কেন শুধু created_at যথেষ্ট না
+
+একই সেকেন্ডে তিনটা product তৈরি হলে তিনটারই `created_at` একই। Page-এর সীমা যদি ঠিক তাদের মাঝখানে পড়ে, আর পরের query শুধু `created_at < 1021` হয়, তাহলে একই সেকেন্ডের বাকি দুটো বাদ পড়ে। আর `<=` দিলে শেষটা আবার আসে।
+
+তাই sort-এ সবসময় একটা unique column শেষে যোগ করো, সাধারণত `id`। একে বলে <Term name="Tie-breaker">Sort-এর শেষে যোগ করা একটা unique column, যাতে একই মানের row-গুলোরও একটা স্থির ক্রম থাকে।</Term>। তুলনাও দুটো নিয়ে: `(created_at, id) < (1021, 21)`। Index-ও দুটো নিয়ে।
+
+Code sample 1-এ ঠিক এটা: প্রতি তিনটা product একই সেকেন্ডে, আর তবু offset আর cursor-এর প্রতিটা page হুবহু এক।
+
+### 6. Cursor-টা কেমন দেখতে
+
+Client-কে `created_at` আর `id` আলাদা করে না দিয়ে একটা লেখা দাও:
+
+```json
+{
+  "data": [ { "id": 130, "name": "product 130" }, "..." ],
+  "hasMore": true,
+  "nextCursor": "eyJjIjoxNzAwMDAwMDI3LCJpIjo4MX0"
+}
+```
+
+`nextCursor` হলো `{"c":1700000027,"i":81}`-এর base64url। কয়েকটা নিয়ম:
+
+- **Opaque:** client ভেতরে কী আছে তার ওপর নির্ভর করে না; শুধু পাওয়া cursor ফেরত পাঠায়: `?cursor=eyJj...`। তাই পরে server sort key বা গঠন বদলাতে পারে, client না বদলিয়েই। Opaque মানে গোপন না: base64 যে কেউ খুলতে পারে। Cursor-এ গোপন কিছু রেখো না, দরকার হলে sign করো।
+- **যাচাই:** ভুল বা বানানো cursor এলে `400`, server crash না।
+- **Limit + 1:** server 20 চাইলে database থেকে 21টা আনে। 21তমটা থাকলে `hasMore: true`, না থাকলে এটাই শেষ page, আর `nextCursor: null`। আলাদা count query লাগে না।
+- **একই filter আর sort:** cursor শুধু সেই sort-এর জন্য অর্থবহ। Client sort বদলালে cursor ফেলে দিয়ে আবার শুরু।
+- **আগের page:** উল্টো দিকে একই কৌশল: `(created_at, id) > (প্রথম item-এর মান)`, উল্টো sort, তারপর ফল উল্টে দেখানো। অনেক API তাই দুটো cursor দেয়: `nextCursor` আর `prevCursor`।
+
+### 7. মোট সংখ্যা: "1,284,532টা ফল"
+
+Offset-এর সাথে প্রায়ই মোট page দেখাতে চাওয়া হয়। তার জন্য `SELECT COUNT(*) ... WHERE ...`। বড় table-এ filter-সহ count মানে প্রতিটা মিলে-যাওয়া row গোনা, প্রায়ই page আনার চেয়েও দামি, আর প্রতিটা request-এ।
+
+উপায়, যতটুকু দরকার:
+
+- **আসলেই কি exact লাগবে?** অনেক সময় "প্রায় 12 লাখ" যথেষ্ট। PostgreSQL-এর statistics থেকে আনুমানিক সংখ্যা পাওয়া যায়; MongoDB-তে পুরো collection-এর জন্য `estimatedDocumentCount()`।
+- **Cache:** count কয়েক মিনিটের জন্য রেখে দাও (<LessonLink id="m06-l01-why-cache" />)।
+- **সীমা:** 10,000-এর বেশি হলে শুধু "10,000+"।
+- **না দেখানো:** cursor-এর তালিকায় সাধারণত মোট সংখ্যা থাকেই না, শুধু "আরও আছে কি না"।
+
+### 8. সর্বোচ্চ limit, আর response-এর আকার
+
+`?limit=1000000` দিলে pagination থাকা আর না থাকা একই। তাই server-এ একটা সর্বোচ্চ সীমা: যেমন default 20, সর্বোচ্চ 100। তার বেশি চাইলে 100-তে থামাও, বা `400` দিয়ে বলো।
+
+Response-এর আকার সব list endpoint-এ এক রাখো (<LessonLink id="m03-l01-rest-api" section="10. Response: database row না, বেছে নেওয়া আকার" />)। কয়েকটা প্রচলিত ধাঁচ:
+
+- **Body-তে:** `data` + `nextCursor` + `hasMore` (উপরের মতো)। Stripe-এর API-তে `has_more` আর পরের page-এর জন্য `starting_after=<শেষ object-এর id>`।
+- **Link header-এ:** GitHub-এর REST API পরের page-এর পুরো URL দেয় header-এ: `Link: <https://api.github.com/...&page=3>; rel="next"`। Client URL নিজে বানায় না, শুধু link ধরে এগোয়।
+- **GraphQL-এ:** connection-এর আকার: `products(first: 20, after: "...") { edges { cursor node { ... } } pageInfo { hasNextPage endCursor } }` (<LessonLink id="m03-l02-graphql" />)।
+
+### 9. কখন কোনটা
+
+| পরিস্থিতি | ভালো উপায় | কেন |
+|---|---|---|
+| Admin table, কয়েক হাজার row, page নম্বর লাগে | Offset | লাফানো আর মোট সংখ্যা লাগে; খরচ নগণ্য |
+| Feed, infinite scroll, "আরও দেখাও" | Cursor | সমান দ্রুত, duplicate বা হারানো নেই |
+| Public API, যেকোনো আকারের তালিকা | Cursor | কেউ page 50,000 চাইলেও database ঠিক থাকে |
+| সব data export বা sync | Cursor | লম্বা walk, মাঝে data বদলায় |
+| Search-এর ফল, relevance অনুযায়ী | সীমিত offset (যেমন প্রথম 50 page) | মানুষ বেশিদূর যায় না; গভীর page বন্ধ রাখো |
+
+## নিজে চালিয়ে দেখো
+
+উপরের দুটো lab এই lesson-এর দুই সমস্যার: deep page lab-এ খরচ, shift lab-এ ভুল তালিকা। Shift lab-এ এগুলো চেষ্টা করো:
+
+1. নতুন product 5টা: offset-এ page 2-এর কতগুলো আগে দেখা?
+2. নতুন 0, মুছে গেল 3: কোন product-গুলো কেউ কখনো দেখল না?
+3. দুটোই একসাথে, যেমন নতুন 3 আর মুছে গেল 1: offset-এর ফল কী, আর cursor-এর?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: সব একসাথে দিলে।** 50,000 product, প্রতিটা 500 byte, mobile-এ 10 Mbps।
+
+<Calc
+  title="GET /api/products, pagination ছাড়া"
+  steps={[
+    { label: 'Response-এর আকার', expression: '50,000 × 500 byte', result: '25,000,000 byte = 25 MB' },
+    { label: 'Bit-এ', expression: '25 MB × 8', result: '200 Mb' },
+    { label: 'নামাতে সময়', expression: '200 Mb ÷ 10 Mbps', result: '20 সেকেন্ড' },
+    { label: 'Page-এ 20টা হলে', expression: '20 × 500 byte', result: '10 KB, প্রায় 8 ms' },
+  ]}
+/>
+
+**হিসাব 2: পেছনের page-এ database কত row ছোঁয়।** Limit 20।
+
+<Calc
+  title="Page 2,000"
+  steps={[
+    { label: 'Offset', expression: '(2,000 − 1) × 20', result: '39,980' },
+    { label: 'Offset-এ মোট row', expression: '39,980 বাদ + 20 ফেরত', result: '40,000' },
+    { label: 'Cursor-এ', expression: 'শুধু এই page', result: '20' },
+    { label: 'পার্থক্য', expression: '40,000 ÷ 20', result: '2,000 গুণ' },
+  ]}
+/>
+
+**হিসাব 3: একটা crawler।** প্রতি সেকেন্ডে 100টা request, গড়ে page 5,000, limit 20।
+
+<Calc
+  title="প্রতি সেকেন্ডে database-এর কাজ"
+  steps={[
+    { label: 'Offset-এ প্রতি request', expression: '5,000 × 20', result: '100,000 row' },
+    { label: 'Offset-এ প্রতি সেকেন্ডে', expression: '100 × 100,000', result: '1 কোটি row/s' },
+    { label: 'Cursor-এ প্রতি সেকেন্ডে', expression: '100 × 20', result: '2,000 row/s' },
+  ]}
+/>
+
+একই traffic, একই data। একটা উপায়ে database আরামে, আরেকটায় বসে যাওয়ার পথে।
+
+**হিসাব 4: code sample 1-এর মাপা সময়।** 200,000 row, memory-তে SQLite, এই machine-এ।
+
+<Calc
+  title="Page 9,000 (OFFSET 179,980)"
+  steps={[
+    { label: 'Node.js: offset বনাম cursor', expression: '4.085 ÷ 0.025', result: '≈ 163 গুণ' },
+    { label: 'Python: offset বনাম cursor', expression: '4.853 ÷ 0.018', result: '≈ 270 গুণ' },
+    { label: 'Page 1-এ', expression: '0.024 বনাম 0.026 ms', result: 'প্রায় সমান' },
+  ]}
+/>
+
+Absolute সংখ্যা ছোট, কারণ সব memory-তে। Disk থেকে, বড় row আর অনেক user একসাথে হলে offset-এর খরচ আরও বাড়ে; অনুপাতের ধরনটা একই থাকে। এগুলো তুলনা, benchmark না।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Offset বনাম cursor, real SQLite-এ"
+  code={deepCode}
+  input={deepInput}
+  output={deepOutput}
+  python={deepPython}
+>
+
+- 200,000 product, প্রতি তিনটা একই `created_at`-এ, আর `(created_at DESC, id DESC)`-এর ওপর index।
+- **Page 1:** দুটো প্রায় সমান।
+- **Page 100:** offset-এর সময় বাড়তে শুরু করেছে।
+- **Page 9,000:** offset কয়েক ms, cursor আগের মতোই।
+- **same rows: true:** একই সেকেন্ডের product থাকা সত্ত্বেও দুই উপায়ে হুবহু একই row, tie-breaker-এর কারণে।
+
+কোথায় লাগে: নিজের database-এ নিজের query মেপে দেখার জন্য। PostgreSQL-এ একই query `EXPLAIN ANALYZE` দিয়ে চালালে দেখবে offset-এ কত row পার হলো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Cursor-ওয়ালা API: opaque cursor, limit + 1, সর্বোচ্চ limit"
+  code={apiCode}
+  input={apiInput}
+  output={apiOutput}
+  python={apiPython}
+>
+
+- **Walk:** 130টা product, limit 50: 50, 50, 30। শেষ page-এ `hasMore: false` আর `nextCursor: null`।
+- **Cursor-এর ভেতরে:** শুধু `{"c":...,"i":...}`, শেষ দেখা product-এর sort key।
+- **`limit=5000`:** 100-তে থামানো।
+- **`cursor=hello`:** decode হয় না, তাই `400` আর problem details।
+- Node.js (Express) আর Python (FastAPI) server-এর cursor হুবহু এক, কারণ দুটোই একই JSON আর base64url বানায়।
+
+কোথায় লাগে: যেকোনো list endpoint: product, order history, notification, comment।
+
+</CodeSample>
+
+<CodeSample
+  title="3. দুই page-এর মাঝে তালিকা বদলালে"
+  code={shiftCode}
+  input={shiftInput}
+  output={shiftOutput}
+  python={shiftPython}
+>
+
+- **2টা নতুন product:** offset-এর page 2 শুরু #22 থেকে, #22 আর #21 দুবার। Cursor-এর page 2 শুরু #20 থেকে, ঠিক যেখানে থামা।
+- **#25 মুছে গেল:** offset-এর page 2 শুরু #19 থেকে; #20 কখনো দেখানো হলো না। Cursor-এ কিছু হারায়নি।
+
+কোথায় লাগে: যেকোনো তালিকা যেখানে মানুষ পড়ার সময়ও data বদলায়: feed, নতুন product, chat-এর পুরোনো message, notification।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Pagination-এর উপায়"
+  rows={[
+    {
+      option: 'Offset (page নম্বর)',
+      benefits: 'বুঝতে আর বানাতে সরল; যেকোনো page-এ লাফানো; page নম্বর আর মোট page দেখানো যায়।',
+      costs: 'পেছনের page-এ কাজ offset-এর সমানুপাতে বাড়ে; তালিকা বদলালে duplicate আর হারানো; মোট সংখ্যার জন্য দামি COUNT।',
+      chooseWhen: 'ছোট বা মাঝারি তালিকা, admin table, লাফানো দরকার।',
+    },
+    {
+      option: 'Cursor (keyset)',
+      benefits: 'প্রতিটা page সমান দ্রুত; duplicate বা হারানো নেই; crawler-এও database ঠিক থাকে।',
+      costs: 'নির্দিষ্ট page-এ লাফানো যায় না; unique sort আর তার index লাগে; sort বদলালে নতুন করে শুরু।',
+      chooseWhen: 'Feed, infinite scroll, public API, export, বড় তালিকা।',
+    },
+    {
+      option: 'Offset, কিন্তু গভীরতার সীমা',
+      benefits: 'Page নম্বর থাকে, সবচেয়ে দামি query বন্ধ।',
+      costs: 'সীমার পরে আর যাওয়া যায় না; user-কে filter দিয়ে খুঁজতে বলতে হয়।',
+      chooseWhen: 'Search-এর ফল, যেখানে প্রথম কয়েক page-ই আসল।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Stripe:** সব list API cursor-ভিত্তিক: `limit`, `starting_after`, `ending_before`, আর response-এ `has_more`।
+- **GitHub REST API:** পরের, আগের, প্রথম আর শেষ page-এর URL `Link` header-এ।
+- **GraphQL API (GitHub, Shopify):** connection-এর আকার, `first`/`after` আর `pageInfo`।
+- **Facebook, Instagram, X-এর feed:** infinite scroll, ভেতরে cursor।
+- **Admin panel আর dashboard:** প্রায়ই offset, page নম্বর সহ।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Pagination আজই লাগবে: সব list endpoint-এ default আর সর্বোচ্চ limit। কয়েক হাজার product-এ offset ঠিক আছে। Feed বা infinite scroll হলে, বা তালিকা লাখের দিকে গেলে, শুরু থেকেই cursor দাও; পরে API-র আকার বদলানো কঠিন (<LessonLink id="m03-l07-api-versioning" />)।
+
+## সাধারণ ভুল
+
+1. **List endpoint-এ কোনো limit নেই।** আজ 300 row, এক বছর পর 3 লাখ।
+2. **Client যত চায় তত দেওয়া।** সর্বোচ্চ limit না থাকলে `?limit=1000000`।
+3. **Unique tie-breaker ছাড়া cursor।** একই সেকেন্ডের item হারায় বা আটকে যায়।
+4. **Sort column-এ index নেই।** Cursor-ও তখন পুরো table পড়ে sort করে; লাভ নেই।
+5. **প্রতিটা request-এ exact COUNT(*)।** Page-এর চেয়ে count-এ বেশি সময়।
+6. **Infinite scroll-এ offset।** নতুন post এলেই একই post দুবার।
+7. **Cursor-এ ভরসা করে না যাচাই করা।** বানানো cursor দিয়ে crash বা অদ্ভুত query।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'তালিকা বাড়তেই থাকে, তাই প্রতিটা list endpoint-এ pagination আর একটা সর্বোচ্চ limit (যেমন 100)।',
+    'Offset (LIMIT 20 OFFSET 40): সরল, page-এ লাফানো যায়। কিন্তু database বাদ দেওয়া সব row পার হয়, আর তালিকা বদলালে item দুবার আসে বা হারায়।',
+    'Cursor: শেষ দেখা item-এর sort key থেকে, WHERE (created_at, id) < (:c, :id), সেই দুই column-এর index সহ। প্রতিটা page সমান দ্রুত, duplicate বা হারানো নেই, কিন্তু লাফানো যায় না।',
+    'Sort-এর শেষে unique tie-breaker (id); cursor opaque কিন্তু গোপন না, যাচাই করো; limit + 1 দিয়ে hasMore।',
+    'Exact COUNT দামি: আনুমানিক, cache, "10,000+", বা না দেখানো।',
+    'Admin table-এ offset; feed, public API আর export-এ cursor; সব list endpoint-এ একই response-এর আকার।',
+  ]}
+/>
+
+## এরপর কী
+
+Pagination-এর পছন্দটা একবার API-তে চলে গেলে সেটা চুক্তির অংশ। Offset থেকে cursor-এ যাওয়া, একটা field-এর নাম বদলানো, error-এর আকার বদলানো, এগুলো সবই পুরোনো client ভাঙতে পারে।
+
+Schema evolution-এ দেখেছ ছোট বদল কীভাবে compatible রাখা যায়। কিন্তু কখনো কখনো ভাঙা বদল ছাড়া উপায় থাকে না, আর বাইরের হাজার developer বা পুরোনো mobile app-কে একসাথে বদলানো যায় না। তখন? `/v1/` আর `/v2/`? Header? কতদিন পুরোনোটা চালু রাখবে?
+
+পরের lesson: <LessonLink id="m03-l07-api-versioning" />।

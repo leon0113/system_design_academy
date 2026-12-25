@@ -22,6 +22,18 @@ export const pronunciationMap: Readonly<Record<string, string>> = {
   RAM: 'র‍্যাম',
   p95: 'পি নাইনটি ফাইভ',
   p99: 'পি নাইনটি নাইন',
+  TCP: 'টি সি পি',
+  'TLS 1.3': 'টি এল এস ওয়ান পয়েন্ট থ্রি',
+  TLS: 'টি এল এস',
+  'HTTP/2': 'এইচ টি টি পি টু',
+  HTML: 'এইচ টি এম এল',
+  'index.html': 'ইনডেক্স ডট এইচ টি এম এল',
+  CSS: 'সি এস এস',
+  JSON: 'জেসন',
+  TLD: 'টি এল ডি',
+  'shop.example.com': 'শপ ডট এক্সাম্পল ডট কম',
+  '/health': 'স্ল্যাশ হেলথ',
+  SIGTERM: 'সিগ টার্ম',
 };
 
 function escapeRegExp(value: string): string {

@@ -1,0 +1,464 @@
+import { GrpcBalanceLab, GrpcCallDiagram, RetryLab } from './diagrams';
+import { batchCode, batchInput, batchOutput, batchPython, deadlineCode, deadlineInput, deadlineOutput, deadlinePython, unaryCode, unaryInput, unaryOutput, unaryPython } from './code';
+
+## আজকের সমস্যা
+
+আগের দুই lesson-এর API ছিল browser আর mobile app-এর জন্য: JSON, URL, HTTP status (<LessonLink id="m03-l01-rest-api" />, <LessonLink id="m03-l02-graphql" />)।
+
+দোকান বড় হয়েছে। এখন order নেওয়ার সময় order service তিনটা কাজ করে। Warehouse service-কে জিজ্ঞেস করে stock আছে কি না। Payment service-কে বলে টাকা কাটতে। Notification service-কে বলে email পাঠাতে। প্রতিটা আলাদা দলের, কেউ Node.js-এ, কেউ Python-এ। Sale-এর দিনে এরা নিজেদের মধ্যে প্রতি সেকেন্ডে হাজার হাজার call করে।
+
+এখানে কোনো মানুষ JSON পড়ে না। Order service-এর developer শুধু চায় লিখতে:
+
+```ts
+const result = await payments.charge({ orderId: 1001, amount: 2499 });
+```
+
+যেন payment service তার নিজের code-এর একটা function।
+
+দুটো প্রশ্ন:
+
+- **অন্য service-এর function কীভাবে নিজের function-এর মতো ডাকা যায়: typed, দ্রুত, দুই ভাষায় একই চুক্তি?**
+- **আর এটা পুরোপুরি নিজের function-এর মতো ভাবলে ঠিক কোথায় বিপদ?**
+
+## এক লাইনে উত্তর
+
+RPC (remote procedure call) অন্য machine-এর function-কে function call-এর মতো ডাকতে দেয়; gRPC একটা `.proto` চুক্তি থেকে প্রতিটা ভাষার client আর server code বানায়, ছোট binary message পাঠায় HTTP/2-এর ওপর। কিন্তু network call কখনো local call না: timeout হলে ফল অজানা, তাই deadline, status code, নিরাপদ retry আর network-এর কথা ভেবে বানানো method লাগে।
+
+## সহজ উদাহরণ
+
+রেস্টুরেন্টে তুমি waiter-কে বললে "একটা বিরিয়ানি"। তোমার দিক থেকে কাজটা একটা কথা বলা, যেন রান্নাঘর টেবিলের পাশেই। Waiter হলো stub: তোমার কথা রান্নাঘরের ভাষায় একটা slip-এ লিখে নিয়ে যায়, আর খাবার এনে দেয়।
+
+উদাহরণ কোথায় মেলে না:
+
+- Waiter আধা ঘণ্টা ফিরল না। Order কি রান্নাঘরে পৌঁছেছে? রান্না হচ্ছে? Slip হারিয়েছে? তুমি জানো না। আবার order দিলে দুটো বিরিয়ানি আসতে পারে। Network call-এ ঠিক এই অবস্থাটা রোজ হয়, আর এটাই এই lesson-এর মূল বিষয়।
+- আসল রেস্টুরেন্টে তুমি রাঁধুনিকে দেখতে পারো। Network-এ দেখার উপায় নেই; শুধু উত্তর আসে, বা আসে না।
+
+## ধাপে ধাপে
+
+### 1. RPC: অন্য machine-এর function ডাকা
+
+<Term name="RPC">Remote Procedure Call: অন্য process বা অন্য machine-এ চলা একটা function-কে নিজের code থেকে function call-এর মতো ডাকা।</Term> ধারণাটা পুরোনো, 1970-80-এর দশকের।
+
+ভেতরে যা হয়:
+
+1. তুমি ডাকো `payments.charge({ order_id: 1001, amount: 2499 })`।
+2. একটা ছোট বানানো code, যাকে বলে <Term name="Stub">RPC-তে চুক্তি থেকে বানানো ছোট code, যা function call-কে network message-এ বদলায় আর উত্তরকে আবার object বানায়।</Term>, argument-গুলোকে byte-এ বদলায় আর network-এ পাঠায়।
+3. অন্য পাশে server-এর stub byte থেকে object বানিয়ে আসল function চালায়।
+4. ফল একই পথে byte হয়ে ফেরে, আর তোমার code পায় একটা সাধারণ object।
+
+REST-এর সাথে পার্থক্য দৃষ্টিভঙ্গিতে। REST বলে "এই resource-এর ওপর এই method"। RPC বলে "এই কাজটা করো": `Charge`, `GetProduct`, `ReserveStock`। আগের lesson-এ দেখেছ কাজের নামে endpoint কেমন (<LessonLink id="m03-l01-rest-api" section="12. REST-এর আগে আর পাশে: SOAP আর কাজের নামে endpoint" />)। RPC সেই ধাঁচটাকেই নিয়ম আর tool দিয়ে পাকা করে।
+
+### 2. Location transparency: যে স্বপ্নটা ভুল
+
+পুরোনো অনেক RPC system-এর লক্ষ্য ছিল <Term name="Location Transparency">RPC-র পুরোনো লক্ষ্য: remote call দেখতে আর আচরণে local function call-এর মতো করা, যাতে caller-কে জানতে না হয় function কোথায় চলছে।</Term>। শুনতে ভালো। কিন্তু network call আর local call-এর মধ্যে ছয়টা পার্থক্য আছে যা লুকানো যায় না:
+
+1. **ব্যর্থতা আগে থেকে বলা যায় না।** Local function-এর ফল নির্ভর করে শুধু তোমার input-এ। Network call ব্যর্থ হতে পারে কারণ packet হারাল, অন্য machine ধীর, বা বন্ধ। এর কোনোটাই তোমার হাতে নেই।
+2. **তৃতীয় একটা ফল আছে: অজানা।** Local function হয় ফেরত দেয়, নয় exception ছোড়ে। Network call-এ উত্তরই না আসতে পারে। Timeout হলে তুমি জানো না request পৌঁছেছে কি না, কাজ হয়েছে কি না।
+3. **আবার চেষ্টা করলে কাজ দুবার হতে পারে।** হয়তো কাজ হয়েছিল, শুধু উত্তর হারিয়েছিল। তখন retry মানে দুবার charge। তাই কাজটা <Term name="Idempotent">একই request একবার করা আর কয়েকবার করার ফল একই; তাই নিরাপদে আবার পাঠানো যায়।</Term> বানাতে হয় (<LessonLink id="m02-l04-http-basics" section="2. Method: কী করতে চাও" />)। Local call-এ এই চিন্তাই নেই।
+4. **সময় অনেক বেশি, আর ওঠানামা করে।** Local function call ন্যানোসেকেন্ডের ব্যাপার। একই data center-এ network call প্রায় 0.5 ms বা বেশি, অন্য data center-এ কয়েক থেকে কয়েকশো ms। আর network ভিড় থাকলে একই call কখনো 1 ms, কখনো 1 সেকেন্ড (<LessonLink id="m01-l05-latency-throughput-percentiles" />)।
+5. **Argument byte-এ বদলাতে হয়।** Local function-এ pointer বা reference দেওয়া যায়, মানে বড় object-এর শুধু ঠিকানা। Network-এ পুরো data কপি করে byte বানাতে হয়। Function বা method পাঠানো যায় না। বড় object-এ এটা ধীর।
+6. **দুই পাশের ভাষা আলাদা হতে পারে।** JavaScript-এর number 2^53 (প্রায় 9 quadrillion)-এর বেশি পূর্ণসংখ্যা ঠিকমতো রাখতে পারে না। Python বা Go-র 64-bit সংখ্যা JavaScript-এ এলে শেষের অঙ্ক বদলে যেতে পারে। তাই চুক্তিতে type ঠিক করা আর প্রতিটা ভাষায় সাবধানে map করা লাগে।
+
+সিদ্ধান্ত: remote call-কে local call-এর মতো **লেখা** যায়, কিন্তু **ভাবতে** হয় network-এর মতো। এখনকার RPC framework তাই remote call আলাদা করে দেখায়: async (Promise), deadline, status code, streaming। Remote call যে local call না, সেটা মেনে নিয়েই এরা বানানো।
+
+### 3. Timeout মানে "জানি না"
+
+নিচের diagram-এ order service payment service-কে charge করতে বলে, 100 ms deadline দিয়ে। Payment service আজ ধীর, 150 ms নেয়। প্রতিটা ধাপ চালিয়ে দেখো, আর component-এ click করে দেখো সে কী করে।
+
+<GrpcCallDiagram />
+
+চতুর্থ ধাপটা খেয়াল করো। Client `DEADLINE_EXCEEDED` পায়। কিন্তু server জানেই না client অপেক্ষা ছেড়ে দিয়েছে; সে কাজ শেষ করে charge লেখে। Code sample 2-এ ঠিক এটা চালিয়ে দেখানো হয়েছে।
+
+### 4. Retry, duplicate আর request_id
+
+Timeout-এর পর client তিনটা কাজের একটা করতে পারে:
+
+- **হাল ছেড়ে দেওয়া।** User দেখে "payment ব্যর্থ", অথচ অনেকের টাকা কেটে গেছে।
+- **আবার পাঠানো।** ব্যর্থতা কমে, কিন্তু যার কাজ আগেই হয়েছিল তার কাজ আবার হয়: দুবার charge।
+- **একই পরিচয় দিয়ে আবার পাঠানো।** Client প্রতিটা payment-এর জন্য একবার একটা `request_id` বানায় (যেমন `req-1001-a`), আর প্রতিটা retry-তে **একই** id পাঠায়। Server প্রতিটা id-র ফল রেখে দেয়। একই id আবার এলে নতুন charge না করে আগের ফলটাই দেয়।
+
+তৃতীয়টা দিয়ে charge idempotent হয়ে যায়, আর retry নিরাপদ হয়। এই ধাপের পুরো design (id কোথায় রাখবে, কতদিন, একসাথে দুটো একই request এলে কী) একটা আলাদা lesson (<LessonLink id="m03-l08-idempotency" />)। Retry কতবার আর কত দেরিতে করবে, সেটাও আলাদা (<LessonLink id="m12-l02-retry-backoff-jitter" />)।
+
+পরের অংশের Retry lab-এ এই তিন পথ সংখ্যা দিয়ে তুলনা করবে।
+
+### 5. gRPC: চুক্তি আগে, code পরে
+
+<Term name="gRPC">Google-এর শুরু করা খোলা RPC framework: .proto file-এ চুক্তি, Protocol Buffers-এ binary message, আর HTTP/2-এর ওপর call ও streaming।</Term> এখন ভেতরের service-এর মধ্যে সবচেয়ে প্রচলিত RPC framework-গুলোর একটা।
+
+সবকিছু শুরু হয় একটা `.proto` file দিয়ে। আমাদের দোকানের জন্য:
+
+```proto
+syntax = "proto3";
+
+package shop;
+
+service Catalog {
+  // Unary: one request, one response
+  rpc GetProduct (GetProductRequest) returns (Product);
+  // Server streaming: one request, many responses over time
+  rpc WatchStock (GetProductRequest) returns (stream StockUpdate);
+  // Batch: many ids in one call
+  rpc GetPrices (GetPricesRequest) returns (GetPricesResponse);
+}
+
+service Payments {
+  rpc Charge (ChargeRequest) returns (ChargeReply);
+}
+
+message GetProductRequest { int32 id = 1; }
+message Product { int32 id = 1; string name = 2; int32 price = 3; }
+message StockUpdate { int32 id = 1; int32 left = 2; }
+message GetPricesRequest { repeated int32 ids = 1; }
+message GetPricesResponse { map<int32, int32> prices = 1; }
+message ChargeRequest { int32 order_id = 1; int32 amount = 2; string request_id = 3; }
+message ChargeReply { string status = 1; int32 charges_so_far = 2; }
+```
+
+- **`service`:** কোন কোন method ডাকা যায়, প্রতিটার input আর output message।
+- **`message`:** data-র আকার, প্রতিটা field-এর type।
+- **`= 1`, `= 2`, `= 3`:** field number। এগুলো সবচেয়ে গুরুত্বপূর্ণ, কারণ wire-এ field-এর নাম যায় না, শুধু এই number।
+- **`repeated`:** তালিকা। **`map`:** key থেকে মান। **`stream`:** একটার বদলে অনেকগুলো message, সময়ের সাথে।
+
+এই file থেকে একটা tool (`protoc`, বা Node.js-এ `@grpc/proto-loader`) প্রতিটা ভাষার জন্য code বানায়: Node.js-এর client stub, Python-এর server-এর কাঠামো। REST-এ OpenAPI ঐচ্ছিক (<LessonLink id="m03-l01-rest-api" section="13. OpenAPI: চুক্তি লিখে রাখা" />); gRPC-তে চুক্তি ছাড়া কোনো call-ই হয় না। তাই চুক্তি আর code কখনো আলাদা হয়ে যায় না।
+
+### 6. Message দেখতে কেমন: Protocol Buffers
+
+gRPC-র message encode হয় <Term name="Protocol Buffers">Google-এর বানানো binary encoding: .proto-তে লেখা schema অনুযায়ী data-কে field number আর মান দিয়ে ছোট byte-এ বদলায়।</Term> (সংক্ষেপে protobuf) দিয়ে।
+
+একটা product `{ id: 42, name: "Running shoe", price: 2499 }`:
+
+- JSON-এ: `{"id":42,"name":"Running shoe","price":2499}`, 44 byte।
+- Protobuf-এ: `08 2a 12 0c 52 75 6e ... 65 18 c3 13`, 19 byte।
+
+Protobuf-এ "id", "name", "price" শব্দগুলো নেই। আছে শুধু "field 1, মান 42", "field 2, 12 byte-এর লেখা", "field 3, মান 2499"। তাই ছোট, আর পড়তে দ্রুত। দাম: খালি চোখে পড়া যায় না, আর `.proto` ছাড়া অন্য পাশ বুঝতেই পারে না কোন number কোন field।
+
+এই byte-গুলো ঠিক কীভাবে বানানো হয়, আর JSON, protobuf, Avro, MessagePack-এর তুলনা পরের lesson-এ (<LessonLink id="m03-l04-encoding-formats" />)।
+
+### 7. HTTP/2-এর ওপর gRPC
+
+gRPC নিজের network protocol বানায়নি; HTTP/2 ব্যবহার করে (<LessonLink id="m02-l05-http2-http3" section="2. Multiplexing: এক connection, অনেক stream একসাথে" />)। একটা call wire-এ মোটামুটি এরকম:
+
+```http
+POST /shop.Payments/Charge HTTP/2
+content-type: application/grpc
+grpc-timeout: 100m
+x-request-source: order-service
+
+<5 byte: length> <protobuf ChargeRequest>
+```
+
+উত্তরের শেষে, body-র পরে, আলাদা header (trailer) আসে: `grpc-status: 0` মানে OK, অন্য number মানে error।
+
+এর ফলে:
+
+- **Path থেকে method:** `/package.Service/Method`। Load balancer আর proxy এটা দেখে route করতে পারে।
+- **একটা connection, অনেক call একসাথে:** HTTP/2 multiplexing। Order service আর payment service-এর মধ্যে একটা connection খোলা থাকে, তাতেই হাজার call। প্রতি call-এ নতুন TCP আর TLS handshake লাগে না।
+- **Streaming:** HTTP/2 stream অনেকক্ষণ খোলা রাখা যায়, দুই দিকেই message পাঠানো যায়।
+
+### 8. চার রকম call
+
+| ধরন | `.proto`-তে | কেমন | দোকানে উদাহরণ |
+|---|---|---|---|
+| Unary | `rpc A (Req) returns (Res)` | একটা request, একটা উত্তর। সাধারণ function call-এর মতো | `GetProduct`, `Charge` |
+| Server streaming | `returns (stream Res)` | একটা request, সময়ের সাথে অনেক উত্তর | `WatchStock`: stock বদলালেই খবর |
+| Client streaming | `rpc A (stream Req) returns (Res)` | অনেক message পাঠিয়ে শেষে একটা উত্তর | Warehouse সারাদিনের scan একটানা পাঠায়, শেষে মোট |
+| Bidirectional | `rpc A (stream Req) returns (stream Res)` | দুই দিকে একসাথে, যার যখন দরকার | Delivery rider-এর location যায়, নতুন নির্দেশ আসে |
+
+শেষের তিনটাকে বলে <Term name="Streaming RPC">এক call-এর ভেতরে একটার বদলে অনেকগুলো message পাঠানো, একদিকে বা দুই দিকে, connection খোলা রেখে।</Term>। REST-এ এরকম কিছু করতে আলাদা প্রযুক্তি লাগে (SSE, WebSocket: <LessonLink id="m08-l02-sse" />, <LessonLink id="m08-l03-websocket" />)। gRPC-তে এটা একই চুক্তির অংশ।
+
+### 9. Deadline, status code আর metadata
+
+**Deadline।** gRPC-তে প্রতিটা call-এ একটা <Term name="Deadline">একটা call-এর জন্য caller সর্বোচ্চ কতক্ষণ অপেক্ষা করবে তার নির্দিষ্ট সময়সীমা; পেরোলে call বাতিল হয়ে DEADLINE_EXCEEDED আসে।</Term> দেওয়া যায়, আর দেওয়া উচিত। Default-এ অনেক ভাষায় deadline নেই, মানে client চিরকাল অপেক্ষা করতে পারে।
+
+Deadline পরের call-এ চলে যায়। Order service 300 ms দিল; payment service 100 ms খরচ করে bank-কে ডাকলে বাকি 200 ms পাঠায়। পুরো chain একসাথে হাল ছাড়ে, কেউ বৃথা কাজ করে না। Timeout-এর পুরো আলোচনা পরে (<LessonLink id="m12-l01-timeouts" />)।
+
+**Status code।** HTTP status-এর বদলে gRPC-র নিজের code। প্রায়ই যেগুলো দেখবে:
+
+| Code | নাম | মানে | Retry? |
+|---|---|---|---|
+| 0 | OK | সফল | না লাগে |
+| 3 | INVALID_ARGUMENT | Request-এ ভুল | না, আবার পাঠালেও ভুল |
+| 4 | DEADLINE_EXCEEDED | সময়ে উত্তর আসেনি, ফল অজানা | কাজটা idempotent হলে |
+| 5 | NOT_FOUND | জিনিসটা নেই | না |
+| 7 | PERMISSION_DENIED | অনুমতি নেই | না |
+| 8 | RESOURCE_EXHAUSTED | সীমা পেরিয়েছে, যেমন rate limit | দেরি করে |
+| 14 | UNAVAILABLE | Server এখন পাওয়া যাচ্ছে না | হ্যাঁ, backoff দিয়ে |
+
+**Metadata।** HTTP header-এর মতো key-value: <Term name="gRPC Metadata">একটা gRPC call-এর সাথে পাঠানো key-value তথ্য, HTTP header-এর মতো; যেমন auth token বা trace id।</Term>। Auth token, trace id, কোন service ডাকছে, এসব এখানে যায়, message-এর ভেতরে না।
+
+### 10. Network-এর কথা ভেবে method বানানো
+
+Cart-এ 50টা item। Local function-এর মতো ভাবলে:
+
+```ts
+for (const id of cart) total += (await catalog.getProduct({ id })).price;
+```
+
+দেখতে নিরীহ। কিন্তু এটা 50টা network call, একটার পর একটা। প্রতিটায় 5 ms হলে শুধু অপেক্ষাতেই 250 ms। একে বলে chatty API: অনেক ছোট ছোট call।
+
+সমাধান চুক্তিতে: একটা `GetPrices` method যা একসাথে সব id নেয়। একটা round trip। Code sample 3-এ মাপা হয়েছে।
+
+সাধারণ নিয়ম: RPC method-কে "একটা জিনিস নিয়ে কাজ" না ভেবে "এক call-এ যতটুকু কাজ দরকার" ভাবো। List আর batch method রাখো। Object ছোট রাখো, কারণ পুরোটা প্রতিবার byte-এ কপি হয়।
+
+### 11. gRPC আর load balancer
+
+এখানে gRPC-র একটা পরিচিত ফাঁদ। gRPC client একটা HTTP/2 connection খুলে **অনেকক্ষণ খোলা রাখে**, আর সব call তাতেই পাঠায়।
+
+এখন payment service-এর সামনে একটা L4 load balancer, যে শুধু TCP connection দেখে, ভেতরের HTTP request না (<LessonLink id="m04-l02-l4-vs-l7" />)। Sale-এর আগে তুমি 2টা server থেকে 4টা করলে। পুরোনো client-রা পুরোনো connection-এই থাকে। নতুন দুটো server প্রায় কিছুই পায় না, আর পুরোনো দুটো তখনও চাপে।
+
+সমাধান তিনটা:
+
+- **L7 proxy:** যে HTTP/2 বোঝে (যেমন Envoy, বা gRPC-সমর্থিত Nginx) আর প্রতিটা call আলাদা করে ভাগ করে।
+- **Client-side balancing:** client নিজেই সব server-এর তালিকা জানে (service discovery থেকে: <LessonLink id="m11-l04-service-discovery" />) আর call ভাগ করে।
+- **Connection-এর বয়সের সীমা:** server কয়েক মিনিট পর পর connection বন্ধ করতে বলে, client আবার connect করে আর এবার নতুন server-ও পায়।
+
+Balance lab-এ এটা নিজে দেখবে।
+
+### 12. Browser, gRPC-Web আর debugging
+
+Browser-এর JavaScript gRPC-র দরকারি HTTP/2-এর নিয়ন্ত্রণ পায় না (যেমন trailer পড়া)। তাই React app সরাসরি gRPC ডাকতে পারে না।
+
+উপায়: **gRPC-Web**। Browser একটা সামান্য বদলানো format-এ পাঠায়, আর মাঝে একটা proxy (যেমন Envoy) সেটাকে আসল gRPC-তে বদলায়। আরেক উপায় হলো সামনে REST বা GraphQL রেখে ভেতরে gRPC, যেটা বেশি দেখা যায় (<LessonLink id="m03-l10-api-gateway" />)।
+
+Debugging-এও দাম আছে। REST-এ `curl` চালিয়ে উত্তর পড়া যায়। gRPC-তে message binary, তাই `grpcurl` বা Postman-এর মতো tool আর `.proto` লাগে। Log-এ message ছাপাতে হলে আগে decode করতে হয়।
+
+### 13. RPC-তে API বদলানো
+
+Order service আর payment service আলাদা দলের, আলাদা সময়ে deploy হয়। সাধারণত **server আগে** নতুন version-এ যায়, client পরে। তাই:
+
+- **নতুন server-কে পুরোনো client-এর request বুঝতে হবে।** একে বলে backward compatibility।
+- **পুরোনো client-কে নতুন server-এর উত্তর পড়তে পারতে হবে,** যাতে অচেনা field থাকলেও ভেঙে না পড়ে। একে বলে forward compatibility।
+
+RPC নিজে এটা দেয় না; দেয় encoding। Protobuf-এর নিয়ম:
+
+- নতুন field যোগ করো **নতুন number দিয়ে**। পুরোনো code অচেনা number দেখলে বাদ দিয়ে চলে।
+- কোনো field-এর **number বা type কখনো বদলাবে না**। Wire-এ শুধু number যায়; বদলালে পুরোনো client ভুল মানে পড়বে।
+- Field সরালে তার number আর নাম `reserved` করে রাখো, যাতে কেউ ভুল করে আবার ব্যবহার না করে।
+- নতুন field-কে ঐচ্ছিক ধরো, কারণ পুরোনো client সেটা পাঠাবে না।
+- সত্যিই ভাঙা বদল হলে নতুন method বা নতুন package (`shop.v2`), আর দুটো একসাথে চালাও যতদিন পুরোনো client আছে।
+
+এই নিয়মের ভেতরের কারণ আর অন্য format-এ কী হয়: <LessonLink id="m03-l05-schema-evolution" />। আর public API-তে version কীভাবে সামলায়: <LessonLink id="m03-l07-api-versioning" />।
+
+### 14. REST না gRPC
+
+| প্রশ্ন | REST | gRPC |
+|---|---|---|
+| কে ডাকে | Browser, mobile, বাইরের developer | নিজের service-রা |
+| চুক্তি | ঐচ্ছিক (OpenAPI) | বাধ্যতামূলক (.proto) |
+| Message | JSON, পড়া যায় | Protobuf, ছোট, পড়া যায় না |
+| Streaming | আলাদা প্রযুক্তি | চুক্তির অংশ |
+| Debug | curl, browser | grpcurl আর .proto |
+| HTTP cache আর CDN | এমনিতেই চলে | চলে না |
+
+অনেক কোম্পানি দুটোই রাখে: বাইরে REST বা GraphQL, ভেতরে gRPC।
+
+## নিজে চালিয়ে দেখো
+
+প্রথম lab-এ 10,000টা payment call। Request পথে হারানো, উত্তর হারানো, retry আর dedupe বদলে দেখো কী হয়।
+
+<RetryLab />
+
+দ্বিতীয় lab-এ gRPC-র long-lived connection আর load balancer।
+
+<GrpcBalanceLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: retry ছাড়া কতজন ভুল খবর পায়।** 10,000 call। 1% request পথে হারায়। যারা পৌঁছায় তাদের 2%-এর কাজ হয়, কিন্তু উত্তর হারায় বা deadline-এর পরে আসে।
+
+<Calc
+  title="Retry ছাড়া"
+  steps={[
+    { label: 'Request পথে হারাল', expression: '10,000 × 0.01', result: '100 (charge হয়নি, user দেখল ব্যর্থ)' },
+    { label: 'Server-এ পৌঁছাল', expression: '10,000 − 100', result: '9,900' },
+    { label: 'Charge হলো, কিন্তু উত্তর হারাল', expression: '9,900 × 0.02', result: '198 (user দেখল ব্যর্থ, টাকা কেটেছে)' },
+    { label: 'ঠিকঠাক', expression: '9,900 − 198', result: '9,702' },
+  ]}
+/>
+
+198 জন customer ভাববে payment হয়নি, আবার চেষ্টা করবে, আর দুবার টাকা কাটবে। বা support-এ ফোন করবে।
+
+**হিসাব 2: একবার retry, dedupe ছাড়া।** প্রথম চেষ্টায় ব্যর্থ 100 + 198 = 298টা আবার যায়।
+
+<Calc
+  title="একবার retry, request_id ছাড়া"
+  steps={[
+    { label: '100টা আগে পৌঁছায়নি: এবারও হারাল', expression: '100 × 0.01', result: '1' },
+    { label: 'বাকি 99টা পৌঁছাল, উত্তর এল', expression: '99 × 0.98', result: '≈ 97 নতুন ঠিকঠাক' },
+    { label: '198টা আগেই charge হয়েছিল: আবার পৌঁছাল', expression: '198 × 0.99', result: '≈ 196, আবার charge' },
+    { label: 'তার মধ্যে উত্তর এল', expression: '196 × 0.98', result: '≈ 192 user দেখল সফল, কিন্তু দুবার charge' },
+    { label: 'মোট ঠিক একবার', expression: '9,702 + 97', result: '9,799' },
+  ]}
+/>
+
+একই retry-তে request_id দিয়ে dedupe চালু থাকলে ওই 192টা আর duplicate না, ঠিকঠাক: 9,799 + 192 = 9,991 ঠিক একবার, 0 duplicate। দুবার retry আর dedupe হলে lab-এ সব 10,000 ঠিক একবার।
+
+**হিসাব 3: chatty loop বনাম batch।** অন্য data center-এ price service, প্রতি call-এ 5 ms।
+
+<Calc
+  title="Cart-এ 50টা item"
+  steps={[
+    { label: 'প্রতি item একটা call, একটার পর একটা', expression: '50 × 5 ms', result: '250 ms, শুধু অপেক্ষা' },
+    { label: 'একটা batch call', expression: '1 × 5 ms', result: '5 ms' },
+    { label: 'পার্থক্য', expression: '250 ÷ 5', result: '50 গুণ' },
+  ]}
+/>
+
+Code sample 3-এ মাপা সময় এর চেয়ে বেশি: Node.js-এ 784 ms বনাম 16 ms, Python-এ 322 ms বনাম 7 ms। কারণ Windows-এ 5 ms-এর timer প্রায় 15 ms ঘুমায় (Node.js-এ বেশি), আর প্রতি call-এ encoding-এর নিজের খরচ আছে। অনুপাত একই রকম বড়।
+
+**হিসাব 4: L4-এর পেছনে নতুন server।** 120টা client, প্রত্যেকের একটা connection, 2টা server থেকে 4টা।
+
+<Calc
+  title="কে কত কাজ পায়"
+  steps={[
+    { label: 'আগে: 2টা server', expression: '120 ÷ 2', result: '60টা connection করে, 50% আর 50%' },
+    { label: 'L4, কেউ আবার connect করেনি', expression: '60, 60, 0, 0', result: '50%, 50%, 0%, 0%' },
+    { label: 'অর্ধেক client আবার connect করল', expression: '60 ÷ 4', result: 'প্রতিটা server-এ 15টা নতুন' },
+    { label: 'তখন ভাগ', expression: '(30 + 15), (30 + 15), 15, 15', result: '37.5%, 37.5%, 12.5%, 12.5%' },
+    { label: 'L7: প্রতিটা call আলাদা ভাগ', expression: '100 ÷ 4', result: '25% করে, সাথে সাথে' },
+  ]}
+/>
+
+**হিসাব 5: byte।** উপরের product message।
+
+<Calc
+  title="একটা product, JSON বনাম protobuf"
+  steps={[
+    { label: 'JSON', expression: '{"id":42,"name":"Running shoe","price":2499}', result: '44 byte' },
+    { label: 'Protobuf: field 1 (id)', expression: 'tag 1 + মান 1', result: '2 byte' },
+    { label: 'Protobuf: field 2 (name)', expression: 'tag 1 + length 1 + লেখা 12', result: '14 byte' },
+    { label: 'Protobuf: field 3 (price)', expression: 'tag 1 + মান 2', result: '3 byte' },
+    { label: 'মোট আর পার্থক্য', expression: '2 + 14 + 3 = 19; (44 − 19) ÷ 44', result: '19 byte, ≈ 57% ছোট' },
+  ]}
+/>
+
+এই সংখ্যাগুলো ছোট message-এর। বড় message, gzip, বা অনেক লেখা থাকলে পার্থক্য কম-বেশি হয়।
+
+## কোডে কেমন দেখায়
+
+তিনটা sample-ই একই `shop.proto` ব্যবহার করে (উপরে পুরোটা আছে)। প্রতিটায় server আর client একই process-এ, যাতে একবারে চালানো যায়।
+
+<CodeSample
+  title="1. Unary call, error আর server streaming"
+  code={unaryCode}
+  input={unaryInput}
+  output={unaryOutput}
+  python={unaryPython}
+>
+
+- **চুক্তি load:** `loadSync('shop.proto', { keepCase: true })`। `keepCase` না দিলে Node.js-এ `order_id` হয়ে যায় `orderId`।
+- **Unary:** `GetProduct(42)` একটা object দেয়। দেখতে function call, কিন্তু callback বা Promise দিয়ে, কারণ network।
+- **Error:** `GetProduct(7)`-এ server `NOT_FOUND` (5) দেয়, সাথে একটা লেখা। HTTP 404-এর জায়গায় gRPC-র নিজের code।
+- **Server streaming:** `WatchStock` একটা call-এ তিনটা message দেয়, 100 ms পর পর, তারপর stream শেষ। Node.js-এ `for await` দিয়ে পড়া যায়।
+
+কোথায় লাগে: ভেতরের যেকোনো service-এর সাধারণ call, আর "কিছু বদলালে জানাও" ধরনের কাজ। আসল project-এ সাধারণত `protoc` দিয়ে আগে থেকে typed code বানানো হয়; এখানে load-এর সময় বানানো হয়েছে যাতে sample ছোট থাকে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Deadline, অজানা ফল আর request_id দিয়ে নিরাপদ retry"
+  code={deadlineCode}
+  input={deadlineInput}
+  output={deadlineOutput}
+  python={deadlinePython}
+>
+
+- Payment server আজ 150 ms নেয়; client-এর deadline 100 ms।
+- **Dedupe ছাড়া:** client `DEADLINE_EXCEEDED` পায় আর retry করে। কিন্তু প্রথম charge-টা server-এ শেষ হয়ে গিয়েছিল। ফল: `charges_so_far: 2`, একই order-এ দুবার টাকা।
+- **Dedupe সহ:** একই `request_id`। Server চেনে, নতুন charge না করে আগের ফল দেয়: `charges_so_far: 1`।
+- এখানে `Map` memory-তে আছে বলে ছোট। আসল system-এ এটা database বা Redis-এ থাকবে, আর একই id-র দুটো request একসাথে এলে কী হবে সেটাও সামলাতে হয়।
+
+কোথায় লাগে: যেকোনো call যা কিছু বদলায়: charge, stock কমানো, email পাঠানো।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Chatty loop বনাম একটা batch call"
+  code={batchCode}
+  input={batchInput}
+  output={batchOutput}
+  python={batchPython}
+>
+
+- Server প্রতি call-এ 5 ms অপেক্ষা করে, যেন অন্য data center।
+- **Loop:** 50টা `GetProduct`, একটার পর একটা।
+- **Batch:** একটা `GetPrices`, সব id একসাথে। মোট দাম একই (62,750), সময় অনেক কম।
+- আগে একটা call করে connection খুলে নেওয়া হয়েছে, যাতে handshake মাপে না ঢোকে।
+
+কোথায় লাগে: Cart, order history, যেকোনো তালিকা যেখানে প্রতিটা জিনিসের জন্য অন্য service-এর তথ্য লাগে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Service থেকে service-এ কথা বলার উপায়"
+  rows={[
+    {
+      option: 'REST + JSON',
+      benefits: 'সবাই চেনে; curl দিয়ে দেখা যায়; browser আর CDN-এর সাথে চলে; প্রতিটা ভাষায় HTTP client আছে।',
+      costs: 'চুক্তি ঐচ্ছিক, তাই ভুল field-এর নাম runtime-এ ধরা পড়ে; বড় message; streaming-এর জন্য আলাদা প্রযুক্তি।',
+      chooseWhen: 'Public API, browser client, বা ছোট দল যেখানে service কম।',
+    },
+    {
+      option: 'gRPC',
+      benefits: '.proto থেকে typed client; ছোট binary message; HTTP/2-এ এক connection-এ অনেক call; চার রকম streaming; deadline আর status code নিয়মে।',
+      costs: 'Browser সরাসরি পারে না; debug-এ tool লাগে; L7 বা client-side balancing লাগে; .proto ভাগ করে রাখার ব্যবস্থা লাগে।',
+      chooseWhen: 'ভেতরের অনেক service, অনেক call, কয়েকটা ভাষা, streaming দরকার।',
+    },
+    {
+      option: 'Message queue (পরে আসছে)',
+      benefits: 'Caller অপেক্ষা করে না; অন্য service বন্ধ থাকলেও message জমে থাকে।',
+      costs: 'উত্তর সাথে সাথে পাওয়া যায় না; আরেকটা system চালাতে হয়।',
+      chooseWhen: 'কাজটা পরে হলেও চলে, যেমন email বা report।',
+    },
+  ]}
+/>
+
+Queue নিয়ে পুরো module আছে (<LessonLink id="m07-l01-why-queue" />)। এখানে শুধু মনে রাখো: সব service-to-service কথা RPC হতে হবে না।
+
+## বাস্তবে কোথায় লাগে
+
+- **Google:** gRPC-র শুরু এখানে, ভেতরের service-এর জন্য বানানো আগের একটা system থেকে।
+- **Kubernetes আর cloud-native tool:** অনেক অংশ নিজেদের মধ্যে gRPC-তে কথা বলে, আর Envoy-র মতো proxy gRPC-কে সরাসরি বোঝে।
+- **বড় microservice system:** বাইরে REST বা GraphQL, ভেতরে gRPC খুব প্রচলিত ধাঁচ।
+- **Mobile app:** কিছু কোম্পানি mobile আর server-এর মধ্যেও gRPC ব্যবহার করে, কারণ message ছোট আর typed।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** না। একটা Node.js server আর একটা database-এ ভেতরের service-ই নেই। Module 11-এ যখন service আলাদা করবে (<LessonLink id="m11-l03-microservices" />), তখন gRPC বিবেচনা করো। তবে এই lesson-এর মূল শিক্ষা আজই লাগে: যেকোনো বাইরের API call (payment gateway, courier API, SMS) network call, তাই deadline, নিরাপদ retry আর অজানা ফল সেখানেও সত্যি।
+
+## সাধারণ ভুল
+
+1. **Remote call-কে local function ভাবা।** Loop-এ একটা একটা call, deadline নেই, error ধরা নেই।
+2. **Deadline না দেওয়া।** একটা ধীর service-এর জন্য caller-রা চিরকাল অপেক্ষা করে, আর পুরো chain আটকে যায়।
+3. **Timeout-কে "ব্যর্থ" ধরা।** কাজ হয়তো হয়েছে। Idempotent না করে retry মানে দুবার charge।
+4. **সব error-এ retry।** `INVALID_ARGUMENT` আবার পাঠালেও ভুল থাকবে; শুধু অস্থায়ী error-এ retry করো।
+5. **Field number বদলানো বা আবার ব্যবহার করা।** পুরোনো client নীরবে ভুল data পড়ে, কোনো error ছাড়া।
+6. **L4 load balancer-এর পেছনে gRPC রেখে ভাবা load ভাগ হচ্ছে।** নতুন server বসে থাকে।
+7. **বাইরের developer-এর জন্য শুধু gRPC API।** সবাইকে .proto আর tool শিখতে হয়; সেখানে REST রাখো।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'RPC অন্য machine-এর function-কে function call-এর মতো ডাকতে দেয়; stub argument-কে byte বানায়, পাঠায়, উত্তর আবার object বানায়।',
+    'Network call local call না: ব্যর্থতা হাতে নেই, timeout মানে ফল অজানা, retry-তে কাজ দুবার হতে পারে, সময় বেশি আর অস্থির, data কপি হয়, ভাষার type আলাদা।',
+    'নিরাপদ retry: প্রতিটা কাজের একটা request_id, প্রতি retry-তে একই id, server আগের ফল ফেরত দেয়। আর প্রতিটা call-এ deadline, যা পরের call-এ যায়।',
+    'gRPC: .proto চুক্তি থেকে বানানো code, Protocol Buffers-এ ছোট binary message (field number, নাম না), HTTP/2-এ এক connection-এ অনেক call, চার রকম call, নিজের status code আর metadata।',
+    'Method network-এর কথা ভেবে বানাও (batch); gRPC-র long-lived connection-এর জন্য L7 বা client-side balancing; browser-এর জন্য gRPC-Web বা সামনে REST।',
+    'Server আগে বদলায়: নতুন field নতুন number-এ, পুরোনো number কখনো বদলাবে না, সরালে reserved। ভেতরে gRPC, বাইরে REST।',
+  ]}
+/>
+
+## এরপর কী
+
+এই lesson-এ বারবার একটা কথা এসেছে: data-কে byte-এ বদলাতে হয়। JSON-এ product 44 byte, protobuf-এ 19। কিন্তু কেন? ওই 19টা byte-এর ভেতরে ঠিক কী আছে? JSON-এ বড় সংখ্যা আর binary data-র কী সমস্যা? আর protobuf ছাড়াও Avro, MessagePack কেন আছে?
+
+পরের lesson-এ data কীভাবে byte হয়, আর কোন format কখন: <LessonLink id="m03-l04-encoding-formats" />।

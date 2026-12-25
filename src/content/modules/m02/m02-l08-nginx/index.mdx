@@ -1,0 +1,521 @@
+import { LocationLab, NginxFlowDiagram } from './diagrams';
+import { limitsCode, limitsInput, limitsOutput, limitsPython, siteCode, siteInput, siteOutput, sitePython, streamCode, streamInput, streamOutput, streamPython } from './code';
+
+## আজকের সমস্যা
+
+<LessonLink id="m02-l07-forward-reverse-proxy" />-এ দেখলে reverse proxy কী কী করে: TLS, routing, static file, buffering, timeout। হাতে একটা খেলনা proxy-ও লিখলে।
+
+কিন্তু production-এ কেউ নিজের proxy লেখে না। তুমি একটা VPS নিলে, React build আর Node.js app তুললে। এখন সামনে বসাতে হবে Nginx, আর তোমার সামনে একটা খালি config file।
+
+- কোন লাইন লিখলে `/api/` Node.js-এ যাবে আর বাকি সব React-এর `index.html`?
+- Customer `/products/42` refresh করলে 404 আসছে কেন?
+- 3 MB-র ছবি upload-এ 413 কোথা থেকে এল, যখন app-এর log-এ কিছুই নেই?
+- AI-এর উত্তর stream করছ, কিন্তু customer সব একসাথে শেষে পাচ্ছে কেন?
+
+প্রশ্ন: **একটা Node.js বা FastAPI app-এর সামনে Nginx-কে কীভাবে ঠিকভাবে সাজাবে, আর ভুল হলে কোথায় দেখবে?**
+
+## এক লাইনে উত্তর
+
+Nginx একটা দ্রুত reverse proxy আর web server। কয়েকটা worker process, প্রতিটা হাজারো connection একসাথে সামলায়। Config-এ `server` block ঠিক করে কোন domain, আর `location` block ঠিক করে কোন path-এর সাথে কী হবে: disk থেকে file দেওয়া, নাকি `proxy_pass` দিয়ে app-এ পাঠানো। বাকি সব (TLS, gzip, cache header, rate limit, timeout) এই block-গুলোর ভেতরে এক-এক লাইনের নির্দেশ।
+
+## সহজ উদাহরণ
+
+একটা বড় অফিসের reception। দরজায় লেখা: কোন floor-এ কোন বিভাগ।
+
+- **server block:** কোন কোম্পানির reception (একই বিল্ডিং-এ কয়েকটা কোম্পানি, অর্থাৎ এক IP-তে কয়েকটা domain)।
+- **location block:** "হিসাব বিভাগ: 3 তলা", "ছাপানো কাগজ: reception থেকেই নিন"।
+- **worker:** কয়েকজন receptionist, প্রত্যেকে একসাথে অনেক মানুষকে সামলায়: কারো কাগজ আসার অপেক্ষায় না বসে পরের জনকে দেখে।
+
+উদাহরণ কোথায় মেলে না: আসল reception-এ নিয়মের ক্রম মানুষ বুদ্ধি দিয়ে বোঝে। Nginx একটা নির্দিষ্ট, কড়া নিয়মে location বাছে, আর সেই নিয়ম না জানলে request ভুল জায়গায় যায়। এই lesson-এর বড় অংশ সেই নিয়ম।
+
+## ধাপে ধাপে
+
+### 1. Nginx কেন এত connection সামলায়
+
+<Term name="Nginx">একটা দ্রুত, হালকা web server আর reverse proxy, যা অল্প memory-তে হাজারো connection একসাথে সামলায়।</Term>
+
+চালু হলে একটা **master process** config পড়ে, port খোলে, তারপর কয়েকটা worker চালায়। `worker_processes auto;` মানে প্রতি CPU core-এ একটা।
+
+<Term name="Worker Process">Nginx-এর যে process-গুলো আসল request সামলায়; প্রতিটা একটা event loop দিয়ে অনেক connection একসাথে দেখে।</Term>
+
+পুরোনো নকশায় প্রতি connection-এ একটা thread বা process। 10,000 ধীর mobile customer মানে 10,000 thread, প্রতিটার নিজের memory। Nginx-এর worker কারো জন্য অপেক্ষা করে না: OS-কে জিজ্ঞেস করে "কোন connection-এ data এসেছে?", সেগুলোর কাজ করে, আবার জিজ্ঞেস করে। অপেক্ষায় থাকা connection-এর খরচ খুব কম।
+
+Node.js-ও একই ধারণায় চলে (event loop)। পার্থক্য: Nginx-এর কাজ ছোট আর নির্দিষ্ট (byte পার করা, file পাঠানো), তাই একটা worker-ই অনেক দূর যায়।
+
+### 2. Config-এর গঠন
+
+```nginx
+worker_processes auto;                 # main context
+events { worker_connections 1024; }    # প্রতি worker-এ কত connection
+
+http {                                 # সব HTTP-র নিয়ম
+    server {                           # একটা site
+        listen 80;
+        server_name shop.example.com;
+
+        location /api/ {               # একটা path-এর নিয়ম
+            proxy_pass http://127.0.0.1:3000;
+        }
+    }
+}
+```
+
+- প্রতিটা নির্দেশ (directive) `;` দিয়ে শেষ। Block `{ }`।
+- বাইরের block-এর নির্দেশ ভেতরে আসে (inherit), যদি না ভেতরে আবার লেখা হয়।
+- Ubuntu-তে সাধারণত `/etc/nginx/nginx.conf` মূল file, আর তোমার site থাকে `/etc/nginx/conf.d/shop.conf`-এ, `include` দিয়ে জোড়া।
+
+**কোন server block?** Nginx প্রথমে দেখে request কোন `listen` port-এ এল, তারপর `Host` header (HTTPS-এ SNI) মিলিয়ে `server_name` বাছে। কোনোটা না মিললে সেই port-এর `default_server`, না থাকলে প্রথমটা। তাই অচেনা domain বা সরাসরি IP দিয়ে এলে কী দেখাবে, সেটা ইচ্ছা করে ঠিক করে রাখো।
+
+### 3. কোন location জিতবে
+
+<Term name="Location Block">Nginx config-এর একটা অংশ, যা ঠিক করে কোন URI-র request-এর সাথে কী করা হবে।</Term>
+
+পাঁচ রকম লেখা যায়:
+
+| লেখা | মানে |
+|---|---|
+| `location = /health` | হুবহু এই path |
+| `location /api/` | এই দিয়ে শুরু (prefix) |
+| `location ^~ /assets/` | prefix, আর মিললে regex দেখা বন্ধ |
+| `location ~ \.php$` | regex, ছোট-বড় অক্ষর আলাদা |
+| `location ~* \.(png\|jpg)$` | regex, ছোট-বড় অক্ষর এক |
+
+বাছাইয়ের নিয়ম, ক্রমে:
+
+1. কোনো `=` হুবহু মিললে সেটাই। শেষ।
+2. না হলে সবচেয়ে **লম্বা** মেলা prefix খুঁজে **মনে রাখো**।
+3. সেই prefix-এ `^~` থাকলে সেটাই। শেষ।
+4. না হলে regex-গুলো **file-এর ক্রমে** দেখো। প্রথম যেটা মেলে, সেটাই।
+5. কোনো regex না মিললে মনে রাখা prefix।
+
+ফাঁদ: ধাপ 4। `/api/v2/logo.png`-এর জন্য `/api/v2/` লম্বা prefix, কিন্তু ছবির regex মিললে regex জেতে। Request app-এ না গিয়ে disk-এ ছবি খোঁজে। নিচের lab-এ নিজে দেখবে; নিয়মগুলো আসল Nginx 1.30 চালিয়ে মেলানো।
+
+Query string (`?page=2`) location বাছাইয়ে গোনা হয় না।
+
+### 4. proxy_pass আর শেষের slash
+
+```nginx
+location /api/    { proxy_pass http://shop_app;  }   # app পায়: /api/products
+location /api/v2/ { proxy_pass http://shop_v2/;  }   # app পায়: /products
+```
+
+নিয়ম: `proxy_pass`-এ host:port-এর পরে **কিছু না থাকলে** app পুরো আসল URI পায়। **কিছু থাকলে** (একটা `/` হলেও), মেলা location prefix সেটা দিয়ে বদলে যায়। একটা slash-এর জন্য app-এ 404 আসা খুব সাধারণ ভুল।
+
+পাশাপাশি যা প্রায় সবসময় লাগে:
+
+```nginx
+upstream shop_app {
+    server 127.0.0.1:3000;
+    server 127.0.0.1:3001;             # দ্বিতীয় process, পালা করে request পায়
+    keepalive 16;                      # app-এর সাথে connection বারবার ব্যবহার
+}
+
+location /api/ {
+    proxy_pass http://shop_app;
+    proxy_http_version 1.1;            # default 1.0-তে keepalive চলে না
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;       # না দিলে app পায় "shop_app"
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+`$proxy_add_x_forwarded_for` আগের lesson-এর নিয়মটাই করে: আগের header থাকলে তার শেষে client-এর IP যোগ করে।
+
+`upstream`-এর একটা process connect-এ ব্যর্থ হলে Nginx GET-এর মতো নিরাপদ request অন্যটায় আবার পাঠায়। POST নিজে থেকে আবার পাঠায় না, কারণ দুবার order হতে পারে। ব্যর্থ server কিছুক্ষণ বাদ থাকে। কাকে কোন request দেবে, তার অন্য নিয়ম <LessonLink id="m04-l03-lb-algorithms" />-এ।
+
+### 5. Static file, try_files, gzip আর cache
+
+React build (`npm run build`) দেয় একটা `index.html` আর `assets/` folder-এ নামের মধ্যে hash লাগানো file: `app.3f9a1c.js`। Code বদলালে নাম বদলায়।
+
+- **`root /var/www/shop/dist;`**: URI-কে এই folder-এর সাথে জুড়ে file খোঁজে। `/assets/app.3f9a1c.js` → `/var/www/shop/dist/assets/app.3f9a1c.js`।
+- **`try_files $uri $uri/ /index.html;`**: এই file আছে? এই নামের folder আছে? না হলে `index.html`। `/products/42` disk-এ নেই, ওটা React Router-এর route; `index.html` গেলে React বাকিটা বোঝে।
+- **`/assets/`-এ `try_files $uri =404;`**: হারানো JS file-এর বদলে HTML পাঠালে browser অদ্ভুত error দেয়। এখানে সোজা 404।
+- **Cache:** hash করা file কখনো বদলায় না, তাই `Cache-Control: public, max-age=31536000, immutable`। Browser এক বছর আর জিজ্ঞেসও করবে না। `index.html`-এ লম্বা cache দিও না, নইলে নতুন deploy কেউ দেখবে না। বিস্তারিত <LessonLink id="m06-l02-browser-cdn-cache" />-এ।
+
+<Term name="Compression">পাঠানোর আগে data-কে ছোট করা (যেমন gzip বা brotli), যাতে কম byte যায়; ওপাশে আবার খোলা হয়।</Term> Nginx-এ `gzip on;` দিলেও default-এ শুধু `text/html` চাপে। JS, CSS, JSON-এর জন্য `gzip_types` লিখতে হয়। ছবি (JPEG, PNG, WebP) আগে থেকেই চাপা, আবার gzip করলে লাভ নেই, CPU নষ্ট।
+
+### 6. TLS, HTTP/2 আর HTTPS-এ পাঠানো
+
+```nginx
+server {
+    listen 80;
+    server_name shop.example.com;
+    location /.well-known/acme-challenge/ { root /var/www/certbot; }
+    location / { return 301 https://shop.example.com$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name shop.example.com;
+    ssl_certificate     /etc/letsencrypt/live/shop.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/shop.example.com/privkey.pem;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+}
+```
+
+- Port 80 শুধু HTTPS-এ পাঠায়, আর certbot-এর domain প্রমাণের file দেয় (<LessonLink id="m02-l06-tls-https" section="6. Certificate কোথা থেকে আসে: ACME আর automation" />)।
+- `fullchain.pem`: leaf আর intermediate একসাথে। শুধু `cert.pem` দিলে Node.js বা mobile app ভাঙে।
+- `http2 on;`: ALPN দিয়ে browser-এর সাথে HTTP/2। HTTP/3-এর জন্য নতুন version-এ `listen 443 quic;`, আলাদা করে চালু করতে হয় (<LessonLink id="m02-l05-http2-http3" />)।
+- `always`: error response-এও (404, 500) header যায়।
+
+**`add_header`-এর ফাঁদ:** কোনো location-এ নিজের একটা `add_header` থাকলে ওপরের server block-এর সব `add_header` সেই location-এ আর আসে না। `/assets/`-এ Cache-Control যোগ করলে সেখান থেকে HSTS হারিয়ে যায়। আসল Nginx-এ চালিয়ে দেখা হয়েছে। দরকারি header সেই location-এ আবার লেখো।
+
+Certificate বানাতে আর renew করতে: `sudo certbot --nginx -d shop.example.com`। Certbot config-এ লাইন যোগ করে আর একটা timer বসায়।
+
+### 7. সীমা আর timeout
+
+<Term name="Rate Limiting">একজন client নির্দিষ্ট সময়ে কতগুলো request পাঠাতে পারবে তার সীমা; সীমা পেরোলে request ফিরিয়ে দেওয়া হয়।</Term>
+
+```nginx
+limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;    # http block-এ
+
+location /api/ {
+    limit_req zone=api burst=20 nodelay;
+    limit_req_status 429;
+}
+```
+
+- **zone:** প্রতিটা IP-র হিসাব রাখার memory। নামটা নিজের দেওয়া।
+- **rate:** গড়ে প্রতি সেকেন্ডে কতগুলো।
+- **burst + nodelay:** হঠাৎ একসাথে এতগুলো বাড়তি সাথে সাথে চলবে; তার বেশি হলে ফেরত।
+- **limit_req_status 429:** default 503, যা দেখে মনে হয় server নষ্ট। 429 মানে "তুমি বেশি পাঠাচ্ছ"।
+
+সীমা: হিসাব প্রতিটা Nginx server-এ আলাদা। দুটো Nginx থাকলে একজন দ্বিগুণ পায়। আর সামনে CDN থাকলে `$binary_remote_addr` হয় CDN-এর IP; তখন `real_ip` module দিয়ে আসল IP বের করতে হয়। Rate limiting-এর algorithm আর distributed রূপ <LessonLink id="m09-l01-rate-limiting-basics" />-এ।
+
+অন্য সীমা:
+
+| নির্দেশ | Default | কী করে |
+|---|---|---|
+| `client_max_body_size` | 1m | বড় body-তে 413; app পর্যন্ত যায় না |
+| `proxy_connect_timeout` | 60s | App-এর সাথে connect হতে কতক্ষণ অপেক্ষা |
+| `proxy_read_timeout` | 60s | App-এর দুটো data-র মাঝে কতক্ষণ চুপ থাকতে পারে; পেরোলে 504 |
+| `proxy_buffering` | on | App-এর উত্তর জমিয়ে customer-কে পাঠানো |
+
+`proxy_read_timeout` পুরো response-এর সময় না, দুটো read-এর মাঝের ফাঁক। Stream বা WebSocket-এ নিয়মিত data এলে সংযোগ টেকে।
+
+### 8. Streaming আর WebSocket
+
+**Streaming (SSE, AI-এর টোকেন):** আমাদের মাপে buffering একা stream আটকায়নি, কিন্তু `gzip` চালু থাকলে Nginx পুরো stream জমিয়ে শেষে একসাথে পাঠাল (নিচে code 3)। নিরাপদ নিয়ম: streaming location-এ `proxy_buffering off;`। App নিজেও `X-Accel-Buffering: no` header পাঠিয়ে একটা response-এর buffering বন্ধ করতে পারে।
+
+**WebSocket:** connection HTTP হিসেবে শুরু হয়, তারপর "upgrade" হয়ে দুই দিকের চ্যানেল হয়। Nginx-কে সেই header দুটো পার করতে বলতে হয়:
+
+```nginx
+location /ws/ {
+    proxy_pass http://shop_app;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 1h;             # চুপচাপ connection 60s-এ কাটবে না
+}
+```
+
+WebSocket নিজে <LessonLink id="m08-l03-websocket" />-এ।
+
+### 9. চালানো, reload আর log
+
+```bash
+sudo nginx -t                    # config-এ ভুল আছে কি না
+sudo systemctl reload nginx      # বা: sudo nginx -s reload
+```
+
+<Term name="Graceful Reload">চলতি connection না কেটে নতুন config চালু করা: নতুন worker নতুন request নেয়, পুরোনোরা হাতের কাজ শেষ করে বন্ধ হয়।</Term> Config-এ ভুল থাকলে reload ব্যর্থ হয় আর পুরোনো config চলতে থাকে। `restart` না, `reload`: restart সব connection কাটে, আর ভুল config-এ Nginx আর চালুই হয় না।
+
+দুটো log:
+
+- **access log** (`/var/log/nginx/access.log`): প্রতিটা request-এর এক লাইন। Format-এ `$request_time` আর `$upstream_response_time` যোগ করো: মোট কত সময়, তার মধ্যে app কত নিল।
+- **error log** (`/var/log/nginx/error.log`): 502 আর 504-এর আসল কারণ। আমাদের পরীক্ষার দুটো লাইন (Windows-এ চালানো, তাই error নম্বর Windows-এর; Linux-এ `111: Connection refused`, `110: Connection timed out`):
+
+```text
+connect() failed (10061: ... actively refused it) while connecting to upstream      → 502
+upstream timed out (10060: ...) while reading response header from upstream         → 504
+```
+
+## নিজে চালিয়ে দেখো
+
+একটা request Nginx-এর ভেতর দিয়ে কোথায় কোথায় যায়, আর একটা app crash বা config reload হলে কী হয়।
+
+<NginxFlowDiagram />
+
+এবার location-এর নিয়ম নিজে পরীক্ষা করো। `/api/v2/logo.png` আর `^~` বন্ধ করা `/assets/logo.png` বিশেষ করে দেখো।
+
+<LocationLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: gzip কতটা বাঁচায়।** নিচের code 1-এ মাপা: আমাদের JS file 33,670 byte, gzip-এ 4,171 byte। (এই file-এ একই ধরনের লাইন বারবার, তাই খুব ভালো চাপে; আসল bundle-এ হার কম, তবু বড়।) Customer-এর network 1 Mbps।
+
+<Calc
+  title="একটা JS file, gzip ছাড়া আর সহ"
+  steps={[
+    { label: 'কতটা ছোট হলো', expression: '1 − 4,171 ÷ 33,670', result: '≈ 88%' },
+    { label: 'gzip ছাড়া download', expression: '33,670 × 8 ÷ 1,000,000', result: '≈ 0.27 সেকেন্ড' },
+    { label: 'gzip সহ download', expression: '4,171 × 8 ÷ 1,000,000', result: '≈ 0.03 সেকেন্ড' },
+    { label: 'দিনে 50,000 নতুন visitor, gzip ছাড়া', expression: '50,000 × 33,670', result: '≈ 1.68 GB' },
+    { label: 'দিনে 50,000 নতুন visitor, gzip সহ', expression: '50,000 × 4,171', result: '≈ 0.21 GB' },
+  ]}
+/>
+
+আর `immutable` cache-এর জন্য ফিরে আসা visitor file-টা আবার download-ই করে না।
+
+**হিসাব 2: rate limit-এর সংখ্যা।** নিচের code 2-এর config: `rate=5r/s`, `burst=5 nodelay`, একই IP থেকে একসাথে 15টা request।
+
+<Calc
+  title="কতগুলো চলবে, কখন আবার ভরবে"
+  steps={[
+    { label: 'সাথে সাথে চলবে: এখনকারটা + burst', expression: '1 + 5', result: '6টা 200' },
+    { label: 'বাকিগুলো ফেরত', expression: '15 − 6', result: '9টা 429' },
+    { label: 'একটা জায়গা খালি হয় প্রতি', expression: '1,000 ms ÷ 5', result: '200 ms' },
+    { label: 'পুরো burst আবার ভরতে', expression: '5 × 200 ms', result: '1,000 ms' },
+    { label: 'টানা চললে মিনিটে সর্বোচ্চ', expression: '5 × 60', result: '300 request' },
+  ]}
+/>
+
+আসল Nginx-এ চালিয়ে ঠিক 6 আর 9 এসেছে। Zone-এর memory: Nginx-এর docs অনুযায়ী 64-bit server-এ প্রতিটা IP-র হিসাব 128 byte, 1 MB-তে প্রায় 8,000টা। তাই `10m`-এ প্রায় 10 × 8,000 = 80,000টা IP। জায়গা ভরলে সবচেয়ে পুরোনো হিসাব মুছে যায়।
+
+**হিসাব 3: একটা Nginx কতজনকে একসাথে proxy করতে পারে।** 4 core-এর server, `worker_processes auto`, `worker_connections 1024`।
+
+<Calc
+  title="একসাথে কতজন client"
+  steps={[
+    { label: 'মোট connection', expression: '4 worker × 1,024', result: '4,096' },
+    { label: 'প্রতিটা proxied client-এ লাগে (client + app)', expression: '2', result: '2টা connection' },
+    { label: 'একসাথে client', expression: '4,096 ÷ 2', result: '2,048' },
+    { label: 'worker_connections 8,192 করলে', expression: '4 × 8,192 ÷ 2', result: '16,384' },
+  ]}
+/>
+
+শেষেরটার জন্য OS-এর খোলা file-এর সীমাও বাড়াতে হয় (`worker_rlimit_nofile`)। লক্ষ করো, সীমাটা এখানে config-এর সংখ্যা, CPU না: Nginx-এর কাছে অপেক্ষায় থাকা connection প্রায় বিনা খরচের।
+
+## কোডে কেমন দেখায়
+
+নিচের তিনটা পরীক্ষা আসল Nginx 1.30 চালিয়ে করা। প্রতিটার config দুই app-এর জন্যই এক; শুধু পেছনের app Node.js বা FastAPI।
+
+**Config 1: React build + API** (`site.conf`)
+
+```nginx
+http {
+    include mime.types;
+
+    upstream shop_app {
+        server 127.0.0.1:3000;
+        keepalive 16;                      # reuse connections to the app
+    }
+
+    server {
+        listen 8080;
+        server_name shop.local;
+        root html/dist;                    # the React build
+
+        gzip on;
+        gzip_types text/css application/javascript application/json;
+        gzip_min_length 1024;
+
+        # Hashed files never change: cache them for a year.
+        location /assets/ {
+            try_files $uri =404;
+            add_header Cache-Control "public, max-age=31536000, immutable";
+        }
+
+        # The API goes to Node.js / FastAPI.
+        location /api/ {
+            proxy_pass http://shop_app;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Everything else is a React Router page: send index.html.
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+    }
+}
+```
+
+<CodeSample
+  title="1. Static, React route, gzip, cache আর API"
+  code={siteCode}
+  input={siteInput}
+  output={siteOutput}
+  python={sitePython}
+>
+
+App শুধু `/api/products` জানে। বাকি সব Nginx নিজে দিল:
+
+- `/` আর `/products/42`: দুটোতেই একই 154 byte-এর `index.html`। দ্বিতীয়টা `try_files`-এর fallback।
+- `/assets/app.3f9a1c.js`: gzip না চাইলে 33,670 byte; `Accept-Encoding: gzip` পাঠালে 4,171 byte আর `Content-Encoding: gzip`। দুইবারই এক বছরের `Cache-Control`।
+- `/assets/old.js`: 404, HTML না। `/assets/`-এর আলাদা `try_files`-এর জন্য।
+- `/api/products`: app পেল `Host: shop.local` (কারণ `proxy_set_header Host $host`), আর `X-Forwarded-For`, `X-Forwarded-Proto`।
+
+কোথায় লাগে: তোমার প্রথম VPS deploy-এর config প্রায় এটাই, সাথে section 6-এর TLS অংশ।
+
+</CodeSample>
+
+**Config 2: সীমা আর timeout** (`limits.conf`)
+
+```nginx
+http {
+    # 10 MB of memory for client IPs, 5 requests per second each.
+    limit_req_zone $binary_remote_addr zone=api:10m rate=5r/s;
+
+    server {
+        listen 8081;
+        client_max_body_size 1m;           # bigger bodies get 413
+
+        location /api/ {
+            limit_req zone=api burst=5 nodelay;
+            limit_req_status 429;          # default would be 503
+
+            proxy_connect_timeout 5s;
+            proxy_read_timeout 1s;         # default is 60s
+            proxy_pass http://127.0.0.1:3000;
+        }
+    }
+}
+```
+
+<CodeSample
+  title="2. 429, 413, 504, 502: সব Nginx থেকে"
+  code={limitsCode}
+  input={limitsInput}
+  output={limitsOutput}
+  python={limitsPython}
+>
+
+চারটা পরীক্ষা, চারটা status, কোনোটাই app লেখেনি:
+
+1. **15টা একসাথে:** 6টা চলল, 9টা 429। উপরের হিসাব 2-এর সাথে মিলে গেল।
+2. **2 MB upload:** 413। App-এর route-টা কখনো চলেনি।
+3. **3 সেকেন্ডের report:** Nginx 1 সেকেন্ড অপেক্ষা করে 504 দিল।
+4. **App বন্ধ:** 502।
+
+একটা মজার ঘটনা: প্রথমে `proxy_connect_timeout 2s` ছিল, আর app বন্ধ অবস্থায় এসেছিল 504, 502 না। কারণ Windows বন্ধ port-এ connect-এর উত্তর দিতে প্রায় 2 সেকেন্ড নেয়; তার আগেই connect-এর সময় শেষ। Linux-এ refused সাথে সাথে আসে। মানে: একই ঘটনা timeout-এর সংখ্যার ওপর নির্ভর করে 502 বা 504 দেখাতে পারে। Error log-এর লাইনটাই নিশ্চিত উত্তর।
+
+কোথায় লাগে: upload-এর route-এ `client_max_body_size` বাড়াও; report-এর মতো ধীর route-এ আলাদা location দিয়ে বড় `proxy_read_timeout` দাও; বাকি সবখানে ছোট রাখো।
+
+</CodeSample>
+
+**Config 3: streaming** (`stream.conf`)
+
+```nginx
+http {
+    gzip on;
+    gzip_types text/css application/javascript application/json text/event-stream;
+
+    server {
+        listen 8082;
+
+        location /plain/ {
+            proxy_pass http://127.0.0.1:3000/;   # proxy_buffering on (default) + gzip
+        }
+
+        location /stream/ {
+            proxy_pass http://127.0.0.1:3000/;
+            proxy_buffering off;                 # pass each chunk on as soon as it arrives
+        }
+    }
+}
+```
+
+<CodeSample
+  title="3. Stream আটকে যাওয়া আর ছাড়ানো"
+  code={streamCode}
+  input={streamInput}
+  output={streamOutput}
+  python={streamPython}
+>
+
+App প্রতি 300 ms-এ একটা event পাঠায়, মোট 5টা, যেমন AI-এর উত্তর বা order-এর অবস্থা।
+
+- **/plain/:** gzip চালু, buffering default। পাঁচটা event একসাথে এল, একদম শেষে। Customer 1.6 সেকেন্ড খালি পর্দা দেখল।
+- **/stream/:** শুধু `proxy_buffering off`। প্রতিটা event আসার সাথে সাথে, 300 ms পরপর।
+
+আলাদা করে মেপে দেখা গেছে: gzip বন্ধ রাখলে buffering চালু থাকলেও stream ঠিক আসে, আর buffering বন্ধ রাখলে gzip চালু থাকলেও। আটকায় দুটো একসাথে থাকলে। তবু streaming location-এ `proxy_buffering off` দেওয়াই নিরাপদ, কারণ ভবিষ্যতে কেউ gzip-এর তালিকায় নতুন type যোগ করলে stream চুপচাপ ভেঙে যাবে।
+
+কোথায় লাগে: order tracking-এর SSE, AI chat-এর token stream, live log। M16-এ AI-এর streaming-এ এটা আবার আসবে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Node.js app-এর সামনে কোন proxy"
+  rows={[
+    {
+      option: 'Nginx',
+      benefits: 'খুব দ্রুত আর হালকা; প্রায় সব কিছুর setting আছে; বিশাল community, যেকোনো সমস্যার উত্তর পাওয়া যায়।',
+      costs: 'Config-এর নিয়ম (location-এর ক্রম, add_header, slash) অনেক ফাঁদ রাখে; certificate-এর জন্য আলাদা certbot।',
+      chooseWhen: 'VPS-এ বেশিরভাগ app-এর default; যখন সূক্ষ্ম নিয়ন্ত্রণ লাগে।',
+    },
+    {
+      option: 'Caddy',
+      benefits: 'নিজে থেকে HTTPS (certificate আনা আর renew); config অনেক ছোট আর পরিষ্কার।',
+      costs: 'Nginx-এর চেয়ে কম প্রচলিত; কিছু বিশেষ setting কম।',
+      chooseWhen: 'ছোট team, কয়েকটা site, দ্রুত নিরাপদ setup চাই।',
+    },
+    {
+      option: 'Cloud load balancer (যেমন AWS ALB)',
+      benefits: 'Managed, একাধিক machine-এ চলে, certificate নিজে; চালানোর কাজ নেই।',
+      costs: 'প্রতি ঘণ্টা আর traffic-এ খরচ; static file দেয় না (CDN বা storage লাগে); setting-এ সীমা।',
+      chooseWhen: 'Cloud-এ অনেক server, auto scaling; অনেক সময় এর পেছনে তবু Nginx থাকে।',
+    },
+    {
+      option: 'কিছু না, Node.js সরাসরি',
+      benefits: 'সবচেয়ে কম অংশ।',
+      costs: 'TLS, static, gzip, buffering, rate limit সব app-এ; ধীর client সরাসরি app-এ; একটার বেশি process রাখা কঠিন।',
+      chooseWhen: 'শুধু local development।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **VPS-এ deploy (DigitalOcean, Linode, বা দেশের কোনো hosting):** Nginx + certbot + PM2 বা systemd-এ দুটো Node.js process। ছোট আর মাঝারি project-এর সবচেয়ে প্রচলিত রূপ।
+- **Docker:** app-এর container-এর সামনে একটা Nginx container, অথবা React build Nginx image-এর ভেতরে কপি করে static serve।
+- **Kubernetes:** Ingress-NGINX বা অন্য ingress controller ভেতরে Nginx-এর মতো proxy চালায়; config লেখা হয় YAML-এ।
+- **Cloud load balancer-এর পেছনে:** LB TLS করে, Nginx static file আর path routing করে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** VPS-এ থাকলে হ্যাঁ, আজই; উপরের config 1 আর section 6-এর TLS অংশ মিলিয়ে নিলেই শুরু। Vercel বা Render-এর মতো platform-এ থাকলে লাগবে না, সেখানে এই কাজ platform করে। তবু location, timeout, 413 আর 504-এর ধারণা কাজে লাগবে, কারণ সব proxy-র একই সমস্যা।
+
+## সাধারণ ভুল
+
+1. **`proxy_pass`-এর শেষের slash না বুঝে লেখা।** App ভুল path পায়, 404।
+2. **Regex location prefix-এর request চুরি করছে, খেয়াল না করা।** দরকার হলে `^~`।
+3. **SPA-তে `try_files` না দেওয়া, অথবা `/assets/`-এও index.html fallback রাখা।** প্রথমটায় refresh-এ 404, দ্বিতীয়টায় হারানো JS-এর বদলে HTML।
+4. **`proxy_set_header Host $host` ভুলে যাওয়া।** App পায় upstream-এর নাম; redirect আর link ভুল হয়।
+5. **Location-এ `add_header` দিয়ে HSTS বা security header হারিয়ে ফেলা।**
+6. **`index.html`-এ লম্বা cache।** নতুন deploy customer দেখে না।
+7. **`restart` দিয়ে config বদলানো, `nginx -t` ছাড়া।** ভুল config-এ পুরো site বন্ধ।
+8. **Upload route-এ `client_max_body_size` না বাড়ানো, বা সবখানে বড় করে দেওয়া।**
+9. **Streaming route-এ `proxy_buffering` চালু রাখা।**
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Nginx: একটা master, প্রতি core-এ একটা worker, প্রতিটা worker event loop দিয়ে হাজারো connection সামলায়। একটা proxied client দুটো connection নেয়।',
+    'server block বাছে port আর Host বা SNI দিয়ে; location বাছে: = হুবহু → সবচেয়ে লম্বা prefix মনে রাখো → ^~ হলে শেষ → regex file-এর ক্রমে → না মিললে prefix।',
+    'proxy_pass-এ host-এর পরে কিছু থাকলে মেলা prefix বদলে যায়। সাথে HTTP/1.1, Connection "", Host আর X-Forwarded-* header।',
+    'React build: hash করা asset-এ এক বছরের immutable cache আর try_files =404; বাকি সব try_files দিয়ে index.html। gzip_types নিজে লিখতে হয়।',
+    'Default-গুলো জানো: body 1m (413), timeout 60s (504), rate limit-এর status 503 (429 করো)। Location-এ add_header দিলে ওপরেরগুলো হারায়।',
+    'nginx -t তারপর reload। 502 আর 504-এর আসল কারণ error log-এ। Streaming-এ proxy_buffering off, WebSocket-এ Upgrade header।',
+  ]}
+/>
+
+## এরপর কী
+
+Nginx এখন তোমার একটা server-এর সামনে বসে static file দিচ্ছে, gzip করছে, এক বছরের cache বলছে। কিন্তু সেই server আছে একটা জায়গায়, ধরো Singapore-এ।
+
+Dhaka-র customer-এর জন্য প্রতিটা নতুন connection মানে কয়েকটা লম্বা round trip। আর London বা New York-এর customer-এর জন্য আরও লম্বা। File যত ছোটই করো, আলোর গতি কমানো যায় না। তাহলে উপায় কী: file-গুলোকে customer-এর কাছাকাছি নিয়ে যাওয়া? সারা পৃথিবীতে ছড়ানো হাজারো server, যারা তোমার static file রাখে আর সবচেয়ে কাছেরটা থেকে দেয়? পরের lesson: <LessonLink id="m02-l09-cdn" />।

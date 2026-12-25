@@ -1,0 +1,312 @@
+import { ChangeCheckerLab, SunsetLab, VersionRouteLab } from './diagrams';
+import { pinnedCode, pinnedInput, pinnedOutput, pinnedPython, routesCode, routesInput, routesOutput, routesPython, sunsetCode, sunsetInput, sunsetOutput, sunsetPython } from './code';
+
+## আজকের সমস্যা
+
+Schema evolution lesson-এ দেখেছ বেশিরভাগ বদল compatible রাখা যায়, আর দুই দিকে ভাঙা বদল expand আর contract দিয়ে ধাপে ধাপে করা যায় (<LessonLink id="m03-l05-schema-evolution" section="6. দুই দিকে ভাঙা বদল: expand আর contract" />)।
+
+কিন্তু দোকানের API এখন তিনজন ব্যবহার করে:
+
+- নিজের website: server-এর সাথে একসাথে deploy হয়।
+- Mobile app: Play Store-এ নতুন version দিলেও অনেকে মাসের পর মাস পুরোনোটা চালায়।
+- দুটো partner (একটা courier, একটা price comparison site): তাদের নিজের code, নিজের সময়। তুমি তাদের বলতে পারো, বাধ্য করতে পারো না।
+
+এখন product-এর `price` একটা সংখ্যা থেকে object হবে (`{ amount, currency }`), কারণ দোকান ডলারেও বিক্রি করবে। এটা type বদল; expand আর contract দিয়ে নতুন নামে field আনা যায়, কিন্তু partner-রা বলছে তারা "price" নামটাই রাখতে চায়, শুধু নতুন আকারে।
+
+প্রশ্ন: **যাদের বদলাতে পারো না, তাদের না ভেঙে কীভাবে API-র ভাঙা বদল করবে, আর পুরোনোটা কতদিন, কীভাবে চালু রাখবে?**
+
+## এক লাইনে উত্তর
+
+<Term name="API Versioning">একই API-র একাধিক আকার পাশাপাশি চালু রাখা, যাতে প্রতিটা client নিজের জানা আকার পায় আর নিজের সময়ে নতুনটায় যায়।</Term>: client কোনো ভাবে (URL, header বা API key) বলে সে কোন version চায়, server সেই আকারে উত্তর দেয়। ভালো design-এ core code একটা, পুরোনো version-গুলো ছোট "ফেরানো" ধাপ; আর প্রতিটা পুরোনো version-এর একটা ঘোষিত শেষ তারিখ।
+
+## সহজ উদাহরণ
+
+একটা রেস্টুরেন্ট নতুন menu আনল। নিয়মিত কিছু customer পুরোনো menu-র নম্বর মুখস্থ করে রেখেছে: "আমাকে 7 নম্বর"। রেস্টুরেন্ট কিছুদিন দুটো menu-ই রাখে। রান্নাঘর একটাই; waiter শুধু পুরোনো নম্বরকে নতুন নামে বদলে নেয়। দেয়ালে নোটিশ: "পুরোনো menu 1 জুলাই পর্যন্ত"।
+
+উদাহরণ কোথায় মেলে না: রেস্টুরেন্ট customer-কে দেখে চিনতে পারে, আর মুখে বলে দিতে পারে। API-তে কে কোন version ব্যবহার করছে, সেটা মেপে বের করতে হয়, আর জানানোর উপায় header, email আর document।
+
+## ধাপে ধাপে
+
+### 1. আগে প্রশ্ন: version কি সত্যিই লাগবে?
+
+Version-এর দাম আছে: প্রতিটা চালু version মানে আরেক সেট test, document, আর security fix সব জায়গায়। তাই আগে দেখো:
+
+- **Client আর server একসাথে বদলায়?** (নিজের website) তাহলে version লাগে না। Deploy-এর কয়েক মিনিট আর browser-এ খোলা পুরোনো tab-এর জন্য compatible বদল রাখলেই চলে।
+- **বদলটা compatible করা যায়?** নতুন field, নতুন ঐচ্ছিক parameter, নতুন endpoint: version ছাড়াই।
+- **Expand আর contract দিয়ে করা যায়?** অনেক নাম বদল এভাবেই হয়।
+
+এগুলোর পরেও যদি ভাঙা বদল লাগে, আর এমন client আছে যাদের তুমি বদলাতে পারো না, তখন version।
+
+এখানে একটা কঠিন বাস্তবতা আছে। Service-এর মালিক প্রায়ই client নিয়ন্ত্রণ করে না, বিশেষ করে প্রতিষ্ঠানের বাইরে। তাই compatibility অনেকদিন, কখনো কখনো চিরকাল রাখতে হয়। আর ভাঙা বদল এলে প্রায়ই পুরোনো আর নতুন version পাশাপাশি চালাতে হয়।
+
+### 2. কোন বদল breaking
+
+<Term name="Breaking Change">API-র এমন বদল যার পরে আগে ঠিকমতো চলা কোনো client ভুল ফল পায় বা ভাঙে, তার code না বদলালে।</Term> শুধু field মুছে ফেলা না। আচরণের বদলও:
+
+- **স্পষ্ট:** field বাদ, নাম বদল, type বদল, ঐচ্ছিক parameter বাধ্যতামূলক, endpoint বাদ।
+- **লুকানো:** default sort বা page size বদল, validation কড়া করা, একই error-এ অন্য status code, response-এর enum-এ নতুন মান (যে client সব মানের জন্য `switch` লিখেছে)।
+- **সবচেয়ে লুকানো:** bug fix। কেউ না কেউ পুরোনো ভুল আচরণের ওপর নির্ভর করছে। যথেষ্ট user থাকলে API-র যেকোনো দেখা যায় এমন আচরণই, document-এ থাকুক বা না থাকুক, কারও কাছে চুক্তি।
+
+নিরাপদ সাধারণত: response-এ নতুন field, নতুন ঐচ্ছিক parameter, নতুন endpoint, যদি client অচেনা field উপেক্ষা করে (tolerant reader)।
+
+<ChangeCheckerLab />
+
+### 3. Client কীভাবে বলে সে কোন version চায়
+
+এ নিয়ে সবাই একমত না। চারটা প্রচলিত উপায়:
+
+**ক. URL-এ:** `GET /v2/products/42`।
+
+- Log-এ, browser-এ, curl-এ চোখে পড়ে।
+- Gateway বা Nginx-এ শুধু path দেখেই আলাদা server-এ পাঠানো যায় (<LessonLink id="m02-l08-nginx" />)।
+- Cache নিয়ে ভাবতে হয় না: URL আলাদা, তাই copy আলাদা।
+- দাম: version পুরো API-র, আর একই resource-এর URL version অনুযায়ী আলাদা।
+
+**খ. Header-এ:** `API-Version: 2`, বা media type দিয়ে `Accept: application/vnd.shop.v2+json`।
+
+- URL স্থির থাকে: `/products/42` সবসময় একই জিনিস।
+- কম চোখে পড়ে, হাতে test করতে header লাগে।
+- **Cache-কে বলতে হয়:** response-এ `Vary: API-Version`। নইলে CDN একটা version-এর উত্তর জমিয়ে আরেক version-এর client-কে দিতে পারে (<LessonLink id="m02-l09-cdn" />)।
+
+**গ. Query-তে:** `?version=2`। Header-এর মতোই কাজ, কিন্তু URL-এর অংশ বলে cache নিজে আলাদা রাখে। কম প্রচলিত।
+
+**ঘ. API key-তে বাঁধা version:** client কিছুই পাঠায় না। Server-এ প্রতিটা API key-এর সাথে একটা version রাখা থাকে, সাধারণত key বানানোর দিনের সর্বশেষ version। Stripe এভাবেই চলে, তারিখ দিয়ে version (যেমন `2025-06-01`), আর একটা header দিয়ে নতুন version চেষ্টা করা যায় পাকাপাকি বদলানোর আগে। GitHub-এর REST API-ও তারিখ দিয়ে version দেয়, header-এ: `X-GitHub-Api-Version`।
+
+Version না পাঠালে কোনটা? যদি অনেক পুরোনো client আছে যারা কখনো version পাঠায়নি, তাহলে **সবচেয়ে পুরোনো**টা দাও, যাতে তারা না ভাঙে। সর্বশেষটা দিলে প্রতিটা নতুন version তাদের ভাঙবে।
+
+### 4. একটা core, অনেক version
+
+সবচেয়ে খারাপ উপায়: প্রতিটা version-এর জন্য code-এর আলাদা copy। প্রতিটা bug fix তিন জায়গায়, আর তারা ধীরে ধীরে আলাদা হয়ে যায়। দ্বিতীয় খারাপ: handler-এর ভেতরে সবখানে `if (version === 1)`।
+
+ভালো উপায়: core code শুধু **সর্বশেষ** আকার জানে। প্রতিটা breaking change একবার লেখা হয় একটা ছোট function হিসেবে, যা সর্বশেষ উত্তরকে ঠিক সেই বদলের আগের আকারে ফিরিয়ে দেয়:
+
+```ts
+const VERSIONS = [
+  { date: '2025-01-15' },
+  { date: '2025-06-01', downgrade: ({ price, ...rest }) => ({ ...rest, price: price.amount }) },
+  { date: '2026-03-10', downgrade: ({ title, ...rest }) => ({ ...rest, name: title }) },
+];
+```
+
+Request এলে server client-এর version ঠিক করে, তারপর সর্বশেষ থেকে পেছনের দিকে, client-এর version-এর পরের প্রতিটা বদল ফিরিয়ে দেয়। 2025-01-15-এর client-এর জন্য দুটো ধাপ: প্রথমে `title` থেকে `name`, তারপর price object থেকে সংখ্যা।
+
+লাভ: business logic একটাই; প্রতিটা ধাপ ছোট আর আলাদা করে test করা যায়; আর পুরোনো version বন্ধ করা মানে কয়েকটা function মুছে ফেলা। Request-এর জন্যও একই কাজ উল্টো দিকে: পুরোনো আকারের request-কে সর্বশেষে তোলা। Stripe তাদের version ব্যবস্থাকে মোটামুটি এভাবেই বর্ণনা করে।
+
+সব বদল এভাবে ফেরানো যায় না। কোনো field-এর তথ্য যদি নতুন আকারে আর না থাকে, তাহলে পুরোনোটা বানানো যায় না। সেজন্য এমন বদল আরও সাবধানে design করতে হয়।
+
+<VersionRouteLab />
+
+### 5. পুরোনো version বন্ধ করা
+
+প্রতিটা version-এর একটা শেষ তারিখ থাকা উচিত। ধাপগুলো:
+
+1. **ঘোষণা:** কবে থেকে deprecated (চলবে, কিন্তু সরে যাও), কবে বন্ধ। Public API-তে মাঝে মাস।
+2. **Response-এ জানানো:** deprecated version-এর প্রতিটা উত্তরে কয়েকটা header, যাতে client-এর code নিজে থেকে ধরতে পারে:
+   - `Deprecation: @1767225600`: কবে থেকে deprecated (unix সময়, RFC 9745)।
+   - `Sunset: Wed, 01 Jul 2026 00:00:00 GMT`: কবে বন্ধ (RFC 8594)।
+   - `Link: </v2/products/42>; rel="successor-version"`: নতুনটা কোথায়।
+3. **মাপা:** প্রতিটা version-এ কোন API key কত call করে। "কেউ ব্যবহার করে না" মনে হওয়া আর মাপা এক না।
+4. **সরাসরি কথা:** যারা এখনো পুরোনোতে, বিশেষ করে বড়রা, তাদের email বা ফোন।
+5. **কেউ কেউ brownout চালায়:** ঘোষণা দিয়ে কিছুক্ষণের জন্য পুরোনো version বন্ধ, যাতে যারা কিছুই খেয়াল করেনি তারা এখন খেয়াল করে।
+6. **বন্ধ:** তারিখে `410 Gone`, সাথে পরিষ্কার message আর নতুন version-এর ঠিকানা।
+
+<SunsetLab />
+
+### 6. GraphQL আর gRPC-তে
+
+- **GraphQL:** সাধারণত version নম্বর নেই। Client নিজে field বাছে, তাই নতুন field যোগ সবসময় নিরাপদ। পুরোনো field `@deprecated` দিয়ে চিহ্নিত, কে query করে মাপা হয়, তারপর সরানো (<LessonLink id="m03-l02-graphql" />)। কিছু বড় API তবু তারিখ ধরে release দেয়, যেমন Shopify-র GraphQL API।
+- **gRPC:** Protobuf-এর নিয়ম মানলে অনেক বদল compatible। সত্যিই ভাঙা বদলে নতুন package, যেমন `shop.v2`, আর দুটো service পাশাপাশি, প্রায়ই একই server-এ (<LessonLink id="m03-l03-rpc-grpc" section="13. RPC-তে API বদলানো" />)।
+
+### 7. কয়টা version চালু রাখবে
+
+যত কম, তত ভালো। বেশিরভাগ দলের জন্য:
+
+- **Major version শুধু URL-এ** (`/v1/`, `/v2/`), আর একসাথে দুটোর বেশি না।
+- **ছোট বদল version ছাড়াই,** compatible রেখে।
+- **প্রতিটা নতুন major-এর সাথে পুরোনোর শেষ তারিখ ঘোষণা।**
+- Stripe-এর মতো অনেক তারিখ-ভিত্তিক version তখনই, যখন partner অনেক আর ফেরানো ধাপের ব্যবস্থা পাকা।
+
+## নিজে চালিয়ে দেখো
+
+তিনটা lab উপরে: change checker-এ কোন বদল ভাঙে, version router-এ একটা request কীভাবে version পায়, sunset lab-এ পুরোনো version কবে বন্ধ করা যায়। Router lab-এ এই তিনটা তুলনা করো:
+
+1. "Header-এ" আর "কোনো version বলেনি এমন client": কোন version পায়, আর কেন সর্বশেষটা না?
+2. "API key-তে বাঁধা তারিখ" আর partner: কয়টা ফেরানো ধাপ চলে?
+3. একই partner "নতুন version চেষ্টা করছে": কী বদলায়, আর key-এর বাঁধা version কি বদলেছে?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: v1 কবে বন্ধ করা যাবে।** এখন v1-এ রোজ 20,000 call। প্রতি সপ্তাহে বাকিদের 15% v2-তে যায়। রোজ 200-র নিচে নামলে বাকিদের সাথে আলাদা কথা বলে বন্ধ করবে।
+
+<Calc
+  title="সপ্তাহের হিসাব"
+  steps={[
+    { label: 'প্রতি সপ্তাহে যা থাকে', expression: '1 − 0.15', result: '0.85' },
+    { label: 'শর্ত', expression: '20,000 × 0.85^w < 200', result: '0.85^w < 0.01' },
+    { label: 'Log নিয়ে', expression: 'w > ln(0.01) ÷ ln(0.85) = −4.605 ÷ −0.1625', result: 'w > 28.3' },
+    { label: 'যাচাই: 28 সপ্তাহ', expression: '20,000 × 0.85^28', result: '≈ 210, এখনো বেশি' },
+    { label: 'যাচাই: 29 সপ্তাহ', expression: '20,000 × 0.85^29', result: '≈ 178, নিচে' },
+  ]}
+/>
+
+প্রায় 29 সপ্তাহ, মানে 6-7 মাস। এই কারণে public API-তে deprecation থেকে sunset-এর মাঝে মাস থাকে, সপ্তাহ না।
+
+**হিসাব 2: version-প্রতি code-এর copy বনাম ফেরানো ধাপ।** 40টা endpoint, 3টা চালু version, আর তিন version-এ মোট 2টা breaking change, দুটোই product-এর আকারে।
+
+<Calc
+  title="কতগুলো জিনিস রাখতে আর test করতে হয়"
+  steps={[
+    { label: 'প্রতিটা version-এর আলাদা copy', expression: '40 × 3', result: '120টা handler' },
+    { label: 'এক core + ফেরানো ধাপ', expression: '40 + 2', result: '40টা handler আর 2টা ছোট function' },
+    { label: 'একটা bug fix, copy-তে', expression: '1 × 3', result: '3 জায়গায়' },
+    { label: 'একটা bug fix, core-এ', expression: '1', result: '1 জায়গায়' },
+  ]}
+/>
+
+**হিসাব 3: header versioning আর CDN।** 10,000 product page, প্রতিটা 3 version-এ।
+
+<Calc
+  title="Cache-এ কয়টা copy"
+  steps={[
+    { label: 'Vary ছাড়া (ভুল)', expression: '10,000 × 1', result: '10,000; যে version প্রথমে চাওয়া হলো সেটাই সবাই পায়' },
+    { label: 'Vary: API-Version সহ', expression: '10,000 × 3', result: '30,000; প্রতিটা version ঠিক' },
+  ]}
+/>
+
+Vary ছাড়া cache ছোট দেখায়, কিন্তু ভুল উত্তর দেয়। আর Vary-তে এমন header দিও না যার মান অসংখ্য (যেমন User-Agent), নইলে cache প্রায় কাজই করে না।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. URL-এ আর header-এ version"
+  code={routesCode}
+  input={routesInput}
+  output={routesOutput}
+  python={routesPython}
+>
+
+- **`/v1/` আর `/v2/`:** দুটো আলাদা route; v1-এ price সংখ্যা, v2-এ object।
+- **Header নেই:** সবচেয়ে পুরোনো আকার (v1)।
+- **`API-Version: 2` বা `Accept: application/vnd.shop.v2+json`:** একই URL, নতুন আকার।
+- **`Vary: API-Version, Accept`:** header-ভিত্তিক route-এর প্রতিটা উত্তরে।
+- **অচেনা version (7):** `400`, চুপচাপ অন্য কিছু না।
+
+কোথায় লাগে: যেকোনো public বা partner API। বেশিরভাগ দলের জন্য URL-এ major version যথেষ্ট।
+
+</CodeSample>
+
+<CodeSample
+  title="2. API key-তে বাঁধা তারিখ, আর ফেরানো ধাপ"
+  code={pinnedCode}
+  input={pinnedInput}
+  output={pinnedOutput}
+  python={pinnedPython}
+>
+
+- `render()` শুধু সর্বশেষ আকার জানে: `title` আর price object।
+- **Partner (2025-01-15):** দুটো ধাপ ফেরানো: `name` আর সংখ্যার price।
+- **Mobile (2025-06-01):** একটা ধাপ: শুধু `name`।
+- **Web (2026-03-10):** কিছু ফেরাতে হয়নি।
+- **Partner, header দিয়ে নতুনটা চেষ্টা:** নিজের code test করার জন্য; key-এর বাঁধা version বদলায়নি।
+
+কোথায় লাগে: অনেক partner আর অনেক ছোট বদল যেখানে, payment বা logistics-এর API।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Deprecation, Sunset, usage আর 410"
+  code={sunsetCode}
+  input={sunsetInput}
+  output={sunsetOutput}
+  python={sunsetPython}
+>
+
+- **2025-12-15:** এখনো deprecated না, কোনো warning নেই।
+- **2026-02-01 থেকে:** প্রতিটা উত্তরে `Deprecation`, `Sunset` আর নতুন version-এর `Link`। উত্তর আগের মতোই 200।
+- **2026-07-02:** `410 Gone`, সাথে কোথায় যেতে হবে।
+- **Usage report:** কোন key কতবার v1 ডেকেছে। এটা দেখেই ঠিক করো কাকে আলাদা করে জানাতে হবে।
+
+কোথায় লাগে: যেকোনো version বন্ধ করার আগে কয়েক মাস ধরে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Version বোঝানোর উপায়"
+  rows={[
+    {
+      option: 'URL-এ (/v1/, /v2/)',
+      benefits: 'চোখে পড়ে; browser আর curl-এ test; gateway-তে route; cache নিজে আলাদা রাখে।',
+      costs: 'পুরো API-র এক version; resource-এর URL version অনুযায়ী আলাদা; ছোট বদলে ভারী।',
+      chooseWhen: 'বেশিরভাগ public API, major version-এর জন্য।',
+    },
+    {
+      option: 'Header বা media type',
+      benefits: 'URL স্থির; request-প্রতি version; HTTP-র content negotiation-এর ধারণার সাথে মেলে।',
+      costs: 'কম দৃশ্যমান; Vary ভুলে গেলে cache ভুল উত্তর দেয়; হাতে test করা কঠিন।',
+      chooseWhen: 'URL স্থির রাখা জরুরি, client-রা অভিজ্ঞ।',
+    },
+    {
+      option: 'API key-তে বাঁধা তারিখ',
+      benefits: 'Client কিছু পাঠায় না; কারও code হঠাৎ ভাঙে না; অনেক ছোট breaking change সম্ভব।',
+      costs: 'ফেরানো ধাপের পাকা ব্যবস্থা লাগে; কোন key কোন version, server-এ রাখতে আর দেখাতে হয়।',
+      chooseWhen: 'অনেক partner, API-ই product (payment, SMS, logistics)।',
+    },
+    {
+      option: 'Version ছাড়া, শুধু compatible বদল',
+      benefits: 'একটাই API, কোনো বাড়তি খরচ নেই।',
+      costs: 'ভাঙা বদল প্রায় অসম্ভব; পুরোনো field জমতে থাকে।',
+      chooseWhen: 'নিজের client, GraphQL, বা ভেতরের API।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Stripe:** তারিখ-ভিত্তিক version, account বা key-তে বাঁধা, `Stripe-Version` header দিয়ে চেষ্টা।
+- **GitHub REST API:** তারিখ-ভিত্তিক version, `X-GitHub-Api-Version` header-এ।
+- **অনেক public API:** URL-এ major version, যেমন `/v1/`।
+- **Shopify:** নির্দিষ্ট সময় পর পর তারিখ দিয়ে নতুন API version, আর প্রতিটা version-এর নির্দিষ্ট মেয়াদ।
+- **Mobile app:** API version-এর সাথে প্রায়ই "সর্বনিম্ন app version": তার নিচের app-কে update করতে বলা হয়।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** যদি শুধু নিজের website থাকে: না, compatible বদল যথেষ্ট। Mobile app বা প্রথম partner আসার দিন থেকে: হ্যাঁ, অন্তত URL-এ `/v1/` দিয়ে শুরু করো, যাতে প্রয়োজনের দিন `/v2/` যোগ করা যায়। আর শুরু থেকেই প্রতিটা request-এ কোন client কোন version-এ, তার log রাখো।
+
+## সাধারণ ভুল
+
+1. **Version না পাঠালে সর্বশেষটা দেওয়া।** প্রতিটা নতুন version পুরোনো client ভাঙে।
+2. **Header versioning-এ Vary ভুলে যাওয়া।** CDN এক version-এর উত্তর আরেক version-কে দেয়।
+3. **প্রতিটা version-এর জন্য code-এর পুরো copy।** Bug fix এক জায়গায় হয়, বাকি দুই জায়গায় ভুলে যায়।
+4. **ছোট compatible বদলেও নতুন version।** দ্রুত পাঁচ-ছয়টা version, কেউ জানে না কোনটা কী।
+5. **শেষ তারিখ ছাড়া deprecated।** কেউ সরে না, কারণ তাড়া নেই।
+6. **Usage না মেপে বন্ধ।** হঠাৎ বড় partner-এর checkout বন্ধ।
+7. **লুকানো breaking change:** default, validation বা error code বদলে ভাবা "format তো একই"।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Version লাগে যখন client-কে তুমি বদলাতে পারো না (mobile, partner, public); তার আগে compatible বদল আর expand আর contract।',
+    'Breaking শুধু field মোছা না: নাম, type, বাধ্যতামূলক parameter, default, validation, status code, নতুন enum মান, এমনকি bug fix।',
+    'Version বোঝানোর উপায়: URL (চোখে পড়ে, cache নিজে আলাদা রাখে), header বা media type (Vary লাগবে), API key-তে বাঁধা তারিখ (client কিছু পাঠায় না)। Version না পাঠালে সবচেয়ে পুরোনোটা।',
+    'এক core, সর্বশেষ আকারে; প্রতিটা breaking change একটা ছোট ফেরানো ধাপ, সর্বশেষ থেকে পেছনে চালানো।',
+    'বন্ধ করার আগে: ঘোষণা, Deprecation আর Sunset header, key-প্রতি usage, সরাসরি কথা, তারপর 410 Gone।',
+    'একসাথে যত কম version, তত ভালো; GraphQL-এ @deprecated, gRPC-তে shop.v2।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ API-র আকার নিয়ে কথা হলো। এবার একটা পুরোনো প্রশ্নে ফিরি, যেটা gRPC lesson-এ উঠেছিল: timeout হলে client জানে না কাজ হয়েছে কি না, আর আবার পাঠালে দুবার charge হতে পারে।
+
+User "Place order" চাপল, network কেটে গেল, app আবার পাঠাল। User দুবার চাপল। Payment gateway webhook দুবার পাঠাল। প্রতিবার কি নতুন order? `request_id` দিয়ে কীভাবে ঠেকাবে, কোথায় রাখবে, কতদিন, আর দুটো একই request একই মুহূর্তে এলে কী হবে?
+
+পরের lesson: <LessonLink id="m03-l08-idempotency" />।

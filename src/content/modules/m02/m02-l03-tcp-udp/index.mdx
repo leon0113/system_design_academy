@@ -1,0 +1,324 @@
+import { SlowStartLab, TcpConnectionDiagram, TransferLab } from './diagrams';
+import { resetCode, resetInput, resetOutput, resetPython, streamCode, streamInput, streamOutput, streamPython, udpCode, udpInput, udpOutput, udpPython } from './code';
+
+## আজকের সমস্যা
+
+IP-র lesson-এ দেখেছ, network কোনো কথা দেয় না। Packet হারায়, ক্রম বদলায়, কখনো দুবার আসে। Packet lab-এ 20 KB-এর একটা message অনেকবারই পুরো আর ঠিক ক্রমে পৌঁছায়নি।
+
+অথচ প্রতিদিন তুমি 5 MB-এর JavaScript bundle download করো, একটা byte-ও ভুল হয় না। Database-এ হাজারটা query পাঠাও, কোনোটা হারায় না।
+
+তাহলে মাঝখানে কে এই অনিশ্চিত network-কে নির্ভরযোগ্য বানাচ্ছে? আর সেটা করতে গিয়ে কী দাম দিচ্ছে?
+
+উল্টো দিকে, video call-এ মাঝে মাঝে শব্দ এক মুহূর্ত কেটে যায়, কিন্তু call আটকে থাকে না। সেখানে কেন নির্ভরযোগ্যতা চাওয়া হয় না?
+
+প্রশ্ন: **হারানো packet-এর network-এর ওপর নির্ভরযোগ্য যোগাযোগ কীভাবে বানানো হয়, আর কখন সেটা না বানানোই ভালো?**
+
+## এক লাইনে উত্তর
+
+<Term name="TCP">Transmission Control Protocol: IP-র ওপর বানানো নিয়ম যা দুই program-এর মধ্যে connection খুলে byte-গুলো ঠিক ক্রমে, বাদ বা দুবার না দিয়ে পৌঁছে দেয়।</Term> হারানো packet আবার পাঠিয়ে সে এটা করে, তাই দাম দিতে হয় দেরি দিয়ে। <Term name="UDP">User Datagram Protocol: IP-র ওপর পাতলা একটা স্তর যা শুধু port যোগ করে আলাদা আলাদা message পাঠায়; connection, ক্রম বা আবার পাঠানো নেই।</Term> যেখানে দেরিতে আসা data মূল্যহীন, সেখানে UDP।
+
+## সহজ উদাহরণ
+
+তুমি একজন বন্ধুকে 20 পাতার একটা চুক্তিপত্র courier-এ পাঠাচ্ছ, প্রতি খামে এক পাতা।
+
+- **TCP-র মতো:** প্রতি পাতায় নম্বর দিলে। বন্ধু প্রতিদিন ফোনে জানায় "7 নম্বর পর্যন্ত সব পেয়েছি"। 8 না এলে তুমি আবার পাঠাও। বন্ধু 9, 10 হাতে পেলেও পড়া শুরু করে না, 8-এর জন্য অপেক্ষা করে, কারণ চুক্তি ক্রমে পড়তে হয়।
+- **UDP-র মতো:** তুমি প্রতি ঘণ্টায় একটা postcard পাঠাও "আমি এখন অমুক জায়গায়"। একটা হারালে ক্ষতি নেই, পরেরটায় নতুন অবস্থান আছে। হারানোটা আবার পাঠানোর মানেই হয় না।
+
+**এই তুলনা কোথায় মেলে না:** Courier-এর "আবার পাঠানো" দিন লাগে, TCP-র লাগে মিলি-সেকেন্ড। আর TCP-তে বন্ধুর ফোন আসে প্রতিটা খাম পাওয়ার সাথে সাথে, আর পাঠানোর গতি সেই ফোনের তাল দেখে নিজে থেকে বাড়ে-কমে।
+
+## ধাপে ধাপে
+
+### 1. TCP কী কথা দেয়, আর কী দেয় না
+
+TCP তোমার program-কে একটা লম্বা নল দেয়। একদিকে byte ঢালো, অন্যদিকে ঠিক সেই byte-গুলো সেই ক্রমে বের হয়। হারানো, ওলটপালট বা দুবার আসা packet-এর ঝামেলা app কখনো দেখে না।
+
+DDIA-র একটা মূল ভাবনা এখানে: **অনির্ভরযোগ্য অংশ দিয়েও নির্ভরযোগ্য ব্যবস্থা বানানো যায়।** IP অনির্ভরযোগ্য, তার ওপর TCP নির্ভরযোগ্য।
+
+কিন্তু সীমা আছে। TCP যা দেয় না:
+
+- **সময়ের কথা।** হারানো packet আবার পাঠাতে সময় লাগে। TCP loss লুকাতে পারে, দেরি লুকাতে পারে না।
+- **Message-এর সীমা।** TCP শুধু byte-এর ধারা জানে। তুমি তিনবার `write()` করলে ওপাশে একবারে সব আসতে পারে, বা একটা লেখা দুই টুকরায়।
+- **App-এর সাফল্য।** ওপাশের OS byte পেয়েছে মানে ওপাশের app কাজটা করেছে, এমন না। নিচে বিস্তারিত।
+
+### 2. Connection খোলা: handshake
+
+Data পাঠানোর আগে দুই দিক একে অপরকে জানায় তারা কোন নম্বর থেকে byte গুনবে। একে বলে <Term name="Three-way Handshake">TCP connection খোলার তিন ধাপ: SYN, SYN-ACK, ACK; data যাওয়ার আগে এক round trip সময় লাগে।</Term>
+
+1. **SYN:** client বলে "আমার byte-এর নম্বর শুরু হবে X থেকে"।
+2. **SYN-ACK:** server বলে "X পেয়েছি, আমার শুরু Y থেকে"।
+3. **ACK:** client বলে "Y পেয়েছি"। এই ধাপের সাথেই client-এর প্রথম data চলে যেতে পারে।
+
+খরচ: data যাওয়ার আগে পুরো এক <Term name="Round Trip Time">একটা বার্তা যেতে আর তার উত্তর ফিরে আসতে মোট যে সময় লাগে।</Term> Dhaka থেকে Singapore-এ RTT প্রায় 70 ms। মানে প্রতিটা নতুন connection-এ 70 ms শুধু হাত মেলাতে। HTTPS হলে এর ওপর TLS-এর handshake (<LessonLink id="m02-l06-tls-https" />)।
+
+### 3. নম্বর আর রসিদ: হারানো packet কীভাবে ধরা পড়ে
+
+TCP প্রতিটা byte-কে একটা নম্বর দেয়: <Term name="Sequence Number">TCP-তে প্রতিটা byte-এর ক্রমিক নম্বর; এটা দিয়ে receiver ক্রম সাজায় আর বোঝে কোনটা বাকি।</Term> প্রতিটা segment-এর গায়ে লেখা থাকে তার প্রথম byte-এর নম্বর।
+
+Receiver উত্তরে পাঠায় <Term name="ACK">Acknowledgement: receiver-এর রসিদ, "এই নম্বরের আগ পর্যন্ত সব পেয়েছি, এরপরেরটা চাই"।</Term>
+
+এরপর:
+
+- **হারালে:** একই ACK বারবার এলে ("6461 চাই, 6461 চাই"), বা নির্দিষ্ট সময়ে কোনো ACK না এলে, sender আবার পাঠায়। এই সময়টা TCP নিজে ঠিক করে, মাপা RTT দেখে।
+- **ক্রম বদলালে:** receiver পরের packet-গুলো হাতে রেখে দেয়, ফাঁক পূরণ হলে সাজিয়ে app-কে দেয়।
+- **দুবার এলে:** একই নম্বর আগেই পেয়ে থাকলে বাদ।
+- **ভুল byte:** প্রতিটা segment-এ একটা checksum, না মিললে ফেলে দেয়, তারপর আবার পাঠানো হয়।
+
+### 4. এর দাম: একটা হারানো packet সবাইকে আটকায়
+
+TCP ক্রম ভাঙে না। Packet 5 হারালে, 6 থেকে 20 পৌঁছে গেলেও app সেগুলো পায় না, যতক্ষণ না 5 আবার এসে পৌঁছায়। এর নাম <Term name="Head-of-line Blocking">লাইনের সামনের ধীর কাজ পেছনের দ্রুত কাজগুলোকেও আটকে রাখা।</Term> এখানে সামনের "ধীর কাজ" হলো হারানো packet, আর পেছনের প্রস্তুত packet-গুলো তার জন্য দাঁড়িয়ে থাকে।
+
+একটা connection-এ যদি অনেক আলাদা জিনিস একসাথে চলে (যেমন একটা page-এর 30টা file), তাহলে একটা file-এর একটা packet হারালে বাকি 29টাও থেমে যায়। HTTP/2 আর HTTP/3-এর গল্প অনেকটা এই সমস্যা নিয়েই (<LessonLink id="m02-l05-http2-http3" />)।
+
+### 5. গতি নিয়ন্ত্রণ: receiver আর network দুটোকেই বাঁচানো
+
+Sender ইচ্ছামতো দ্রুত পাঠালে দুই জায়গায় ভিড় হয়।
+
+**Receiver-এ।** <Term name="Flow Control">Receiver জানায় তার buffer-এ কতটা জায়গা খালি, আর sender তার বেশি পাঠায় না।</Term> ধীর receiver (যেমন ব্যস্ত Node.js process যে data পড়ছে না) পাঠানোকে নিজে থেকে থামিয়ে দেয়।
+
+**Network-এ।** পথের router-এর queue ভরে গেলে packet ফেলে দেয়। <Term name="Congestion Control">Sender network-এর অবস্থা আন্দাজ করে পাঠানোর গতি ঠিক করে: loss দেখলে কমায়, সব ঠিক থাকলে বাড়ায়।</Term>
+
+এর শুরুর অংশের নাম slow start। নতুন connection network সম্পর্কে কিছু জানে না, তাই সাবধানে শুরু করে:
+
+- প্রথম round trip-এ মাত্র 10টা packet (প্রায় 14.6 KB)।
+- সব ACK এলে পরের round trip-এ 20, তারপর 40, 80: প্রতিবার দ্বিগুণ।
+- Loss দেখলে window কমিয়ে দেয়, তারপর আবার ধীরে বাড়ায়।
+
+ফল: নতুন connection-এ বড় response পাঠাতে কয়েকটা round trip লাগে, যদিও লাইনে জায়গা আছে। পুরোনো, "গরম" connection-এ window আগেই বড়, তাই একই data কম round trip-এ যায়।
+
+দুটোই একধরনের backpressure: যে ধীর, সে পাঠানোকে ধীর করায়। এই ধারণা queue-এর lesson-এ আবার দেখবে (<LessonLink id="m07-l08-backpressure" />)।
+
+DDIA আরেকটা জিনিস মনে করিয়ে দেয়: internet-এ কারো জন্য আগে থেকে লাইন সংরক্ষিত থাকে না, যেমন পুরোনো টেলিফোনের call-এ থাকত। সবাই একই লাইন ভাগ করে, যে যখন যতটা পায়। এতে web page বা file-এর মতো হঠাৎ হঠাৎ আসা traffic-এ লাইনের পুরো ব্যবহার হয়। কিন্তু দাম হলো queue: ব্যস্ত মুহূর্তে packet অপেক্ষা করে, আর দেরি অনিশ্চিত। TCP-র গতি নিয়ন্ত্রণ এই ভাগাভাগির সাথে মানিয়ে চলার উপায়। এর পুরো প্রভাব distributed system-এর lesson-এ (<LessonLink id="m10-l02-unreliable-networks" />)।
+
+### 6. বন্ধ করা, আর ব্যর্থতার তিন রকম চেহারা
+
+স্বাভাবিক বন্ধ হয় FIN দিয়ে: "আমার আর পাঠানোর কিছু নেই"। জোর করে বন্ধ হয় RST দিয়ে: "এই connection আর নেই"।
+
+এখান থেকে client তিন রকম ব্যর্থতা দেখতে পারে, আর তাদের মানে আলাদা:
+
+| Client যা দেখে | কী ঘটেছে | Request কি server পেয়েছিল? |
+|---|---|---|
+| সাথে সাথে **connection refused** | Machine আছে, কিন্তু port-এ কেউ শুনছে না; OS RST পাঠাল | না, নিশ্চিত |
+| **Timeout** | কেউ উত্তর দিচ্ছে না: machine বন্ধ, পথ নেই, বা firewall চুপচাপ ফেলে দিচ্ছে | জানা নেই |
+| মাঝপথে **connection reset** | Connection খোলা ছিল, তারপর ওপাশ ভেঙে দিল বা crash করল | জানা নেই |
+
+M01-এ refused আর timeout-এর পার্থক্য code-এ দেখেছিলে (<LessonLink id="m01-l10-separate-database" />)। তৃতীয়টা সবচেয়ে বিপজ্জনক।
+
+### 7. TCP-র ACK মানে app-এর সাফল্য না
+
+TCP-র ACK পাঠায় ওপাশের **operating system**, byte buffer-এ পৌঁছানোর সাথে সাথে। App তখনো সেগুলো পড়েনি পর্যন্ত।
+
+তাই ধরো client order পাঠাল, server database-এ লিখল, তারপর উত্তর পাঠানোর আগে crash করল। Client পায় connection reset। Order হয়েছে কি না, client জানে না।
+
+- অন্ধভাবে আবার পাঠালে দুটো order।
+- আবার না পাঠালে হয়তো কোনো order নেই।
+
+DDIA-র নিয়ম: **কাজ হয়েছে কি না জানতে app-এর নিজের উত্তর লাগে।** নিরাপদে আবার পাঠানোর উপায় হলো idempotency key (<LessonLink id="m03-l08-idempotency" />)।
+
+### 8. UDP: শুধু port আর একটা checksum
+
+UDP-তে connection নেই, handshake নেই। প্রতিটা `send()` একটা আলাদা <Term name="Datagram">UDP-তে একবারে পাঠানো একটা সম্পূর্ণ message; হয় পুরোটা পৌঁছায়, নয় কিছুই না।</Term>
+
+- Header মাত্র 8 byte (TCP-র কমপক্ষে 20)।
+- হারালে কেউ আবার পাঠায় না। ক্রম বদলালে কেউ সাজায় না।
+- পাঠানোর গতি কমায় না, তাই কোনো অপেক্ষাও নেই।
+- Message-এর সীমা থাকে: তিনটা send মানে ওপাশে তিনটা আলাদা message।
+
+কোথায় ভালো, নিয়মটা এক লাইনে: **যেখানে দেরিতে আসা data মূল্যহীন।**
+
+- **Voice আর video call:** 200 ms দেরিতে আসা শব্দ বাজানোর সময় পার হয়ে গেছে। এক মুহূর্তের ফাঁক ভালো, পুরো call আটকানোর চেয়ে। (WebRTC, <LessonLink id="m08-l07-webrtc" />)
+- **Online game:** প্রতি 50 ms-এ খেলোয়াড়ের নতুন অবস্থান যায়। পুরোনো অবস্থান আবার পাঠানোর মানে নেই।
+- **DNS:** প্রশ্ন আর উত্তর একটা করে ছোট packet; উত্তর না এলে আবার জিজ্ঞেস করলেই হয় (<LessonLink id="m02-l02-dns" />)।
+- **QUIC আর HTTP/3:** UDP-র ওপর নিজস্ব নির্ভরযোগ্যতা বানায়, প্রতিটা stream আলাদাভাবে, যাতে TCP-র head-of-line blocking না থাকে।
+
+### 9. বাস্তবে: connection একটা দামি জিনিস
+
+নতুন connection মানে handshake-এর round trip, ছোট window থেকে slow start, আর বন্ধের পরেও কিছুক্ষণ হিসাব রাখা। যে দিক আগে বন্ধ করে, তার connection প্রায় 60 সেকেন্ড (Linux-এ) TIME_WAIT অবস্থায় থাকে, যাতে পথে আটকে থাকা পুরোনো packet নতুন connection-এ ঢুকে না পড়ে। এই সময় client-এর অস্থায়ী port-টাও আটকে থাকে।
+
+সমাধান: connection বারবার ব্যবহার। <Term name="Keep-Alive">একটা TCP connection একটা request-এর পরে বন্ধ না করে পরের request-এর জন্য খোলা রাখা।</Term>
+
+- Node.js: `fetch` আর নতুন version-গুলোর `http.globalAgent` default-এ keep-alive ব্যবহার করে।
+- Python: প্রতিবার `httpx.post()` না ডেকে একটা `httpx.Client()` (বা `requests.Session()`) রেখে বারবার ব্যবহার করো।
+- Database: প্রতিটা query-তে নতুন connection না, একটা connection pool (<LessonLink id="m05-l18-connection-pooling" />)।
+
+## নিজে চালিয়ে দেখো
+
+প্রথমে একটা connection-এর পুরো জীবন: handshake, data, একটা হারানো segment, আবার পাঠানো, বন্ধ। প্রতিটা ধাপের লেখা পড়ো।
+
+<TcpConnectionDiagram />
+
+এবার একই 20টা packet TCP আর UDP-তে পাঠাও। Loss বাড়াও, RTT বাড়াও, আর দেখো কে কী দাম দেয়।
+
+<TransferLab />
+
+শেষে দেখো নতুন connection কেন ধীরে শুরু করে, আর keep-alive কতটা বাঁচায়।
+
+<SlowStartLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: নতুন connection-এ 200 KB।** Product page-এর JavaScript 200 KB, RTT 70 ms। Window শুরু 10টা packet, প্রতি round trip-এ দ্বিগুণ। (TLS বাদ দিয়ে।)
+
+<Calc
+  title="Handshake + slow start"
+  steps={[
+    { label: 'কতগুলো packet', expression: '2,00,000 ÷ 1,460 (ওপরে গোল)', result: '137টা' },
+    { label: 'Round 1, 2, 3', expression: '10 + 20 + 40', result: '70টা গেল, বাকি 67' },
+    { label: 'Round 4 (window 80)', expression: 'বাকি 67 ≤ 80', result: 'শেষ' },
+    { label: 'মোট round trip', expression: 'handshake 1 + data 4', result: '5টা' },
+    { label: 'শুধু network-এর সময়', expression: '5 × 70 ms', result: '350 ms' },
+    { label: 'গরম connection-এ (window আগেই 160)', expression: '137 ≤ 160 → 1 round trip', result: '70 ms' },
+  ]}
+/>
+
+একই data, একই লাইন: 350 ms বনাম 70 ms। পার্থক্যটা পুরোটাই connection নতুন কি না তার ওপর।
+
+**হিসাব 2: Voice call-এ TCP কেন কাজ করে না।** Audio যায় 20 ms-এর টুকরায়। Player 60 ms-এর buffer রাখে (তিনটা টুকরা আগাম)। RTT 150 ms।
+
+<Calc
+  title="হারানো audio packet আবার পাঠালে"
+  steps={[
+    { label: 'প্রতি সেকেন্ডে packet', expression: '1,000 ÷ 20', result: '50টা' },
+    { label: 'Packet বাজানোর আগে হাতে সময়', expression: 'buffer', result: '60 ms' },
+    { label: 'আবার পাঠাতে বাড়তি সময় (কমপক্ষে)', expression: 'এক RTT', result: '150 ms' },
+    { label: 'কত দেরিতে পৌঁছাবে', expression: '150 − 60', result: 'বাজানোর সময়ের 90 ms পরে' },
+  ]}
+/>
+
+আবার পাঠানো packet এসে দেখবে তার জায়গা পার হয়ে গেছে। আর TCP হলে আরও খারাপ: ওই packet-এর অপেক্ষায় পরের সব audio আটকে থাকত। তাই call-এ UDP, আর হারানো 20 ms-কে নিঃশব্দ বা আন্দাজে ভরানো হয়।
+
+**হিসাব 3: Keep-alive ছাড়া কত connection টানা যায়।** তোমার Node.js service প্রতিটা request-এ payment API-র একই ip:port-এ নতুন connection খোলে আর নিজেই বন্ধ করে। Linux-এ অস্থায়ী port 32768 থেকে 60999, TIME_WAIT 60 সেকেন্ড।
+
+<Calc
+  title="অস্থায়ী port কত দ্রুত ফুরায়"
+  steps={[
+    { label: 'অস্থায়ী port কয়টা', expression: '60,999 − 32,768 + 1', result: '28,232' },
+    { label: 'প্রতিটা বন্ধের পর আটকে থাকে', expression: 'TIME_WAIT', result: '60 সেকেন্ড' },
+    { label: 'টানা সর্বোচ্চ নতুন connection', expression: '28,232 ÷ 60', result: '≈ 470 প্রতি সেকেন্ডে' },
+  ]}
+/>
+
+সেকেন্ডে 500 request এলেই port ফুরিয়ে connect error, যদিও দুই দিকের server-ই আরামে আছে। Keep-alive-এ 20টা connection দিয়েই একই কাজ হয়।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. TCP byte stream: message আলাদা করতে framing লাগে"
+  code={streamCode}
+  input={streamInput}
+  output={streamOutput}
+  python={streamPython}
+>
+
+Client তিনবার আলাদা করে লিখল। Node-এর output-এ server একটা data event-এই 36 byte পেল, তিনটা message একসাথে। Python-এ এবার এসেছে দুই টুকরায়। তুমি চালালে অন্যরকমও আসতে পারে।
+
+এজন্য প্রতিটা message শেষে `\n` দেওয়া হয়েছে, আর server buffer-এ জমিয়ে প্রতিটা পুরো লাইন কেটে নেয়। অসম্পূর্ণ শেষ অংশ রেখে দেয় পরের chunk-এর জন্য। এই নিয়মকে framing বলে। আরেকটা প্রচলিত উপায়: প্রতিটা message-এর আগে তার দৈর্ঘ্য লেখা।
+
+কোথায় লাগে: নিজের TCP protocol বানালে (chat, IoT device, worker-এর সাথে কথা)। HTTP, PostgreSQL বা Redis-এর protocol নিজেরাই framing করে, তাই সাধারণ app-এ তুমি এটা দেখো না। কিন্তু "data event-এ অর্ধেক JSON এল" ধরনের bug এখান থেকেই আসে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. UDP: আলাদা message, কেউ খবর রাখে না"
+  code={udpCode}
+  input={udpInput}
+  output={udpOutput}
+  python={udpPython}
+>
+
+তিনটা send, server-এ তিনটা আলাদা datagram: message-এর সীমা থাকে, framing লাগে না।
+
+এবার মনোযোগ দাও port 3399-এ পাঠানোর লাইনে। ওখানে কেউ শুনছে না, তবু send কোনো error দেয়নি। UDP-তে handshake নেই, তাই "কেউ নেই" জানার কোনো উপায়ও নেই। TCP হলে এখানে সাথে সাথে connection refused আসত।
+
+কোথায় লাগে: live location (প্রতি সেকেন্ডে নতুন অবস্থান, পুরোনো হারালে ক্ষতি নেই), metrics পাঠানো (যেমন StatsD, যেখানে কয়েকটা হারানো সংখ্যা চলে), game-এর state। তোমার e-commerce app-এর order, payment বা login-এ কখনো না।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Refused, reset, আর সফল: client কতটুকু জানে"
+  code={resetCode}
+  input={resetInput}
+  output={resetOutput}
+  python={resetPython}
+>
+
+তিনটা request, তিনটা ফল:
+
+1. **Port 3314-এ কেউ নেই:** সাথে সাথে `ECONNREFUSED`। Request কোথাও পৌঁছায়নি, আবার পাঠানো নিরাপদ।
+2. **Server order লিখে crash করল:** client পেল "other side closed" (Python-এ reset)। Server-এর log বলছে order saved, কিন্তু client-এর কাছে এটা আর প্রথমটার মধ্যে পার্থক্য করার মতো কোনো তথ্য নেই।
+3. **স্বাভাবিক:** `saved: 2`। মানে দ্বিতীয় request-এর order সত্যিই হয়েছিল। Client এটাকে ব্যর্থ ধরে আবার পাঠালে ক্রেতার কাছ থেকে দুবার টাকা কাটা যেত।
+
+কোথায় লাগে: যেকোনো retry logic লেখার সময়। কোন error-এ আবার পাঠানো নিরাপদ আর কোনটায় না, সেটা ঠিক করার ভিত্তি এই পার্থক্য।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কোন transport বেছে নেবে"
+  rows={[
+    {
+      option: 'TCP',
+      benefits: 'সব byte, ঠিক ক্রমে, একবার করে। Flow আর congestion control নিজে থেকে। সব জায়গায় চলে, firewall-এ সমস্যা কম।',
+      costs: 'নতুন connection-এ handshake আর slow start। Loss হলে দেরি, আর head-of-line blocking। Message-এর সীমা নিজে বানাতে হয়।',
+      chooseWhen: 'প্রায় সবকিছু: HTTP API, database, Redis, file, payment।',
+    },
+    {
+      option: 'UDP',
+      benefits: 'Handshake নেই, অপেক্ষা নেই, দেরি কম আর স্থির। Message-এর সীমা থাকে। Header ছোট।',
+      costs: 'হারাতে পারে, ক্রম বদলাতে পারে; কেউ জানায় না। দরকারি নির্ভরযোগ্যতা নিজে বানাতে হয়। কিছু firewall আটকায়।',
+      chooseWhen: 'Voice, video, game, live location, DNS, metrics: যেখানে দেরিতে আসা data মূল্যহীন।',
+    },
+    {
+      option: 'QUIC (UDP-র ওপর)',
+      benefits: 'TCP-র মতো নির্ভরযোগ্য, কিন্তু প্রতিটা stream আলাদা, তাই একটার loss অন্যগুলো আটকায় না। Handshake-এ TLS একসাথে, কম round trip।',
+      costs: 'নতুন; কিছু network UDP আটকায়, তখন TCP-তে ফিরতে হয়। CPU খরচ একটু বেশি।',
+      chooseWhen: 'HTTP/3-এর মাধ্যমে, সাধারণত CDN বা load balancer নিজেই দেয়; তোমাকে নিজে লিখতে হয় না।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Deploy আর debug:** "connection refused" দেখলে process চালু আছে কি না আর কোন ঠিকানায় শুনছে দেখো; "timeout" দেখলে firewall, security group আর network পথ।
+- **Outbound call:** payment, SMS, email API-তে keep-alive agent বা একটা shared HTTP client। Load-এ "port ফুরানো" সমস্যা এড়ায়।
+- **Database:** connection pool, যাতে প্রতিটা query-তে handshake না লাগে।
+- **Retry:** refused-এ নিরাপদে আবার পাঠাও; timeout বা reset-এ শুধু idempotent কাজ, বা idempotency key দিয়ে।
+- **Real-time:** WebSocket TCP-র ওপর চলে (<LessonLink id="m08-l03-websocket" />); call আর video-র media UDP-তে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** তিনটা জিনিস এখনই: refused, timeout আর reset-এর মানে আলাদা করে চেনা; outbound HTTP-তে একটা client বারবার ব্যবহার করা; আর retry করার আগে ভাবা "দুবার হলে কী হবে"। নিজের TCP বা UDP protocol লেখার দরকার সম্ভবত কখনো পড়বে না।
+
+## সাধারণ ভুল
+
+1. **TCP-র একটা data event-কে একটা পুরো message ভাবা।** Framing ছাড়া JSON.parse মাঝে মাঝে ভাঙবে, শুধু load-এ, যখন debug করা সবচেয়ে কঠিন।
+2. **"TCP নির্ভরযোগ্য, তাই timeout লাগবে না।"** Server চুপ হয়ে গেলে TCP অনেকক্ষণ অপেক্ষা করতে পারে। App-এর নিজের timeout লাগে (<LessonLink id="m12-l01-timeouts" />)।
+3. **Connection reset-এর পর অন্ধভাবে retry।** কাজ হয়তো হয়ে গেছে। দুবার order, দুবার charge।
+4. **প্রতিটা request-এ নতুন connection।** Handshake, slow start আর port ফুরানো: তিন দিক থেকে খরচ।
+5. **গুরুত্বপূর্ণ data UDP-তে, নিজের নির্ভরযোগ্যতা ছাড়া।** হারালে কেউ জানবে না।
+6. **ভাবা যে UDP সবসময় দ্রুত।** কোনো loss না থাকলে TCP-র গরম connection-ও প্রায় সমান দ্রুত। UDP-র সুবিধা অপেক্ষা না করায়, গতিতে না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'TCP অনির্ভরযোগ্য IP-র ওপর নির্ভরযোগ্য byte stream বানায়: sequence number, ACK, হারানো packet আবার পাঠানো, ক্রম সাজানো। কিন্তু দেরি দূর করতে পারে না।',
+    'নতুন connection-এ handshake-এ এক round trip, তারপর slow start (10, 20, 40… packet)। তাই keep-alive আর connection pool এত জরুরি।',
+    'একটা হারানো packet তার পরের সবকিছু আটকে রাখে: head-of-line blocking।',
+    'TCP byte stream, message না: message আলাদা করতে framing লাগে। UDP message-এর সীমা রাখে কিন্তু কোনো কথা দেয় না।',
+    'Refused মানে কেউ শুনছে না (request পৌঁছায়নি); timeout বা reset মানে অজানা। TCP-র ACK মানে app-এর সাফল্য না।',
+    'UDP যেখানে দেরিতে আসা data মূল্যহীন: call, game, DNS। QUIC UDP-র ওপর নিজস্ব নির্ভরযোগ্যতা বানায়।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন browser আর server-এর মাঝে একটা নির্ভরযোগ্য byte-এর নল আছে। কিন্তু নলের ভেতরে কী লেখা যাবে? Browser কীভাবে বলে "আমাকে product list দাও", server কীভাবে বলে "পাওয়া যায়নি" বা "তুমি login করোনি"? আর একই connection-এ পরের request কীভাবে পাঠানো হয়?
+
+এই কথোপকথনের ভাষার নাম HTTP। পরের lesson: <LessonLink id="m02-l04-http-basics" />।

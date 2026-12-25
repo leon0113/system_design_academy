@@ -1,0 +1,432 @@
+import { AvroResolveLab, EncodingLab, JsonTrapsLab } from './diagrams';
+import { evolveCode, evolveInput, evolveOutput, evolvePython, formatsCode, formatsInput, formatsOutput, formatsPython, trapsCode, trapsInput, trapsOutput, trapsPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ একই product JSON-এ 44 byte, আর Protocol Buffers-এ 19 byte (<LessonLink id="m03-l03-rpc-grpc" section="6. Message দেখতে কেমন: Protocol Buffers" />)। তখন বলা হয়েছিল কারণটা পরে দেখবে।
+
+এখন দোকানে data অনেক জায়গায় যায়:
+
+- React app-এ product-এর তালিকা।
+- Order service থেকে payment service-এ gRPC call।
+- Cart-টা Redis-এ রাখা, যাতে যেকোনো server পড়তে পারে।
+- প্রতিটা order-এর একটা event, analytics-এর জন্য। দিনে 1 কোটি।
+- MongoDB-তে product-এর document।
+
+প্রতিটা জায়গায় কাউকে না কাউকে ঠিক করতে হয় object-টা কোন রূপে byte হবে। আর ভুল বাছলে সমস্যা আসে চুপচাপ: order id-র শেষ অঙ্ক বদলে যায়, Python service Node-এর লেখা data পড়তে পারে না, বা একটা queue message পুরো server-এর দখল দিয়ে দেয়।
+
+প্রশ্ন: **একই data byte-এ লেখার কয়েকটা উপায় ভেতরে আসলে কী করে, প্রতিটার দাম কী, আর কোন কাজে কোনটা?**
+
+## এক লাইনে উত্তর
+
+Encoding মানে memory-র object-কে byte-এ বদলানো। JSON-এর মতো text format সবাই পড়ে কিন্তু বড় আর সংখ্যা ও binary-তে দুর্বল; Protocol Buffers শুধু field number আর মান লেখে; Avro শুধু মান লেখে আর পড়তে writer-এর schema চায়। Schema-ভিত্তিক binary format ছোট, আর ঠিক নিয়ম মানলে পুরোনো আর নতুন code একে অন্যের data পড়তে পারে।
+
+## সহজ উদাহরণ
+
+তিনভাবে একজন customer-এর তথ্য পাঠানো যায়:
+
+- **চিঠি:** "নাম: Running shoe, দাম: 2499, tag: sports, sale"। প্রতিটা তথ্যের আগে তার নাম। যে কেউ পড়তে পারে, কিন্তু লম্বা। এটা JSON।
+- **ছাপানো form:** ঘরের পাশে নম্বর: 1-এ id, 2-এ নাম, 3-এ দাম। পাঠাও শুধু "2: Running shoe, 3: 2499"। যার কাছে একই form আছে, সে-ই বোঝে। এটা Protocol Buffers।
+- **শুধু মানের লাইন:** "42, Running shoe, 2499, sports, sale"। সবচেয়ে ছোট। কিন্তু কোন form-এর কোন ক্রমে লেখা, সেটা না জানলে পড়াই যায় না। এটা Avro।
+
+উদাহরণ কোথায় মেলে না: কাগজের form মানুষ পড়ে আর ভুল হলে প্রশ্ন করে। Program প্রশ্ন করে না; ভুল form দিয়ে পড়লে চুপচাপ ভুল মান পায়। তাই format বদলানোর নিয়মগুলো এত কড়া।
+
+## ধাপে ধাপে
+
+### 1. Memory থেকে byte, byte থেকে memory
+
+Node.js-এর memory-তে একটা product হলো একটা object: field-গুলো memory-র কোথাও, tags-এর array আরেক জায়গায়, আর তাদের মধ্যে pointer। এই pointer শুধু ওই process-এর ভেতরে অর্থবহ।
+
+File-এ লিখতে, network-এ পাঠাতে বা database-এ রাখতে হলে পুরোটাকে একটা স্বয়ংসম্পূর্ণ byte-এর সারিতে বদলাতে হয়:
+
+- <Term name="Encoding">Memory-র object-কে file-এ লেখা বা network-এ পাঠানোর মতো byte-এর সারিতে বদলানো; একে serialization-ও বলে।</Term>: object থেকে byte।
+- <Term name="Decoding">Encoding-এর উল্টো: byte-এর সারি থেকে আবার memory-র object বানানো; একে parsing বা deserialization-ও বলে।</Term>: byte থেকে object।
+
+Serialization শব্দটা database-এ আরেক অর্থে আসে (transaction-এর isolation, <LessonLink id="m05-l17-serializability" />)। গুলিয়ে না ফেলতে এই lesson-এ encoding বলা হবে।
+
+### 2. ভাষার নিজস্ব format: সুবিধা, আর চারটা বিপদ
+
+প্রায় প্রতিটা ভাষার নিজের একটা উপায় আছে: Python-এ `pickle`, Node.js-এ `v8.serialize`, Java-তে `Serializable`। এক লাইনে যেকোনো object, এমনকি `Map` আর `Date`-ও, byte হয়ে আবার ফেরে।
+
+কিন্তু:
+
+1. **ভাষায় বাঁধা।** Pickle শুধু Python পড়ে। আজ Redis-এ pickle রাখলে কাল Node.js-এর service সেটা পড়তে পারবে না। `v8.serialize`-এর byte এমনকি অন্য V8 version-এও না পড়ার ঝুঁকি আছে।
+2. **নিরাপত্তা।** Object আবার বানাতে decoder-কে যেকোনো class বানাতে বা function ডাকতে দিতে হয়। Byte যদি বাইরে থেকে আসে (user, queue, অন্য service), তাহলে যে byte বানিয়েছে সে বেছে দিতে পারে কোন function চলবে। এভাবে সরাসরি server-এ command চালানো যায়। Code sample 2-এ এটা Python-এ দেখানো হয়েছে।
+3. **Version-এর ভাবনা নেই।** Class-এ একটা field যোগ করলে পুরোনো byte পড়া যাবে কি না, সেটা প্রায়ই কেউ ভাবেনি।
+4. **গতি আর আকার।** দ্রুত লেখার জন্য বানানো, ছোট বা দ্রুত পড়ার জন্য না।
+
+নিয়ম: ভাষার নিজস্ব format শুধু একই process-এর ভেতরে, অল্প সময়ের কাজে। অন্য কোথাও না।
+
+### 3. JSON, XML, CSV: সবাই পড়ে, কিন্তু চার জায়গায় দুর্বল
+
+JSON, XML আর CSV যেকোনো ভাষা পড়তে পারে, আর মানুষও মোটামুটি পড়তে পারে। Browser-এ JSON তৈরি অবস্থায় থাকে, তাই web API-তে JSON-ই প্রধান। কিন্তু চারটা ফাঁদ আছে।
+
+**ফাঁদ 1: সংখ্যা।** XML আর CSV-তে "42" সংখ্যা না লেখা, schema ছাড়া বোঝা যায় না। JSON সংখ্যা আর লেখা আলাদা করে, কিন্তু পূর্ণসংখ্যা আর দশমিক আলাদা করে না, আর কত বড় হতে পারে বলে না।
+
+JavaScript প্রতিটা JSON number পড়ে 64-bit floating point হিসেবে। এতে 2^53 = 9,007,199,254,740,992-এর বেশি পূর্ণসংখ্যা হুবহু রাখা যায় না। Server পাঠাল `9007199254740993`, browser পেল `9007199254740992`। কোনো error নেই। অনেক database আর distributed id-এর system 64-bit id বানায় (<LessonLink id="m10-l17-unique-ids" />), তাই এটা বাস্তব সমস্যা। কিছু বড় API, যেমন Twitter-এর পুরোনো API, একই id সংখ্যা আর string দুভাবেই পাঠাত ঠিক এই কারণে।
+
+সমাধান: বড় id **string** হিসেবে পাঠাও: `"orderId": "9007199254740993"`।
+
+**ফাঁদ 2: binary data।** JSON-এর string Unicode লেখার জন্য; raw byte রাখার জায়গা নেই। তাই ছবি বা file JSON-এ পাঠাতে হলে <Term name="Base64">যেকোনো byte-কে 64টা সাধারণ অক্ষর দিয়ে লেখার উপায়; প্রতি 3 byte 4টা অক্ষর হয়, তাই আকার প্রায় 33% বাড়ে।</Term> করতে হয়। 300 KB-এর ছবি হয় 400 KB।
+
+**ফাঁদ 3: schema ঐচ্ছিক।** JSON Schema আর XML Schema আছে, কিন্তু অনেকে ব্যবহার করে না। তখন কোন field-এ কী, সংখ্যা না string, সেটা code-এ লুকিয়ে থাকে, আর ভুল ধরা পড়ে চলার সময়।
+
+**ফাঁদ 4: CSV-র অস্পষ্টতা।** কোনো schema নেই; একটা নতুন column যোগ করলে সবাইকে হাতে বদলাতে হয়। আর মানের ভেতরে কমা বা নতুন লাইন থাকলে কী হবে, তার নিয়ম আছে, কিন্তু সব parser ঠিকমতো মানে না।
+
+তবুও JSON আর CSV বেশিরভাগ কাজের জন্য যথেষ্ট, বিশেষ করে **দুই প্রতিষ্ঠানের মধ্যে data আদান-প্রদানে**। সেখানে format কত সুন্দর তার চেয়ে বেশি দরকার সবাই একমত হওয়া, আর JSON-এ সবাই একমত।
+
+### 4. Binary JSON: MessagePack আর BSON
+
+শুধু নিজেদের ভেতরের data-র জন্য সবাই-পড়তে-পারে format-এর দরকার কম। তাই JSON-কে binary-তে লেখার অনেক format এসেছে।
+
+<Term name="MessagePack">JSON-এর মতো একই data-কে binary-তে লেখার format; ছোট আর দ্রুত, কিন্তু schema নেই বলে প্রতিটা record-এ field-এর নাম থাকে।</Term>: একটা byte-এ ধরন আর ছোট দৈর্ঘ্য একসাথে। যেমন `a4` মানে "4 byte-এর লেখা", `84` মানে "4টা field-এর object"। আমাদের product JSON-এ 69 byte, MessagePack-এ 50।
+
+কিন্তু schema নেই, তাই `"name"`, `"price"`, `"tags"` প্রতিটা record-এ লিখতেই হয়। লাভ মাত্র 28%, আর পড়ার সুবিধা গেল।
+
+<Term name="BSON">MongoDB-র document রাখার binary format; JSON-এর চেয়ে বেশি type (int64, date, binary, ObjectId) আর দৈর্ঘ্য রাখে, যাতে দ্রুত field খোঁজা যায়।</Term> MongoDB-র নিজের format। এর লক্ষ্য আকার না, গতি আর বাড়তি type: 64-bit integer, date, binary, decimal, ObjectId। প্রতিটা document আর field-এর আগে দৈর্ঘ্য থাকে, যাতে database পুরোটা না পড়েই কোনো field-এ লাফিয়ে যেতে পারে।
+
+দাম: আমাদের product BSON-এ 84 byte, JSON-এর চেয়েও **বড়**। পূর্ণসংখ্যা অন্তত 4 byte, আর array রাখা হয় document হিসেবে, `"0"`, `"1"` key সহ। কোটি document-এর collection-এ তাই লম্বা field-এর নাম একটু হলেও জায়গা খায়।
+
+### 5. Protocol Buffers, byte ধরে ধরে
+
+Protocol Buffers (আর Facebook-এর বানানো Thrift, একই ধারণা) schema চায়। আমাদের product এবার tag সহ:
+
+```proto
+syntax = "proto3";
+
+package shop;
+
+message Product {
+  int32 id = 1;
+  string name = 2;
+  int32 price = 3;
+  repeated string tags = 4;
+}
+```
+
+`{ id: 42, name: "Running shoe", price: 2499, tags: ["sports", "sale"] }` encode করলে 33 byte:
+
+```text
+08 2a                      field 1 (id), varint: 42
+12 0c 52 75 6e ... 65      field 2 (name), length 12: "Running shoe"
+18 c3 13                   field 3 (price), varint: 2499
+22 06 73 70 6f 72 74 73    field 4 (tags), length 6: "sports"
+22 04 73 61 6c 65          field 4 (tags), length 4: "sale"
+```
+
+তিনটা ধারণা:
+
+- **Key:** প্রতিটা field শুরু হয় একটা key দিয়ে: `(field number × 8) + wire type`। Wire type 0 মানে varint, 2 মানে "এরপর দৈর্ঘ্য, তারপর এতগুলো byte"। যেমন field 4, type 2: 4 × 8 + 2 = 34 = `0x22`। এই number-কে বলে <Term name="Field Tag">Protobuf বা Thrift-এর schema-তে প্রতিটা field-এর স্থায়ী number; wire-এ নামের বদলে এটাই যায়, তাই এটা কখনো বদলানো যায় না।</Term>।
+- **Varint:** <Term name="Varint">ছোট সংখ্যাকে কম byte-এ লেখার উপায়: প্রতি byte-এ 7 bit মান, আর উপরের bit বলে আরও byte আছে কি না।</Term> 42 এক byte-এ, 2499 দুই byte-এ; বড় সংখ্যা বেশি byte নেয়।
+- **Repeated:** তালিকার আলাদা ধরন নেই; একই key বারবার আসে।
+
+আর একটা খুঁটিনাটি: proto3-এ মান default হলে (0, খালি লেখা, খালি তালিকা) কিছুই লেখা হয় না। দাম 0 হলে field 3 byte-এ থাকেই না।
+
+Thrift-এর দুটো binary format: BinaryProtocol (varint ছাড়া, বড়) আর CompactProtocol (protobuf-এর প্রায় সমান)। ধারণা একই: নামের বদলে number।
+
+### 6. Field tag আর নিরাপদ বদল
+
+যেহেতু byte-এ শুধু number থাকে, বদলের নিয়মগুলো সেখান থেকেই আসে।
+
+পুরোনো আর নতুন code একসাথে চলবে (<LessonLink id="m03-l03-rpc-grpc" section="13. RPC-তে API বদলানো" />)। দুটো শব্দ:
+
+- <Term name="Backward Compatibility">নতুন code পুরোনো code-এর লেখা data পড়তে পারে।</Term>: নতুন code পুরোনো data পড়ে।
+- <Term name="Forward Compatibility">পুরোনো code নতুন code-এর লেখা data পড়তে পারে, নতুন অংশ বাদ দিয়ে।</Term>: পুরোনো code নতুন data পড়ে।
+
+Protobuf-এ:
+
+- **নাম বদলানো নিরাপদ।** নাম byte-এ যায় না। Code sample 3-এ পুরোনো `.proto`-তে field 2-এর নাম `title`; নতুন byte ঠিকঠাক পড়েছে।
+- **নতুন field, নতুন number: নিরাপদ।** পুরোনো code field 4 চেনে না। Key-এর wire type দেখে বোঝে length-delimited; দৈর্ঘ্য পড়ে ততগুলো byte বাদ দেয়। এটাই forward compatibility।
+- **নতুন field বাধ্যতামূলক করা যায় না।** পুরোনো code সেটা লিখবে না, তাই নতুন code-কে না-থাকা মেনে নিতে হয়। পুরোনো proto2-তে `required` ছিল; proto3 এটা বাদ দিয়েছে ঠিক এই কারণে।
+- **Number কখনো বদলাবে না, আবার ব্যবহারও করবে না।** কোথাও না কোথাও পুরোনো byte পড়ে আছে, যেখানে সেই number-এর পুরোনো অর্থ। Field সরালে `reserved 4;` লিখে রাখো।
+- **Type বদলানো ঝুঁকির।** `int32` থেকে `int64` করলে নতুন code পুরোনো data পড়বে। কিন্তু পুরোনো code 32-bit-এ রাখবে, বড় মান কেটে যাবে।
+- **একক থেকে repeated:** protobuf-এ চলে। নতুন code পুরোনো data-য় 0 বা 1টার তালিকা দেখে; পুরোনো code নতুন data-য় শেষ মানটা দেখে।
+
+### 7. Avro: শুধু মান
+
+<Term name="Avro">Hadoop থেকে আসা binary encoding: schema-তে field number নেই, byte-এ শুধু মান schema-র ক্রমে; পড়তে writer’s schema লাগে।</Term> আরেক রকম। Schema JSON-এ (বা মানুষের জন্য Avro IDL-এ):
+
+```json
+{
+  "type": "record",
+  "name": "Product",
+  "fields": [
+    { "name": "id", "type": "long" },
+    { "name": "name", "type": "string" },
+    { "name": "price", "type": "int" },
+    { "name": "tags", "type": { "type": "array", "items": "string" } }
+  ]
+}
+```
+
+কোনো number নেই। একই product 30 byte:
+
+```text
+54                         id: 42 (zigzag varint)
+18 52 75 6e ... 65         name: length 12, "Running shoe"
+86 27                      price: 2499 (zigzag varint)
+04 0c 73 70 ... 08 73 ...  tags: 2 items, "sports", "sale"
+00                         end of tags
+```
+
+Byte-এ কোনো চিহ্ন নেই কোনটা কোন field বা কোন ধরন। `18` দৈর্ঘ্য না সংখ্যা, schema ছাড়া বোঝার উপায় নেই। Schema-র ক্রমে পড়ে যেতে হয়।
+
+Avro-র সংখ্যা <Term name="Zigzag Encoding">Signed সংখ্যাকে unsigned-এ বদলানোর উপায় (0→0, −1→1, 1→2...), যাতে ছোট negative সংখ্যাও varint-এ ছোট থাকে।</Term> দিয়ে লেখা: 42 হয় 84 (`0x54`), তারপর varint।
+
+### 8. Writer’s schema আর reader’s schema
+
+Avro-র মূল ধারণা: দুটো schema।
+
+- <Term name="Writer's Schema">Avro-তে যে schema দিয়ে data লেখা হয়েছিল; byte পড়তে এটা জানতেই হয়।</Term>: লেখার সময় code যে version জানত।
+- <Term name="Reader's Schema">Avro-তে পড়ার code যে schema আশা করে; writer’s schema-র সাথে নাম মিলিয়ে data এতে বদলানো হয়।</Term>: পড়ার code যা আশা করে।
+
+দুটো এক হতে হবে না, শুধু মিলতে পারতে হবে। পড়ার সময় library দুটো পাশাপাশি রাখে আর **নাম দিয়ে** field মেলায়:
+
+- Writer-এ আছে, reader-এ নেই: বাদ।
+- Reader-এ আছে, writer-এ নেই: reader-এর schema-র default বসে।
+- Reader-এ আছে, writer-এ নেই, default-ও নেই: পড়া যায় না।
+
+তাই নিয়ম: **শুধু default আছে এমন field যোগ বা বাদ দেওয়া যায়।** Default ছাড়া নতুন field যোগ করলে নতুন code পুরোনো data পড়তে পারে না (backward ভাঙে)। Default ছাড়া field সরালে পুরোনো code নতুন data পড়তে পারে না (forward ভাঙে)।
+
+আরও কয়েকটা খুঁটিনাটি:
+
+- Null এমনি হয় না। একটা field null হতে পারলে লিখতে হয় union: `["null", "string"]`, আর default `null` দিতে চাইলে null প্রথমে। বেশি লেখা, কিন্তু কোনটা null হতে পারে তা পরিষ্কার।
+- Field-এর ক্রম বদলালে সমস্যা নেই, কারণ নাম দিয়ে মেলে।
+- নাম বদলানো যায় alias দিয়ে, কিন্তু শুধু এক দিকে: নতুন reader পুরোনো নাম চেনে, পুরোনো reader নতুন নাম চেনে না।
+
+### 9. Avro কোথায় ভালো, আর reader writer’s schema পায় কোথায়
+
+Number না থাকার একটা বড় লাভ: schema **নিজে থেকে বানানো** যায়। ধরো প্রতি রাতে PostgreSQL-এর `orders` table analytics-এর জন্য file-এ export হয়। প্রতিটা column থেকে একটা Avro field, নাম একই। কাল কেউ column যোগ করলে export নতুন schema বানিয়ে নেয়; কাউকে হাতে number বসাতে হয় না। Protobuf-এ এখানে কাউকে মনে রাখতে হতো কোন column কোন number, আর পুরোনো number কখনো আবার দেওয়া যাবে না।
+
+Code generation-ও ঐচ্ছিক। Python বা JavaScript-এর মতো ভাষায় schema হাতে নিয়ে সরাসরি পড়া যায়।
+
+কিন্তু প্রতিটা record-এর সাথে পুরো schema পাঠালে schema data-র চেয়ে বড় হয়ে যায়। তাহলে reader writer’s schema পায় কোথায়?
+
+- **বড় file:** লাখ record, একই schema। File-এর শুরুতে schema একবার।
+- **Database-এ আলাদা আলাদা record:** প্রতিটা record-এর শুরুতে একটা schema version, আর version-এর তালিকা এক জায়গায়।
+- **Network connection:** connect করার সময় দুই পাশ schema ঠিক করে নেয়, পুরো connection-এ সেটাই।
+
+এই "schema-র তালিকা এক জায়গায়" ধারণাটা পরের lesson-এর বড় অংশ (<LessonLink id="m03-l05-schema-evolution" />)।
+
+### 10. কোন কাজে কোনটা
+
+| Format | Schema | Byte-এ field চেনার উপায় | আমাদের product | সবচেয়ে মানায় |
+|---|---|---|---|---|
+| pickle, v8.serialize | না | ভাষার নিজের নিয়ম | ভাষা অনুযায়ী | একই process, অল্প সময় |
+| JSON | ঐচ্ছিক | নাম, লেখা হিসেবে | 69 byte | Browser, public API, partner |
+| MessagePack | না | নাম, binary-তে | 50 byte | JSON-এর জায়গায় ভেতরের ছোট cache বা message |
+| BSON | না | নাম + দৈর্ঘ্য + বেশি type | 84 byte | MongoDB-র ভেতরে |
+| Protocol Buffers | হ্যাঁ, number সহ | Field number | 33 byte | gRPC, ভেতরের service, event |
+| Avro | হ্যাঁ, number ছাড়া | কিছু না, writer’s schema লাগে | 30 byte | বড় data file, Kafka event, database export |
+
+## নিজে চালিয়ে দেখো
+
+একই product চারটা format-এ। প্রতিটা byte-এর দল কী, সেটা রং আর নাম দিয়ে দেখানো; byte-এর ওপর mouse রাখলে বিস্তারিত।
+
+<EncodingLab />
+
+JSON-এর দুটো ফাঁদ নিজে দেখো।
+
+<JsonTrapsLab />
+
+Avro-তে কোন version কোন version-এর data পড়তে পারে।
+
+<AvroResolveLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: 2499 varint-এ।** প্রতি byte-এ 7 bit মান।
+
+<Calc
+  title="2499 → c3 13"
+  steps={[
+    { label: '128 দিয়ে ভাগ', expression: '2499 = 19 × 128 + 67', result: 'নিচের 7 bit = 67, বাকি 19' },
+    { label: 'প্রথম byte: 67, আরও আছে তাই উপরের bit 1', expression: '67 + 128', result: '195 = 0xc3' },
+    { label: 'দ্বিতীয় byte: 19, আর নেই তাই উপরের bit 0', expression: '19', result: '0x13' },
+    { label: 'পড়ার সময় উল্টো', expression: '67 + 19 × 128', result: '2499' },
+  ]}
+/>
+
+Avro-তে একই দাম আগে zigzag: 2499 × 2 = 4998 = 39 × 128 + 6, তাই `86 27`।
+
+**হিসাব 2: order event, দিনে 1 কোটি।** প্রতিটা event আমাদের product-এর মতো আকারের ধরা হলো।
+
+<Calc
+  title="এক বছরে কত জায়গা (gzip ছাড়া)"
+  steps={[
+    { label: 'JSON, দিনে', expression: '10,000,000 × 69 byte', result: '690 MB' },
+    { label: 'Protobuf, দিনে', expression: '10,000,000 × 33 byte', result: '330 MB' },
+    { label: 'Avro, দিনে', expression: '10,000,000 × 30 byte', result: '300 MB' },
+    { label: 'JSON, বছরে', expression: '690 MB × 365', result: '251.85 GB' },
+    { label: 'Protobuf, বছরে', expression: '330 MB × 365', result: '120.45 GB' },
+    { label: 'বাঁচল', expression: '251.85 − 120.45', result: '131.4 GB বছরে, সাথে network আর parse-এর সময়' },
+  ]}
+/>
+
+ছোট app-এ এই পার্থক্য প্রায় কিছুই না। Terabyte-এর ঘরে গেলে format-এর পছন্দ সত্যিই খরচ বদলায়। আর gzip দিলে JSON-এর নামগুলো অনেকটা সংকুচিত হয়, তাই আসল পার্থক্য সাধারণত কম।
+
+**হিসাব 3: Base64।**
+
+<Calc
+  title="300 KB-এর ছবি JSON-এ"
+  steps={[
+    { label: '3 byte-এর দল', expression: '300,000 ÷ 3', result: '100,000টা দল' },
+    { label: 'প্রতিটা দল 4 অক্ষর', expression: '100,000 × 4', result: '400,000 byte' },
+    { label: 'বৃদ্ধি', expression: '(400,000 − 300,000) ÷ 300,000', result: '≈ 33%' },
+  ]}
+/>
+
+**হিসাব 4: JavaScript-এর নিরাপদ সীমা।**
+
+<Calc
+  title="কোথায় ভাঙে"
+  steps={[
+    { label: 'Double-এ পূর্ণসংখ্যার জন্য bit', expression: '52 + 1', result: '53 bit' },
+    { label: 'সীমা', expression: '2^53', result: '9,007,199,254,740,992' },
+    { label: 'সবচেয়ে বড় নিরাপদ', expression: '2^53 − 1', result: '9,007,199,254,740,991 (Number.MAX_SAFE_INTEGER)' },
+    { label: 'তার পরে', expression: '2^53 + 1', result: 'হুবহু রাখা যায় না, পড়া হয় 2^53' },
+  ]}
+/>
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. একই product, চারটা format"
+  code={formatsCode}
+  input={formatsInput}
+  output={formatsOutput}
+  python={formatsPython}
+>
+
+- **JSON:** 69 byte, পড়া যায়।
+- **MessagePack:** 50 byte। Hex-এ খোঁজো `69 64` ("id"), `6e 61 6d 65` ("name"): নামগুলো এখনো আছে।
+- **Protobuf:** 33 byte। নাম নেই; `08`, `12`, `18`, `22` হলো field 1, 2, 3, 4-এর key।
+- **Avro:** 30 byte। Key-ও নেই, শুধু মান।
+- চারটাই decode হয়ে একই object। আর Node.js আর Python-এ byte হুবহু এক।
+
+কোথায় লাগে: কোন format বাছবে ঠিক করার আগে নিজের আসল data দিয়ে এরকম মেপে দেখো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. ভাষার নিজস্ব format আর JSON-এর ফাঁদ"
+  code={trapsCode}
+  input={trapsInput}
+  output={trapsOutput}
+  python={trapsPython}
+>
+
+- **`v8.serialize`:** `Map` আর `Date` ঠিকঠাক ফেরে, কিন্তু byte শুধু V8-এর। একই object JSON-এ: `Map` হয়ে গেল `{}`, কোনো error ছাড়া।
+- **বড় id:** `9007199254740993` পড়া হলো `9007199254740992`। String-এ পাঠানো id ঠিক থাকল।
+- **ছবি:** 300,000 byte হলো 400,000 অক্ষর।
+- Python version-এ pickle-এর বিপদ: byte পড়ার সময়ই একটা function চলে গেল।
+
+কোথায় লাগে: Redis-এ cart রাখা, queue-তে job রাখা, browser-এ id পাঠানো। এই তিন জায়গাতেই এই ভুলগুলো সবচেয়ে বেশি হয়।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Avro-র দুই schema, আর Protobuf-এর অচেনা field"
+  code={evolveCode}
+  input={evolveInput}
+  output={evolveOutput}
+  python={evolvePython}
+>
+
+- **নতুন reader, পুরোনো byte:** currency ছিল না, default `BDT` বসল।
+- **পুরোনো reader, নতুন byte:** currency বাদ গেল।
+- **Writer-এর schema ছাড়া:** পড়তে গিয়ে byte ফুরিয়ে গেল; Avro-র byte নিজে থেকে কিছু বলে না।
+- **Default ছাড়া field:** পুরোনো data নতুন schema-য় পড়াই যায় না।
+- **Protobuf:** পুরোনো `.proto`-র Product field 4 চেনে না, বাদ দিল; field 2-কে নিজের নাম `title`-এ পড়ল।
+
+কোথায় লাগে: যেকোনো জায়গায় যেখানে পুরোনো data থেকে যায় বা দুই version একসাথে চলে: database, file, queue, rolling deploy।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Data byte-এ লেখার উপায়"
+  rows={[
+    {
+      option: 'JSON',
+      benefits: 'সবাই পড়ে, browser-এ তৈরি, debug করা যায়, tool ছাড়াই চলে।',
+      costs: 'বড়; বড় সংখ্যা আর binary-তে দুর্বল; schema ঐচ্ছিক বলে ভুল ধরা পড়ে দেরিতে।',
+      chooseWhen: 'Browser, public API, অন্য প্রতিষ্ঠানের সাথে data, ছোট data।',
+    },
+    {
+      option: 'MessagePack / BSON',
+      benefits: 'JSON-এর মতোই ব্যবহার, schema লাগে না; BSON-এ বাড়তি type আর দ্রুত খোঁজা।',
+      costs: 'নাম থাকেই, তাই লাভ কম (BSON বড়ও হতে পারে); পড়া যায় না।',
+      chooseWhen: 'MongoDB (BSON), বা JSON-এর জায়গায় সামান্য ছোট ভেতরের message।',
+    },
+    {
+      option: 'Protocol Buffers / Thrift',
+      benefits: 'ছোট, দ্রুত, typed code; field number দিয়ে বদলের পরিষ্কার নিয়ম।',
+      costs: 'Schema আর code generation লাগে; number হাতে দিতে আর কখনো না বদলাতে হয়; পড়া যায় না।',
+      chooseWhen: 'gRPC, ভেতরের service, অনেক ভাষা, event।',
+    },
+    {
+      option: 'Avro',
+      benefits: 'সবচেয়ে ছোট; schema নিজে থেকে বানানো যায়; code generation ঐচ্ছিক; বড় file-এ schema একবার।',
+      costs: 'Writer’s schema ছাড়া পড়া অসম্ভব, তাই schema রাখার ব্যবস্থা লাগে।',
+      chooseWhen: 'Database export, data lake, Kafka event, schema ঘনঘন বদলায়।',
+    },
+    {
+      option: 'pickle / v8.serialize',
+      benefits: 'এক লাইনে যেকোনো object।',
+      costs: 'ভাষায় বাঁধা, বাইরের byte-এ বিপজ্জনক, version-এর নিয়ম নেই।',
+      chooseWhen: 'একই process-এর ভেতরে অল্প সময়ের কাজ। অন্য কোথাও না।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Web আর mobile API:** প্রায় সবই JSON।
+- **gRPC:** Protocol Buffers।
+- **MongoDB:** document disk-এ আর network-এ BSON। Node.js driver সেটা তোমার জন্য JavaScript object বানায়।
+- **Kafka আর data pipeline:** Avro বা Protobuf খুব প্রচলিত, schema রাখার আলাদা service-সহ (<LessonLink id="m07-l07-kafka" />)।
+- **Hadoop আর data lake:** Avro file, আর analytics-এর জন্য column-ভিত্তিক Parquet (<LessonLink id="m13-l07-column-storage" />)।
+- **PostgreSQL, MySQL-এর driver:** database-এর নিজের binary protocol; driver সেটা object বানায়।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Format বদলানোর দরকার নেই: API-তে JSON, MongoDB-তে BSON, ঠিক আছে। কিন্তু দুটো জিনিস আজই করো: বড় id string-এ পাঠাও, আর Redis বা queue-তে ভাষার নিজস্ব format (pickle) রেখো না; JSON রাখো।
+
+## সাধারণ ভুল
+
+1. **64-bit id JSON number হিসেবে পাঠানো।** Browser-এ শেষ অঙ্ক বদলায়, কেউ টের পায় না।
+2. **বাইরে থেকে আসা byte-এ pickle বা অন্য ভাষার নিজস্ব decoder।** সরাসরি server দখলের রাস্তা।
+3. **বড় file JSON-এর ভেতরে Base64-এ।** 33% বেশি, আর পুরো file memory-তে।
+4. **JSON-এ `Map`, `Set` বা `Date` পাঠিয়ে ধরে নেওয়া ফিরে আসবে।** `Map` হয় `{}`, `Date` হয় string।
+5. **Protobuf-এ field number বদলানো বা আবার ব্যবহার করা।** পুরোনো data নীরবে ভুল পড়া হয়।
+6. **Avro-তে default ছাড়া field যোগ করা।** পুরোনো সব data পড়া বন্ধ।
+7. **শুধু আকার দেখে format বাছা।** কে পড়বে, কীভাবে debug হবে, কীভাবে বদলাবে, এগুলো প্রায়ই বেশি দামি।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Encoding: memory-র object থেকে byte; decoding উল্টো। ভাষার নিজস্ব format (pickle, v8.serialize) ভাষায় বাঁধা আর বাইরের byte-এ বিপজ্জনক।',
+    'JSON সবাই পড়ে, কিন্তু 2^53-এর বেশি পূর্ণসংখ্যা JavaScript-এ বদলে যায় (বড় id string-এ পাঠাও), binary যায় Base64-এ (+33%), আর schema ঐচ্ছিক।',
+    'MessagePack আর BSON binary, কিন্তু নাম রাখে; BSON-এর লক্ষ্য গতি আর বাড়তি type, আকার না (আমাদের product: JSON 69, BSON 84 byte)।',
+    'Protobuf: key = field number × 8 + wire type, varint, দৈর্ঘ্য; নাম যায় না (33 byte)। নাম বদলানো আর নতুন number-এ field যোগ নিরাপদ; number কখনো বদলাবে না।',
+    'Avro: শুধু মান (30 byte), তাই writer’s schema লাগবেই; reader’s schema-র সাথে নাম মিলিয়ে পড়ে, নেই এমন field-এ default। শুধু default-ওয়ালা field যোগ বা বাদ।',
+    'বাইরে JSON, ভেতরের call-এ Protobuf, বড় data আর নিজে থেকে বানানো schema-য় Avro।',
+  ]}
+/>
+
+## এরপর কী
+
+এই lesson-এ দেখেছ একটা message কীভাবে byte হয়, আর format-এর নিয়ম কী দিয়ে পুরোনো আর নতুন code একে অন্যের data পড়তে পারে।
+
+কিন্তু আসল system-এ প্রশ্নটা বড়। Deploy-এর মাঝখানে অর্ধেক server নতুন code-এ, অর্ধেক পুরোনোতে। Database-এ পাঁচ বছর আগের লেখা record পড়ছে আজকের code। পুরোনো code একটা record পড়ে, বদলে, আবার লেখে, আর নতুন field-টা হারিয়ে যায়। আর Avro-র writer’s schema সবাই পায় কোথায়?
+
+পরের lesson: <LessonLink id="m03-l05-schema-evolution" />।

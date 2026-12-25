@@ -1,0 +1,330 @@
+import { DnsLookupDiagram, TtlLab } from './diagrams';
+import { cacheCode, cacheInput, cacheOutput, cachePython, queryCode, queryInput, queryOutput, queryPython, timeoutCode, timeoutInput, timeoutOutput, timeoutPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ দেখলে, packet পৌঁছায় IP address ধরে: 203.0.113.10। কিন্তু কোনো customer browser-এ সংখ্যা টাইপ করে না। সে লেখে `shop.example.com`।
+
+আর সংখ্যাটা স্থিরও না। আজ দোকান এক server-এ, কাল নতুন machine-এ, নতুন IP। Customer-দের প্রত্যেককে নতুন সংখ্যা জানানো অসম্ভব।
+
+Production-এ এর প্রশ্নগুলো আসে এভাবে:
+
+- "Server বদলালাম, কিছু user নতুনটায় যাচ্ছে, কিছু এখনো পুরোনোটায়। কেন?"
+- "Domain provider-এর panel-এ A, CNAME, MX, TXT: কোনটা কী?"
+- "Server চালু, কিন্তু সবাই বলছে site খুলছে না। পরে দেখা গেল DNS।"
+
+প্রশ্ন: **একটা নাম থেকে সঠিক IP কে, কীভাবে, কত দ্রুত বের করে, আর বদলালে কী হয়?**
+
+## এক লাইনে উত্তর
+
+<Term name="DNS">যে ব্যবস্থা domain নাম (যেমন shop.example.com) থেকে server-এর IP address বের করে দেয়।</Term> এটা একটা বিশাল ভাগ করা ফোনবুক: কেউ একা পুরোটা রাখে না, প্রত্যেকে নিজের অংশের দায়িত্ব নেয়। উত্তর প্রতিটা ধাপে cache-এ রাখা হয় একটা নির্দিষ্ট সময় (TTL) পর্যন্ত, তাই বেশিরভাগ lookup কয়েক ms-এ শেষ হয়, কিন্তু বদল ছড়াতে সময় লাগে।
+
+## সহজ উদাহরণ
+
+ধরো তুমি Dhaka-য় নতুন, আর একটা দোকানের ঠিকানা খুঁজছ। তুমি পাড়ার চায়ের দোকানদারকে জিজ্ঞেস করলে (তোমার resolver)।
+
+- তিনি জানলে সাথে সাথে বলে দেন (cache)।
+- না জানলে তিনি ফোন করেন সিটি কর্পোরেশনে। ওরা বলে "ওই এলাকার অফিসে জিজ্ঞেস করো" (root)। এলাকার অফিস বলে "ওই মার্কেট কমিটিকে জিজ্ঞেস করো" (TLD)। মার্কেট কমিটি ঠিক ঠিকানা দেয় (authoritative)।
+- দোকানদার ঠিকানাটা খাতায় লিখে রাখেন, পরের জনকে আর ফোন করতে হয় না।
+
+**এই তুলনা কোথায় মেলে না:** দোকানদারের খাতার লেখা কখনো নিজে থেকে মোছে না, তাই দোকান সরে গেলে তিনি ভুল ঠিকানা দিতে থাকেন। DNS-এ প্রতিটা উত্তরের গায়ে মেয়াদ লেখা থাকে, সময় শেষে নিজে থেকে মুছে যায়। আর পুরো খোঁজটা মিনিটে না, প্রায় 100-150 ms-এ হয়।
+
+## ধাপে ধাপে
+
+### 1. নামটা আসলে একটা গাছ
+
+`shop.example.com`-কে ডান থেকে পড়ো:
+
+- শেষে একটা অদৃশ্য বিন্দু: **root**, গাছের মাথা।
+- `com`: <Term name="TLD">Top-Level Domain: নামের সবচেয়ে ডানের অংশ, যেমন .com, .org, .bd।</Term>
+- `example`: তোমার কেনা domain। <Term name="Domain Name">মানুষের মনে রাখার মতো নাম, যেমন example.com, যা DNS দিয়ে IP-তে বদলানো হয়।</Term>
+- `shop`: subdomain। তুমি নিজেই যত খুশি বানাতে পারো: `api.example.com`, `cdn.example.com`।
+
+প্রতিটা স্তরের দায়িত্ব আলাদা কারো। Root শুধু জানে কোন TLD কার। `.com` চালানো প্রতিষ্ঠান শুধু জানে `example.com`-এর দায়িত্ব কোন server-এর। আর `example.com`-এর ভেতরের সব নাম তুমি ঠিক করো। এই ভাগের কারণেই কোটি কোটি নাম কোনো একটা কেন্দ্রীয় server ছাড়াই চলে।
+
+### 2. দুই রকম DNS server
+
+একটা customer-এর পক্ষে কাজ করে: <Term name="Recursive Resolver">যে DNS server customer-এর হয়ে পুরো খোঁজ করে আর উত্তর cache-এ রাখে, যেমন ISP-এর DNS বা 1.1.1.1।</Term>
+
+আরেকটা domain-এর মালিকের পক্ষে: <Term name="Authoritative Name Server">যে server-এ একটা domain-এর আসল record লেখা থাকে আর চূড়ান্ত উত্তর দেয়।</Term> তুমি Cloudflare, Route 53 বা domain কেনার জায়গার panel-এ যে record বসাও, সেটা এখানে থাকে।
+
+Resolver খোঁজে, authoritative উত্তর দেয়। Authoritative কখনো অন্য কাউকে জিজ্ঞেস করে না।
+
+### 3. একটা lookup-এর পুরো পথ
+
+1. **Browser-এর cache:** কিছুক্ষণ আগে এই site খুলে থাকলে উত্তর এখানেই।
+2. **OS:** নিজের cache, আর `hosts` file (Windows-এ `C:\Windows\System32\drivers\etc\hosts`, Linux/Mac-এ `/etc/hosts`)। Development-এ এই file-এ নিজের নাম বসিয়ে পরীক্ষা করা যায়।
+3. **Recursive resolver:** OS প্রশ্ন পাঠায় UDP port 53-এ। Resolver-এর cache-এ থাকলে প্রায় 10 ms-এ উত্তর।
+4. **Root:** Cache-এ না থাকলে resolver root-কে জিজ্ঞেস করে। Root বলে ".com-এর server এরা"।
+5. **TLD:** `.com` server বলে "example.com-এর authoritative server এরা"।
+6. **Authoritative:** চূড়ান্ত উত্তর: `203.0.113.10`, সাথে TTL।
+
+ধাপ 4-6-এ প্রতিবার একটা round trip, প্রায় 30-50 ms (দূরত্ব অনুযায়ী)। তাই একদম খালি cache থেকে পুরো খোঁজ প্রায় 100-150 ms।
+
+বাস্তবে root আর TLD প্রায় কখনো জিজ্ঞেস করা হয় না: `.com`-এর server-এর ঠিকানা resolver-এর কাছে দিনের পর দিন cache-এ থাকে। সাধারণত বাকি থাকে শুধু ধাপ 6।
+
+Root server-এর নাম মাত্র 13টা (a থেকে m), কিন্তু পৃথিবীজুড়ে হাজারের বেশি machine। কৌশলটার নাম <Term name="Anycast">একই IP address পৃথিবীর অনেক জায়গার machine থেকে ঘোষণা করা; packet সবচেয়ে কাছের machine-এ পৌঁছায়।</Term> বড় DNS provider আর CDN-ও এটা ব্যবহার করে (<LessonLink id="m02-l09-cdn" />)।
+
+### 4. Record: ফোনবুকের প্রতিটা লাইন
+
+<Term name="DNS Record">Authoritative server-এ রাখা একটা লাইন: নাম, ধরন, মান আর TTL, যেমন shop.example.com A 203.0.113.10 300।</Term>
+
+| ধরন | কী বলে | উদাহরণ |
+|---|---|---|
+| A | নামের IPv4 address | `shop.example.com → 203.0.113.10` |
+| AAAA | নামের IPv6 address | `shop.example.com → 2001:db8::10` |
+| CNAME | এই নাম আরেকটা নামের ডাকনাম | `www.shop.example.com → shop-lb.cloudprovider.net` |
+| NS | এই domain-এর authoritative server কারা | `example.com → ns1.dnshost.net` |
+| MX | এই domain-এর email কোন server নেয় | `example.com → mail.example.com` |
+| TXT | যেকোনো লেখা; সাধারণত মালিকানা প্রমাণ আর email-এর নিরাপত্তা নিয়ম | `example.com → "v=spf1 ..."` |
+
+<Term name="CNAME">একটা DNS record যা বলে এই নাম আরেকটা নামের ডাকনাম; IP জানতে resolver সেই নামটা খোঁজে।</Term> Cloud-এ খুব কাজের: load balancer বা CDN-এর IP provider বদলাতে পারে, কিন্তু নাম বদলায় না। তুমি নামের দিকে CNAME দিলে IP বদল নিয়ে ভাবতে হয় না।
+
+একটা নিয়ম মনে রাখো: domain-এর মূল নামে (`example.com`, যাকে apex বলে) CNAME বসানো যায় না, কারণ সেখানে NS আর অন্য record থাকতেই হয়, আর CNAME-এর পাশে অন্য record রাখা নিষেধ। অনেক provider এর জন্য নিজস্ব ব্যবস্থা দেয় (নাম বিভিন্ন: ALIAS, ANAME, CNAME flattening)।
+
+### 5. TTL: কতক্ষণ মনে রাখবে
+
+প্রতিটা record-এর সাথে একটা <Term name="TTL">Time To Live: একটা data কতক্ষণ রাখা হবে; সময় শেষে নিজে থেকে মুছে যায়।</Term> DNS-এ এটা সেকেন্ডে লেখা, আর মানটা তুমি ঠিক করো। Resolver, OS আর browser সবাই এই সময় পর্যন্ত উত্তর রাখে।
+
+TTL দুই দিকে টানে:
+
+- **লম্বা TTL (1 ঘণ্টা, 1 দিন):** বেশিরভাগ lookup cache থেকে, দ্রুত। Authoritative server-এ খুব কম প্রশ্ন। কিন্তু IP বদলালে সেটা সবার কাছে পৌঁছাতে TTL পর্যন্ত সময়।
+- **ছোট TTL (60 সেকেন্ড):** বদল এক-দুই মিনিটে ছড়ায়। কিন্তু cache কম কাজে লাগে, lookup বেশি, প্রথম request একটু ধীর।
+
+"DNS propagation হতে 24-48 ঘণ্টা লাগে" কথাটা প্রায়ই শুনবে। আসলে কেউ কিছু ছড়ায় না। Authoritative server-এ record সাথে সাথে বদলায়; দেরি হয় কারণ পুরোনো উত্তর মানুষের cache-এ TTL শেষ হওয়া পর্যন্ত থাকে।
+
+দুটো সূক্ষ্ম ব্যাপার:
+
+- **"নাম নেই" উত্তরও cache হয়।** নাম না পেলে উত্তর আসে <Term name="NXDOMAIN">DNS-এর উত্তর "এই নাম নেই"; resolver এই উত্তরও কিছুক্ষণ cache-এ রাখে।</Term> নতুন subdomain-এর record বসানোর আগে কেউ খুললে, record বসানোর পরেও কিছুক্ষণ সে "not found" পেতে পারে। সময়টা zone-এর SOA record-এ লেখা থাকে।
+- **সবাই TTL মানে না।** কিছু resolver খুব ছোট TTL বাড়িয়ে নেয়, কিছু app বা পুরোনো library উত্তর অনেকক্ষণ ধরে রাখে। তাই ছোট TTL-এ ভরসা পুরোপুরি করা যায় না।
+
+### 6. Server বদলানোর সঠিক নিয়ম
+
+TTL-এর আসল ব্যবহার এখানে। ধরো A record-এর TTL এখন 1 দিন।
+
+1. **আগে TTL কমাও**, যেমন 60 সেকেন্ডে। তারপর **পুরোনো TTL-এর সমান সময় অপেক্ষা করো** (এখানে 1 দিন), যাতে সবার কাছে থাকা লম্বা মেয়াদের copy শেষ হয়।
+2. নতুন server চালু করো, সরাসরি IP দিয়ে বা নিজের hosts file-এ নাম বসিয়ে পরীক্ষা করো।
+3. A record বদলাও। এবার বেশিরভাগ customer এক-দুই মিনিটে নতুনটায়।
+4. **পুরোনো server চালু রাখো**, তার traffic দেখো। প্রায় শূন্য হলে বন্ধ করো।
+5. TTL আবার বাড়াও, যেমন 1 ঘণ্টা।
+
+ধাপ 1 বাদ দিলে, IP বদলের পর 24 ঘণ্টা পর্যন্ত কিছু customer পুরোনো server-এ যাবে।
+
+### 7. DNS দিয়ে traffic ভাগ
+
+একটা নামের জন্য একাধিক A record দেওয়া যায়: `203.0.113.10` আর `203.0.113.11`। Resolver ক্রম ঘুরিয়ে দেয়, client সাধারণত প্রথমটা নেয়, তাই traffic মোটামুটি ভাগ হয়। একে round-robin DNS বলে।
+
+আরও উন্নত DNS service প্রশ্নকর্তার অবস্থান দেখে উত্তর দেয়: Asia থেকে প্রশ্ন এলে Singapore-এর IP, Europe থেকে Frankfurt-এর IP। কোনো কোনো service health check করে বন্ধ server-এর IP উত্তর থেকে বাদ দেয়।
+
+কিন্তু DNS load balancer-এর বিকল্প না। কারণ:
+
+- সাধারণ A record server-এর স্বাস্থ্য জানে না।
+- Health check থাকলেও পুরোনো উত্তর cache-এ TTL পর্যন্ত থাকে। বন্ধ server-এ কিছুক্ষণ traffic যেতেই থাকে।
+- ভাগ অসমান: একটা বড় ISP-এর resolver হাজার customer-কে একই উত্তর দেয়।
+
+তাই সাধারণ নকশা দুই স্তরের: DNS ঠিক করে কোন region বা কোন load balancer, আর load balancer ঠিক করে ভেতরের কোন server (<LessonLink id="m04-l01-why-load-balancer" />)। একাধিক region-এ DNS-এর ভূমিকা <LessonLink id="m12-l08-multi-region" />-এ দেখবে।
+
+### 8. DNS কোন রাস্তায় চলে
+
+প্রশ্ন আর উত্তর দুটোই সাধারণত একটা ছোট packet, তাই DNS সাধারণত UDP-তে চলে, port 53। আগে connection খোলার ঝামেলা নেই; উত্তর না এলে client আবার পাঠায়। উত্তর বড় হলে (অনেক record) server জানায় "কেটে দিয়েছি", তখন client TCP-তে আবার চায়। UDP আর TCP-র পার্থক্য পরের lesson-এ (<LessonLink id="m02-l03-tcp-udp" />)।
+
+সাধারণ DNS-এ প্রশ্ন খোলা অবস্থায় যায়: পথের যে কেউ দেখতে পারে তুমি কোন site খুঁজছ। এজন্য এখন encrypted DNS-ও আছে: DNS over HTTPS আর DNS over TLS। অনেক browser নিজে থেকেই এগুলো ব্যবহার করে।
+
+### 9. DNS নষ্ট হলে
+
+DNS request-এর একদম প্রথম ধাপ। তাই এটা নষ্ট হলে server পুরো ঠিক থাকলেও কেউ ঢুকতে পারে না। M01-এ DNS-কে single point of failure-এর তালিকায় রেখেছিলাম (<LessonLink id="m01-l13-single-point-of-failure" />)।
+
+দুই দিক থেকে রক্ষা:
+
+- **Domain-এর মালিক হিসেবে:** anycast-এ চলা managed DNS provider, একাধিক NS record, খুব জরুরি হলে দুটো আলাদা provider। আর যুক্তিসঙ্গত TTL: provider কিছুক্ষণ বন্ধ থাকলেও cache-এ থাকা উত্তর দিয়ে customer ঢুকতে থাকে।
+- **তোমার app যখন client:** Node.js বা Python service যখন অন্য API-তে request পাঠায়, তখন সেও DNS-এর ওপর নির্ভর করে। DNS-এর জন্য ছোট timeout, OS-এ দুটো resolver, আর connection বারবার ব্যবহার (keep-alive), যাতে প্রতি request-এ lookup না লাগে।
+
+**Node.js-এর একটা বিশেষ দিক।** `fetch` বা `http.request` নাম খোঁজে `dns.lookup()` দিয়ে। এটা OS-এর ব্যবস্থা (hosts file সহ) ব্যবহার করে, চলে libuv-এর thread pool-এ (default 4টা thread), আর Node নিজে কোনো উত্তর cache করে না। ধীর DNS-এ অনেকগুলো lookup একসাথে চললে thread pool ভরে যায়, আর একই pool-এ চলা file-এর কাজও আটকে যায়। `dns.resolve4()` আলাদা: সরাসরি DNS server-কে জিজ্ঞেস করে, hosts file দেখে না, thread pool ব্যবহার করে না। Event loop-এর বিস্তারিত M09-এ (<LessonLink id="m09-l05-node-event-loop" />)।
+
+## নিজে চালিয়ে দেখো
+
+প্রথমে একটা নাম প্রথমবার খোঁজার পুরো পথ। ধাপগুলো চালাও, আর প্রতিটা server-এ click করে দেখো সে কী জানে আর কী জানে না।
+
+<DnsLookupDiagram />
+
+এবার TTL নিয়ে খেলো। ছোট TTL বদল দ্রুত ছড়ায়, কিন্তু দাম কোথায়? আর কিছু resolver নিয়ম না মানলে কী হয়?
+
+<TtlLab />
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Resolver-এর cache কতটা বাঁচায়।** ধরো তোমার দোকানের customer আসে 100টা আলাদা resolver দিয়ে, প্রতিটায় মিনিটে গড়ে 10টা lookup। TTL 300 সেকেন্ড। Cache থেকে উত্তর 10 ms, পুরো খোঁজ 130 ms (অনুমান)।
+
+<Calc
+  title="TTL 300 s, প্রতি resolver-এ মিনিটে 10টা lookup"
+  steps={[
+    { label: 'মোট lookup প্রতি ঘণ্টায়', expression: '100 × 10 × 60', result: '60,000' },
+    { label: 'দুই lookup-এর গড় ফাঁক', expression: '60 ÷ 10', result: '6 সেকেন্ড' },
+    { label: 'একটা resolver কতক্ষণ পর পর authoritative-কে জিজ্ঞেস করে', expression: 'TTL + পরের lookup আসার গড় সময় = 300 + 6', result: '306 সেকেন্ড' },
+    { label: 'Authoritative-এ প্রশ্ন প্রতি ঘণ্টায়', expression: '100 × 3,600 ÷ 306', result: '≈ 1,176' },
+    { label: 'Cache থেকে উত্তরের ভাগ', expression: '300 ÷ 6 = 50টা cache থেকে, 1টা খোঁজ → 50 ÷ 51', result: '≈ 98%' },
+    { label: 'গড় DNS সময়', expression: '0.9804 × 10 + 0.0196 × 130', result: '≈ 12.4 ms' },
+  ]}
+/>
+
+60,000 lookup-এর মধ্যে authoritative server দেখে মাত্র প্রায় 1,176টা। TTL 60 করলে প্রশ্ন হয় 100 × 3,600 ÷ 66 ≈ 5,455, আর TTL 0 করলে সবগুলো 60,000। Lab-এ নিজে মিলিয়ে দেখো।
+
+**হিসাব 2: একটা page-এ কতবার DNS।** দোকানের page তিনটা নাম ব্যবহার করে, একটার পর একটা: HTML আসে `shop.example.com` থেকে, তার ভেতরের JavaScript আসে `cdn.example.com` থেকে, আর সেই JavaScript data আনে `api.example.com` থেকে।
+
+<Calc
+  title="তিনটা নাম, একটার পরে আরেকটা জানা যায়"
+  steps={[
+    { label: 'সব cache খালি (নতুন customer, ঠান্ডা resolver)', expression: '3 × 130 ms', result: '390 ms শুধু DNS-এ' },
+    { label: 'Resolver-এ cache আছে', expression: '3 × 10 ms', result: '30 ms' },
+    { label: 'পার্থক্য', expression: '390 − 30', result: '360 ms' },
+  ]}
+/>
+
+কোনো server-এর কাজ শুরু হওয়ার আগেই 0.4 সেকেন্ড চলে যেতে পারে। তাই বড় site কম নাম ব্যবহার করে, আর HTML-এর শুরুতে browser-কে আগেভাগে জানিয়ে দেয়: `<link rel="dns-prefetch" href="https://api.example.com">`। Browser তখন HTML পড়ার সাথে সাথেই নামটা খুঁজে রাখে।
+
+**হিসাব 3: Server বদলের সময়সূচি।** এখনকার TTL 86,400 সেকেন্ড (1 দিন)। শনিবার সকাল 10টায় নতুন server-এ যেতে চাও।
+
+<Calc
+  title="TTL 1 দিন থেকে বদলের পরিকল্পনা"
+  steps={[
+    { label: 'পুরোনো copy শেষ হতে কত সময়', expression: '86,400 সেকেন্ড ÷ 3,600', result: '24 ঘণ্টা' },
+    { label: 'TTL 60-এ নামানোর শেষ সময়', expression: 'শনিবার 10:00 − 24 ঘণ্টা', result: 'শুক্রবার 10:00-এর আগে' },
+    { label: 'IP বদলের পর বেশিরভাগ customer নতুনটায়', expression: '10:00 + 60 সেকেন্ড', result: 'প্রায় 10:01' },
+    { label: 'পুরোনো server চালু রাখা (কিছু resolver TTL মানে না)', expression: 'অন্তত 1 ঘণ্টা, traffic দেখে', result: '11:00-এর পরে বন্ধ' },
+  ]}
+/>
+
+TTL না কমিয়ে শনিবার সরাসরি বদলালে শেষ customer পুরোনো server-এ যেত রবিবার সকাল 10টা পর্যন্ত।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. নিজের হাতে একটা DNS প্রশ্ন, UDP port 53-এ"
+  code={queryCode}
+  input={queryInput}
+  output={queryOutput}
+  python={queryPython}
+>
+
+কোনো DNS library ছাড়া, শুধু UDP socket দিয়ে resolver 1.1.1.1-কে প্রশ্ন পাঠানো হয়েছে। প্রশ্নটা মাত্র কয়েক ডজন byte: একটা id, "পুরো খোঁজ করে দাও" flag, আর নামটা। উত্তরে আসে record, প্রতিটার সাথে TTL।
+
+Output-এ তিনটা জিনিস দেখো:
+
+- `example.com`-এর দুটো A record: একটা নামের একাধিক IP।
+- `www.wikipedia.org` সরাসরি IP দেয়নি, দিয়েছে CNAME `dyna.wikimedia.org`, তারপর তার A record। CNAME-এর TTL প্রায় 1 ঘণ্টা, কিন্তু IP-র মাত্র কয়েক মিনিট: নাম স্থির, IP বদলাতে পারে।
+- নেই এমন নামে `NXDOMAIN`।
+
+পুরো উত্তর এসেছে কয়েক ms-এ, কারণ resolver-এর cache-এ ছিল। তুমি চালালে TTL কম দেখবে, কারণ resolver বলে তার cache-এ আর কত সেকেন্ড বাকি।
+
+কোথায় লাগে: সাধারণত নিজে এভাবে লিখবে না; `dig` বা `nslookup` দিয়ে একই জিনিস দেখবে। কিন্তু একবার নিজে হাতে করলে বোঝা যায় DNS কোনো জাদু না, শুধু একটা ছোট প্রশ্ন আর ছোট উত্তর।
+
+</CodeSample>
+
+<CodeSample
+  title="2. App-এর ভেতরে TTL মেনে DNS cache"
+  code={cacheCode}
+  input={cacheInput}
+  output={cacheOutput}
+  python={cachePython}
+>
+
+`lookup()` প্রথমবার network-এ যায়, উত্তরের সাথে আসা TTL অনুযায়ী মনে রাখে। পরের তিনবার উত্তর আসে map থেকে, প্রায় 0 ms-এ। Demo-তে TTL 2 সেকেন্ডে আটকে রাখা হয়েছে (`MAX_TTL_SECONDS`), তাই 2.1 সেকেন্ড পর আবার network-এ গেছে। 5টা lookup-এ network-এ গেছে মাত্র 2 বার।
+
+TTL-এর একটা সর্বোচ্চ সীমা রাখা ভালো অভ্যাস: কোনো record-এর TTL ভুল করে 1 সপ্তাহ হলেও তোমার app 1 সপ্তাহ পুরোনো IP ধরে রাখবে না।
+
+কোথায় লাগে: যে service প্রতি সেকেন্ডে শত শত বার একই API-তে নতুন connection খোলে। তবে প্রথম সমাধান connection বারবার ব্যবহার করা (keep-alive); তখন lookup এমনিতেই কম লাগে। Node-এ তৈরি package-ও আছে (যেমন `cacheable-lookup`), যা একই কাজ করে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Resolver সাড়া না দিলে, আর দ্বিতীয় resolver কীভাবে বাঁচায়"
+  code={timeoutCode}
+  input={timeoutInput}
+  output={timeoutOutput}
+  python={timeoutPython}
+>
+
+127.0.0.1:5399-এ একটা "মৃত" resolver বানানো হয়েছে: প্রশ্ন নেয়, কখনো উত্তর দেয় না। তারপর তিনটা অবস্থা:
+
+- **শুধু মৃত resolver:** প্রায় 2-3 সেকেন্ড অপেক্ষার পর error। তোমার app-এর প্রতিটা request এই সময় আটকে থাকবে, যদিও যে API-তে যাচ্ছ সেটা পুরো ঠিক।
+- **আগে মৃত, পরে 1.1.1.1:** প্রথমটায় 1 সেকেন্ড timeout, তারপর দ্বিতীয়টা উত্তর দিল। কাজ হলো, কিন্তু ধীরে।
+- **আগে ভালোটা:** কয়েক ms।
+
+শিক্ষা: অন্তত দুটো resolver রাখো, timeout ছোট রাখো, আর কোনটা আগে, সেটাও গুরুত্বপূর্ণ।
+
+কোথায় লাগে: container বা server-এর DNS setting (`/etc/resolv.conf`-এ দুটো `nameserver`), আর এমন service যার সব কাজ অন্য API-র ওপর নির্ভর করে, যেমন payment বা SMS gateway।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="একটা record-এর TTL কত রাখবে"
+  rows={[
+    {
+      option: 'ছোট TTL (60-300 সেকেন্ড)',
+      benefits: 'IP বদল বা failover কয়েক মিনিটে ছড়ায়।',
+      costs: 'Cache কম কাজে লাগে; প্রথম request-এ মাঝে মাঝে পুরো খোঁজ। DNS provider বেশি প্রশ্ন পায় (কেউ কেউ প্রশ্ন অনুযায়ী টাকা নেয়)।',
+      chooseWhen: 'বদলের আগের দিনগুলো, health check-যুক্ত failover record, load balancer-এর নাম।',
+    },
+    {
+      option: 'মাঝারি TTL (1 ঘণ্টা)',
+      benefits: 'প্রায় সব lookup cache থেকে; বদল তবু এক ঘণ্টার মধ্যে।',
+      costs: 'জরুরি বদলে এক ঘণ্টা পর্যন্ত কিছু customer পুরোনো জায়গায়।',
+      chooseWhen: 'বেশিরভাগ সাধারণ website আর API-র record।',
+    },
+    {
+      option: 'লম্বা TTL (1 দিন বা বেশি)',
+      benefits: 'সবচেয়ে কম lookup; DNS provider কিছুক্ষণ বন্ধ থাকলেও cache দিয়ে customer ঢুকতে পারে।',
+      costs: 'ভুল record বা হঠাৎ বদল ঠিক হতে এক দিন পর্যন্ত।',
+      chooseWhen: 'খুব কম বদলায় এমন record: NS, MX, মালিকানা প্রমাণের TXT।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **নতুন project deploy:** domain কিনে A record (বা cloud load balancer-এর দিকে CNAME) বসানো। Vercel, Netlify বা Render ঠিক এটাই করতে বলে।
+- **Email:** MX record ঠিক না থাকলে email আসে না; SPF আর DKIM-এর TXT record না থাকলে তোমার পাঠানো email spam-এ যায়।
+- **মালিকানা প্রমাণ:** Google Search Console, SSL certificate বা অন্য service একটা TXT record বসাতে বলে, প্রমাণ হিসেবে যে domain তোমার।
+- **Server বা provider বদল:** আগে TTL কমানো, পরে বদল, পুরোনোটা কিছুক্ষণ চালু।
+- **Debug:** `nslookup shop.example.com`, বা `dig shop.example.com` (উত্তর, TTL আর কোন server দিল সব দেখায়)। নির্দিষ্ট resolver দিয়ে দেখতে `dig @1.1.1.1 shop.example.com`।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, প্রথম দিনেই: domain-এর A বা CNAME record, আর email পাঠালে SPF/DKIM-এর TXT। TTL-এর পরিকল্পনা লাগবে প্রথমবার server বদলের দিন। App-এর ভেতরে DNS cache লাগে অনেক বেশি traffic-এ, তার আগে keep-alive যথেষ্ট।
+
+## সাধারণ ভুল
+
+1. **বদলের দিনই TTL কমানো।** নতুন TTL শুধু নতুন উত্তরের সাথে যায়; পুরোনো লম্বা copy-গুলো তাদের পুরো মেয়াদ থাকে।
+2. **IP বদলের সাথে সাথে পুরোনো server বন্ধ করা।** Cache-এ থাকা customer-রা এখনো সেখানে যাচ্ছে।
+3. **DNS-কে load balancer ভাবা।** বন্ধ server-এর IP cache-এ থেকে যায়; DNS server-এর ভিড়ও দেখে না।
+4. **Domain-এর মূল নামে CNAME বসানোর চেষ্টা।** নিয়মে নিষেধ; provider-এর ALIAS ধরনের ব্যবস্থা ব্যবহার করো।
+5. **নতুন subdomain record বসানোর আগে পরীক্ষা করা।** "নাম নেই" উত্তর cache হয়ে আটকে থাকে।
+6. **Code-এ IP চিরকালের জন্য লিখে রাখা।** Provider IP বদলালে তোমার app সাথে সাথে ভাঙে। Cache করতে হলে TTL মেনে।
+7. **DNS-কে উপেক্ষা করা।** Domain-এর মেয়াদ শেষ হওয়া বা DNS provider-এর গোলমালেও পুরো site বন্ধ হয়। Domain auto-renew চালু রাখো।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'DNS নামকে IP-তে বদলায়। খোঁজের ক্রম: browser cache → OS (hosts file সহ) → recursive resolver → root → TLD → authoritative।',
+    'Resolver customer-এর হয়ে খোঁজে আর cache করে; authoritative server-এ তোমার record থাকে। Root আর TLD শুধু পরের ধাপ দেখায়।',
+    'Record: A (IPv4), AAAA (IPv6), CNAME (ডাকনাম), NS, MX (email), TXT। Domain-এর মূল নামে CNAME বসে না।',
+    'TTL ঠিক করে উত্তর কতক্ষণ cache-এ থাকবে: লম্বা মানে দ্রুত lookup কিন্তু ধীর বদল। "Propagation" আসলে cache শেষ হওয়া।',
+    'Server বদলের আগে পুরোনো TTL-এর সমান সময় আগে TTL কমাও, আর পুরোনো server কিছুক্ষণ চালু রাখো।',
+    'DNS region বাছতে ভালো, কিন্তু load balancer-এর বিকল্প না। DNS নষ্ট হলে server ঠিক থাকলেও কেউ ঢুকতে পারে না।',
+  ]}
+/>
+
+## এরপর কী
+
+DNS থেকে IP পাওয়া গেল। Browser এবার 203.0.113.10-এর port 443-এ connection খুলবে। কিন্তু আগের lesson-এ দেখেছ, network packet হারায়, ক্রম বদলায়, কোনো কথা দেয় না।
+
+তাহলে browser-এর পাঠানো 14টা packet যে সব পৌঁছেছে, ঠিক ক্রমে, তা কে নিশ্চিত করে? আর DNS কেন ওই ঝামেলা ছাড়াই চলে? পরের lesson: <LessonLink id="m02-l03-tcp-udp" />।

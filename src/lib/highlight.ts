@@ -4,7 +4,7 @@
  */
 import type { HighlighterCore } from 'shiki/core';
 
-export const CODE_LANGUAGES = ['ts', 'tsx', 'js', 'json', 'bash', 'sql', 'nginx', 'yaml', 'dockerfile', 'http', 'text'] as const;
+export const CODE_LANGUAGES = ['ts', 'tsx', 'js', 'json', 'bash', 'sql', 'nginx', 'yaml', 'dockerfile', 'http', 'graphql', 'proto', 'text'] as const;
 export type CodeLanguage = (typeof CODE_LANGUAGES)[number];
 
 let highlighterPromise: Promise<HighlighterCore> | null = null;
@@ -29,6 +29,8 @@ function getHighlighter(): Promise<HighlighterCore> {
         import('shiki/langs/dockerfile.mjs'),
         import('shiki/langs/http.mjs'),
         import('shiki/langs/python.mjs'),
+        import('shiki/langs/graphql.mjs'),
+        import('shiki/langs/proto.mjs'),
       ],
       engine: createJavaScriptRegexEngine(),
     });

@@ -1,0 +1,322 @@
+import { M04ArchitectureDiagram, StickyFlowDiagram, StickyLab } from './diagrams';
+import { impactCode, impactInput, impactOutput, impactPython, signedCode, signedInput, signedOutput, signedPython, stickyCode, stickyInput, stickyOutput, stickyPython } from './code';
+
+## আজকের সমস্যা
+
+দোকানের মূল API stateless, session Redis-এ (<LessonLink id="m01-l12-stateless-stateful" section="4. প্রথম পথ: sticky session" />-এর পরের অংশে সেই সিদ্ধান্ত)। কিন্তু একটা পুরোনো অংশ রয়ে গেছে: seller-দের admin panel, যেটা কয়েক বছর আগে আরেকজন লিখেছিল। সেটা Express-এর default session ব্যবহার করে, যা session রাখে server-এর memory-তে।
+
+একটা server-এ এটা ঠিক চলত। এখন সামনে load balancer আর তিনটা server। Seller-রা অভিযোগ করছে: "Product edit করে save চাপলেই আবার login চায়।" আর live chat-এর জন্য দল Socket.IO চালু করেছে; local-এ চলে, production-এ connection বারবার ভাঙে।
+
+দলের একজন বলল: "Load balancer-এ sticky session চালু করে দাও, এক লাইনের কাজ।" সত্যিই এক লাইনের কাজ। আগের lesson-এর health check আর deploy-এর সাথে মিলিয়ে দেখলে সেই এক লাইনের দাম কত?
+
+প্রশ্ন: **Load balancer কীভাবে একজন user-কে বারবার একই server-এ পাঠায়, কোন কোন ঘটনায় সেটা ভেঙে যায়, আর কখন এটা সত্যিই সঠিক উত্তর?**
+
+## এক লাইনে উত্তর
+
+<Term name="Sticky Session">Load balancer একজন user-এর সব request একই server-এ পাঠায়, যাতে সেই server-এর memory-র session কাজে লাগে।</Term> সাধারণত load balancer প্রথম response-এ নিজের একটা cookie বসায়, পরের request-এ সেটা পড়ে একই server-এ পাঠায়; বিকল্প app-এর cookie বা client-এর IP। এটা state-কে server-এ রেখেই কাজ চালায়, তাই crash, deploy আর scale-এ state হারায় আর ভার অসমান হয়। Login-এর মতো জিনিসে আসল সমাধান shared store; stickiness রাখো সেখানে, যেখানে connection নিজেই কয়েকটা request জুড়ে, বা শুধু গতির জন্য।
+
+## সহজ উদাহরণ
+
+একটা পুরোনো ধাঁচের দর্জির দোকানে তিনজন কারিগর। তোমার মাপ যে কারিগর নিয়েছেন, তিনি সেটা নিজের খাতায় লিখে রাখেন। তাই দোকানের লোক তোমার হাতে একটা টোকেন দেয়: "কারিগর 2"। পরের বার টোকেন দেখিয়ে সোজা তাঁর কাছে।
+
+কারিগর 2 ছুটিতে গেলে? কারিগর 3 তোমাকে দেখেন, কিন্তু তাঁর খাতায় তোমার মাপ নেই; আবার মাপ দিতে হয়। আধুনিক দোকান মাপ রাখে একটা ভাগের খাতায়, তখন যেকোনো কারিগর কাজ করতে পারেন, টোকেনের দরকারই নেই।
+
+উদাহরণ কোথায় মেলে না: কারিগর হঠাৎ উধাও হন না; ছুটি আগে থেকে জানা থাকে, তাই খাতার মাপ আরেকজনকে দিয়ে যাওয়া যায়। Server crash করে কোনো খবর না দিয়ে, memory-র session কাউকে দেওয়ার সুযোগই পায় না। আর একজন customer দিনে দশবার আসেন না, অথচ একজন ভারী user সারাদিন একই server-কে ব্যস্ত রাখতে পারে (অংশ 6)।
+
+## ধাপে ধাপে
+
+### 1. আজকের প্রশ্নটা ঠিক কী
+
+State server-এ থাকলে কেন ভাঙে, সেটা M01-এ দেখেছ: round robin-এ পরের request অন্য server-এ গেলে সেখানে session নেই। তিনটা server হলে প্রতিটা পরের request-এ সেই সম্ভাবনা 2/3 (হিসাব 1)।
+
+আজকের lesson তিনটা প্রশ্নের: load balancer **কীভাবে** user চেনে আর আটকে রাখে, আটকানো server **চলে গেলে** কী হয়, আর এর বদলে কী।
+
+### 2. উপায় 1: load balancer-এর নিজের cookie
+
+সবচেয়ে প্রচলিত। L7 load balancer লাগে, কারণ cookie HTTP-র ভেতরে (<LessonLink id="m04-l02-l4-vs-l7" />)।
+
+1. প্রথম request-এ কোনো load balancer cookie নেই। সে তার সাধারণ নিয়মে (round robin, least connections) একটা server বাছে।
+2. Response ফেরার পথে নিজের একটা <Term name="Cookie">Server-এর পাঠানো ছোট একটা লেখা, যা browser রেখে দেয় আর একই site-এ প্রতিটা request-এর সাথে ফেরত পাঠায়।</Term> যোগ করে: `Set-Cookie: lb=<কোন server>; Path=/; HttpOnly; Secure`।
+3. পরের প্রতিটা request-এ browser সেটা ফেরত পাঠায়। Load balancer দেখে, সেই server সুস্থ থাকলে algorithm না চালিয়েই সেখানে পাঠায়।
+
+কয়েকটা খুঁটিনাটি, যা বাস্তবে গুরুত্বপূর্ণ:
+
+- **মেয়াদ।** Cookie কতক্ষণ থাকবে, তা setting। AWS ALB-এর নিজের cookie-র (AWSALB) মেয়াদ 1 সেকেন্ড থেকে 7 দিন রাখা যায়। App-এর session-এর চেয়ে ছোট রাখলে session থাকতেই user অন্য server-এ চলে যায়।
+- **মানটা গোপন আর যাচাইযোগ্য।** Cookie-তে ভেতরের IP লিখলে network-এর তথ্য বাইরে যায়। আর যাচাই না করলে যে কেউ cookie বদলে নিজের সব request, বা একটা bot-এর সব request, একটা server-এ ফেলতে পারে। তাই load balancer মানটা encrypt বা sign করে (code sample 2)।
+- **Cache-এ না।** যে response-এ এই `Set-Cookie`, সেটা CDN বা অন্য cache-এ জমলে সবাই একই cookie পায়, সবাই একই server-এ। HAProxy-র `cookie SERVERID insert indirect nocache` setting-এর শেষ শব্দটা ঠিক এজন্য।
+
+কোথায় পাবে: AWS ALB-এর duration-based stickiness, HAProxy-র `cookie ... insert`, Nginx-এর paid version-এর `sticky cookie`। Open-source Nginx-এ cookie বসানোর stickiness নেই; সেখানে `ip_hash`, বা একটা cookie-র hash: `hash $cookie_sid consistent`।
+
+<StickyFlowDiagram />
+
+### 3. উপায় 2: app-এর নিজের cookie পড়া
+
+App তো এমনিতেই একটা session cookie (`sid`) দেয়। Load balancer সেটা দেখে মনে রাখতে পারে "এই sid এসেছিল app-2 থেকে", আর পরে সেই sid-ওয়ালা request app-2-এ পাঠায়। AWS ALB-এ এর নাম application-based stickiness; HAProxy app-এর cookie-র মানের সামনে server-এর নাম জুড়ে দিতে পারে (`cookie JSESSIONID prefix`)।
+
+সুবিধা: stickiness আর session একসাথে শুরু আর শেষ হয়; আলাদা মেয়াদ মেলাতে হয় না। দাম: load balancer-কে app-এর cookie-র নাম জানতে হয়, আর app-এর cookie-র ভেতর হাত দেয়।
+
+### 4. উপায় 3: client-এর IP, বা অন্য কোনো পরিচয়ের hash
+
+Cookie না দেখেও আটকানো যায়: client IP-র hash (আগের lesson-এর IP hash)। একমাত্র উপায় যখন load balancer L4, কারণ সে cookie দেখে না। কিন্তু তিনটা সমস্যা:
+
+- **NAT।** <Term name="NAT">Network Address Translation: router অনেক private device-এর packet একটা public IP দিয়ে বাইরে পাঠায়, আর উত্তর ঠিক device-এ ফেরায়।</Term> একটা mobile operator-এর হাজারো user একটা IP-তে, তাই একটা server ভারী।
+- **IP বদলায়।** Wi-Fi থেকে mobile data-য় গেলে user-এর IP বদলায়, server বদলায়, session যায়।
+- **N বদলালে বেশিরভাগ সরে।** তিনটা server-এর একটা গেলে `% 3` হয় `% 2`; শুধু মরা server-এর user না, প্রায় দুই-তৃতীয়াংশ user-এর server বদলায় (code sample 3)। <Term name="Consistent Hashing">Server আর key দুটোকেই একটা বৃত্তের (ring) ওপর hash করে বসানো, আর প্রতিটা key-কে বৃত্তে তার পরের server-এ দেওয়া; একটা server যোগ বা বাদ হলে মোটে প্রায় 1/N key সরে।</Term> হলে এই ক্ষতি অনেক কমে।
+
+L7-এ IP-র বদলে একটা ভালো পরিচয় hash করা যায়: header-এ পাঠানো user id, বা session cookie। Envoy-র ring hash আর Nginx-এর `hash ... consistent` এভাবে চলে।
+
+### 5. আটকানো server চলে গেলে
+
+Sticky cookie একটা অনুরোধ, আদেশ না। Cookie-র server যদি health check-এ বাদ পড়ে (<LessonLink id="m04-l04-health-checks-failover" section="6. চলমান request-এর কী হয়" />), load balancer নতুন server বাছে আর cookie বদলে দেয়। Code sample 1-এ ঠিক এটা: app-1 crash, পরের request app-3-এ, cookie এখন `lb=app-3`, আর উত্তর `401 not logged in`।
+
+তিনটা ঘটনা আলাদা করে দেখো:
+
+- **Crash:** সেই server-এর সব user-এর session যায়। Cookie-তে তিনটা server-এর একটা গেলে প্রায় এক-তৃতীয়াংশ।
+- **Scale in:** রাতে traffic কমায় একটা server বন্ধ, তার user-রা logout। Drain চলমান request বাঁচায়, memory-র session না।
+- **Rolling deploy:** একে একে সব server restart। শেষে **সবার** session গেছে। বাঁচানোর একমাত্র উপায় প্রতিটা server-কে তার session-গুলো নিজে থেকে শেষ হওয়া পর্যন্ত চালু রাখা: নতুন user নেবে না, পুরোনো sticky user-রা আসবে। HAProxy-তে server-কে "drain" অবস্থায় রাখলে ঠিক এটা হয়। কিন্তু session 30 মিনিট নিষ্ক্রিয় থাকলে তবে শেষ হলে, প্রতিটা server-এর জন্য অন্তত 30 মিনিট (হিসাব 3)।
+
+### 6. দাম: অসমান ভার আর ধীর scale out
+
+Stickiness থাকলে load balancer-এর algorithm চলে শুধু প্রথম request-এ। তারপর সে আর বাছে না, শুধু পাঠায়। ফলে:
+
+- **ভারী user যেখানে, ভার সেখানে।** একজন reseller সারাদিন হাজার product upload করলে তার server ভারী থাকে, least connections কিছু করতে পারে না।
+- **নতুন server ধীরে ভাগ পায়।** Sale-এ server যোগ করলে পুরোনো user-রা পুরোনো server-এ আটকে থাকে; নতুন server পায় শুধু নতুন session। Session গড়ে 20 মিনিট হলে 5 মিনিটে নতুন server-এর ভাগ মাত্র 6.25%, পুরো 25% পেতে 20 মিনিট (হিসাব 2)। এটা L4-এর লম্বা connection-এর সমস্যার মতোই, শুধু connection-এর বদলে session।
+- **Hot spot টিকে থাকে।** একটা server ধীর হলে তার user-রা সেখানেই থাকে, যতক্ষণ না server পুরোপুরি বাদ পড়ে।
+
+নিচের lab-এ চারটা পদ্ধতি চারটা ঘটনায় পাশাপাশি দেখো।
+
+<StickyLab />
+
+### 7. কখন stickiness সত্যিই ঠিক
+
+**এক logical connection, কয়েকটা HTTP request।** Socket.IO শুরুতে HTTP long polling দিয়ে connect করে, তারপর WebSocket-এ উঠতে চেষ্টা করে। Polling-এর প্রতিটা request আলাদা HTTP request, কিন্তু সবগুলো একই connection-এর অংশ, যার state একটা server-এ। এগুলো ভিন্ন server-এ গেলে connection ভাঙে: আজকের সমস্যার দ্বিতীয় অংশ। তাই কয়েকটা server-এ Socket.IO চালাতে হয় sticky session চালু করো, নয়তো শুধু WebSocket transport ব্যবহার করো। শুধু WebSocket হলে একটা TCP connection নিজেই একটা server-এ থাকে, stickiness লাগে না। তবে connection ভাঙলে client যেকোনো server-এ ফেরে, তাই server-দের মধ্যে message পৌঁছানোর ব্যবস্থা লাগে: <LessonLink id="m08-l04-scaling-websockets" />।
+
+**শুধু গতির জন্য, ঠিক থাকার জন্য না।** একটা server-এর memory-তে একটা user-এর বা একটা product-এর data গরম আছে; একই server-এ গেলে দ্রুত, অন্য server-এ গেলেও ঠিক উত্তর, শুধু একটু ধীর। এখানে দুটো শব্দ কাজে লাগে:
+
+- <Term name="Hard Affinity">একই server-এ যাওয়ার ওপর ঠিক থাকা নির্ভর করে: অন্য server-এ গেলে কিছু ভাঙে, যেমন session হারায়।</Term>
+- <Term name="Soft Affinity">একই server-এ যাওয়া শুধু গতির জন্য পছন্দ; অন্য server-এ গেলেও ঠিক উত্তর আসে, শুধু একটু ধীর।</Term>
+
+নিয়ম: soft affinity ঠিক আছে, hard affinity এড়াও। Soft affinity-র জন্য user id বা key-র consistent hash ভালো, যাতে server বদলালে অল্পই সরে।
+
+**অন্যান্য:** একটা game room বা একটা collaborative document-এর সব খেলোয়াড় একই server-এ রাখা (সেখানে state আসলে room-এর); আর পুরোনো app-কে shared store-এ সরানোর মাঝের সময়টা (অংশ 8)।
+
+### 8. Sticky থেকে বের হওয়ার পথ
+
+Admin panel-এর session এক ধাক্কায় Redis-এ সরালে deploy-এর মুহূর্তে সবাই logout। ধাপে ধাপে করা যায়:
+
+1. **দুই জায়গায় লেখো:** নতুন version প্রতিটা session memory আর <Term name="Session Store">সব app server-এর ভাগের একটা জায়গা (যেমন Redis), যেখানে session রাখা হয়, যাতে যেকোনো server যেকোনো user-কে চিনতে পারে।</Term> দুই জায়গাতেই রাখে; পড়ে memory থেকে, না পেলে Redis থেকে। Stickiness চালু থাকে। এই deploy-এ একবার logout হয়, কিন্তু সেটাই শেষবার।
+2. **অপেক্ষা,** এক session-এর পুরো মেয়াদ। এখন প্রতিটা সক্রিয় session Redis-এও আছে।
+3. **শুধু Redis থেকে পড়ো,** আর load balancer-এ stickiness বন্ধ করো।
+4. **Algorithm বদলাও:** এখন least outstanding requests সত্যিই কাজ করে, কারণ প্রতিটা request আবার বাছাই হয়।
+
+তার আগে Redis-এর দিকটা ঠিক করো: copy রাখা, session-এ TTL, আর ছোট timeout, যাতে ধীর Redis সব request আটকে না দেয়। Login state client-এর কাছে রাখার আরেক পথ, signed token, M01-এ দেখেছ; পুরো আলোচনা <LessonLink id="m14-l02-jwt" />-এ।
+
+### 9. M04-এর শেষে দোকান
+
+Module-এর শুরুতে ছিল একটা app server। এখন:
+
+```text
+Customer ──▶ DNS (একটা ঠিকানা)
+         ──▶ L7 load balancer, managed: TLS, least outstanding requests,
+             /health প্রতি 10 s + passive check, deploy-এ drain, sticky নেই
+         ──▶ app × 4 (N+1, stateless, graceful shutdown)
+                 ├──▶ Redis (session)
+                 └──▶ database (এখনো একটা)
+```
+
+প্রতিটা সিদ্ধান্তের পেছনে একটা lesson: কেন load balancer (1), কেন L7 (2), কোন নিয়ম (3), কীভাবে মরা server সরে (4), আর কেন sticky নেই (5)। বাকি দুর্বল জায়গা একটাই: database। প্রতিটা request শেষে তার কাছেই যায়, আর সে একা।
+
+<M04ArchitectureDiagram />
+
+## নিজে চালিয়ে দেখো
+
+উপরে দুটো diagram আর একটা lab।
+
+1. Sticky lab-এ "Sticky নেই, session memory-তে", স্বাভাবিক দিন: কত % request-এ "login করুন" দেখায়? 4র্থ server যোগ করলে?
+2. "Load balancer cookie": app-2 crash-এ কতজন logout? Rolling deploy-এ?
+3. "IP hash": স্বাভাবিক দিনেই ভার কতটা অসমান? Crash-এ কতজন logout, cookie-র তুলনায়?
+4. Cookie-তে "4র্থ server যোগ": নতুন server কত পায়? "session Redis-এ" দিয়ে একই ঘটনা দেখো।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: sticky ছাড়া memory-র session, আর sticky থাকলে একটা crash।** তিনটা server। একটা কেনাকাটায় login, তারপর আরও 4টা request। 30,000 user logged in।
+
+<Calc
+  title="Session কতবার হারায়"
+  steps={[
+    { label: 'পরের একটা request login-এর server-এ যাওয়ার সম্ভাবনা', expression: '1 ÷ 3', result: '≈ 33%' },
+    { label: 'পরের 4টাই সেখানে', expression: '(1/3)⁴ = 1 ÷ 81', result: '≈ 1.2%' },
+    { label: 'মানে প্রায় সবার কেনাকাটা মাঝপথে ভাঙে', expression: '100% − 1.2%', result: '≈ 98.8%' },
+    { label: 'Sticky cookie, একটা server crash', expression: '30,000 ÷ 3', result: '10,000 logout' },
+    { label: 'IP hash (% 3 থেকে % 2), একটা crash', expression: 'code sample 3', result: '20,052 logout (66.8%)' },
+  ]}
+/>
+
+Sticky cookie প্রতিদিনের ভাঙন থামায়, কিন্তু ঘটনার দিনে এক-তৃতীয়াংশ user হারায়। IP hash সেই দিনে দ্বিগুণ হারায়।
+
+**হিসাব 2: sale-এর মাঝে server যোগ।** প্রতিটা server সর্বোচ্চ 140 request/s (অনুমান)। Traffic 400 request/s। Session গড়ে 20 মিনিট, সমানভাবে শুরু হয়।
+
+<Calc
+  title="4র্থ server যোগের পরে পুরোনোদের ভার"
+  steps={[
+    { label: 'যোগের আগে, প্রতিটায়', expression: '400 ÷ 3', result: '≈ 133 (95%)' },
+    { label: 'Shared store: যোগের সাথে সাথে', expression: '400 ÷ 4', result: '100 (71%)' },
+    { label: 'Sticky: 0 মিনিটে নতুনটা পায়', expression: '0 ÷ 20 × 1/4', result: '0%' },
+    { label: 'Sticky: 10 মিনিটে নতুনটা পায়', expression: '10 ÷ 20 × 1/4', result: '12.5% = 50 req/s' },
+    { label: 'তখন পুরোনো প্রতিটায়', expression: '(400 − 50) ÷ 3', result: '≈ 117 (83%)' },
+    { label: 'Sticky: 20 মিনিটে', expression: '20 ÷ 20 × 1/4', result: '25% = 100 req/s' },
+  ]}
+/>
+
+Shared store-এ নতুন server সাথে সাথে চাপ কমায়। Sticky-তে প্রথম 10 মিনিট পুরোনোরা 83-95%-এ; traffic যদি আরও বাড়তে থাকে, relief আসার আগেই তারা পড়তে পারে।
+
+**হিসাব 3: deploy-এ session বাঁচাতে কত সময়।** Session 30 মিনিট নিষ্ক্রিয় থাকলে শেষ হয়। প্রতিটা server-কে drain অবস্থায় রাখতে হবে যতক্ষণ না তার শেষ sticky user-এর session শেষ হয়।
+
+<Calc
+  title="Session না হারিয়ে rolling deploy"
+  steps={[
+    { label: 'প্রতিটা server-এর অপেক্ষা, অন্তত', expression: 'session-এর নিষ্ক্রিয় মেয়াদ', result: '30 মিনিট' },
+    { label: '3টা server, একে একে', expression: '3 × 30', result: '90 মিনিট' },
+    { label: 'দিনে 4টা deploy', expression: '4 × 90', result: '360 মিনিট = 6 ঘণ্টা' },
+    { label: '10টা server হলে, একটা deploy', expression: '10 × 30', result: '300 মিনিট = 5 ঘণ্টা' },
+  ]}
+/>
+
+আর সক্রিয় user-এর session শেষই হয় না, তাই বাস্তবে আরও বেশি। কোনো দলই এটা মেনে নেয় না; তারা হয় প্রতিটা deploy-এ user-দের logout হতে দেয়, নয় session server থেকে বের করে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. একটা sticky cookie load balancer, আর তিনটা পদ্ধতির তুলনা"
+  code={stickyCode}
+  input={stickyInput}
+  output={stickyOutput}
+  python={stickyPython}
+>
+
+- **Sticky নেই, memory:** login app-1-এ, পরের দুটো app-2 আর app-3-এ: দুটোই 401।
+- **Sticky cookie, memory:** login-এর response-এ `lb cookie -> app-1`, তারপর সব app-1-এ, 200। app-1 crash-এর পর load balancer cookie বদলে app-3 দেয়, আর উত্তর 401: session app-1-এর memory-র সাথেই গেছে।
+- **Sticky নেই, shared store:** যেকোনো server, crash-এর পরেও, সবসময় 200।
+
+কোথায় লাগে: load balancer-এর stickiness ভেতরে ঠিক এটাই করে। নিজের app-এ shared store-এর সংস্করণ মানে Node.js-এ `express-session`-এর সাথে একটা Redis store, Python-এ Redis-এ session রাখা।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Load balancer-এর cookie sign করা"
+  code={signedCode}
+  input={signedInput}
+  output={signedOutput}
+  python={signedPython}
+>
+
+- **সৎ client:** cookie যাচাই হয়, app-2।
+- **app-3 লিখে বদলানো বা বানানো cookie:** signature মেলে না, বাতিল, সাধারণ নিয়মে server বাছা।
+- **Pool থেকে সরে যাওয়া server:** signature ঠিক হলেও আর মানা হয় না।
+- তুলনা করা হয় constant-time function দিয়ে (`timingSafeEqual`, `compare_digest`), যাতে সময় মেপে signature আন্দাজ করা না যায়।
+
+কোথায় লাগে: নিজের load balancer বা gateway-তে stickiness লিখলে; managed load balancer এটা নিজে করে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. কোন ঘটনায় কতজন logout"
+  code={impactCode}
+  input={impactInput}
+  output={impactOutput}
+  python={impactPython}
+>
+
+- **Crash:** cookie-তে 10,000; IP hash-এ 20,052, কারণ `% 3` থেকে `% 2`।
+- **Rolling deploy:** দুটোতেই 30,000; shared store-এ 0।
+- **Scale out:** IP hash-এ 75% সরে; cookie-তে কেউ সরে না, কিন্তু নতুন server 20 মিনিটে গিয়ে পুরো ভাগ পায়।
+
+কোথায় লাগে: "sticky চালু করে দিই" প্রস্তাবের সামনে সংখ্যা রাখতে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="State server-এ রেখে আটকানো, নাকি state বের করা"
+  rows={[
+    {
+      option: 'Load balancer cookie (sticky)',
+      benefits: 'Code না বদলে memory-র session চলে; browser-কে চেনে, NAT-এ সমস্যা নেই।',
+      costs: 'Crash, scale in আর deploy-এ session যায়; নতুন server ধীরে ভাগ পায়; ভার অসমান; L7 লাগে।',
+      chooseWhen: 'পুরোনো app সরানোর মাঝের সময়; Socket.IO polling।',
+    },
+    {
+      option: 'App-এর cookie পড়া',
+      benefits: 'Stickiness আর session-এর মেয়াদ এক।',
+      costs: 'উপরের সব দাম; load balancer-কে app-এর cookie জানতে হয়।',
+      chooseWhen: 'Session-এর মেয়াদ লম্বা আর বদলায়।',
+    },
+    {
+      option: 'IP hash',
+      benefits: 'Cookie ছাড়াই, L4-এও চলে।',
+      costs: 'NAT-এ অসমান; IP বদলালে ভাঙে; % N-এ একটা crash-এ প্রায় দুই-তৃতীয়াংশ সরে।',
+      chooseWhen: 'L4-এ, HTTP না এমন protocol-এ; সম্ভব হলে consistent hashing।',
+    },
+    {
+      option: 'Shared session store (Redis)',
+      benefits: 'যেকোনো server যেকোনো user; crash আর deploy-এ কেউ logout না; ভালো algorithm চলে।',
+      costs: 'প্রতি request-এ একটা lookup; Redis নিজে জরুরি অংশ, তার copy লাগে।',
+      chooseWhen: 'Login session আর প্রায় সব user state-এর জন্য default।',
+    },
+    {
+      option: 'Soft affinity (consistent hash)',
+      benefits: 'Local cache গরম থাকে; server বদলালেও ঠিক উত্তর।',
+      costs: 'একটু অসমান; লাভ মেপে দেখতে হয়।',
+      chooseWhen: 'শুধু গতির জন্য, ঠিক থাকা যার ওপর নির্ভর করে না।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cloud load balancer:** target group-এ stickiness চালু-বন্ধ, duration-based বা application-based।
+- **Kubernetes:** Service-এ `sessionAffinity: ClientIP` (IP ধরে); Ingress controller-এ cookie affinity।
+- **Socket.IO আর পুরোনো long polling app:** sticky session প্রায় বাধ্যতামূলক, যদি polling চালু থাকে।
+- **পুরোনো PHP বা Java app:** server-এর memory বা disk-এ session; প্রথম পদক্ষেপ sticky, পরের পদক্ষেপ shared store।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** সাধারণত না। একদম শুরু থেকে session রাখো Redis-এ (`express-session` আর একটা Redis store), বা একটা server হলেও এমনভাবে লেখো যাতে পরে সরানো যায়। Socket.IO ব্যবহার করলে আর একের বেশি server চালালে, তখন sticky চালু করো বা শুধু WebSocket transport রাখো।
+
+## সাধারণ ভুল
+
+1. **Login session-এর স্থায়ী সমাধান হিসেবে sticky।** প্রতিটা deploy-এ সবাই logout।
+2. **Cookie-র মেয়াদ session-এর চেয়ে ছোট।** Session থাকতেই user অন্য server-এ গিয়ে logout।
+3. **Sticky cookie-ওয়ালা response CDN-এ cache হওয়া।** সবাই একই server-এ।
+4. **Cookie যাচাই না করা, বা তাতে ভেতরের IP লেখা।** Client নিজের server বাছে, network-এর তথ্য ফাঁস।
+5. **IP hash, mobile user-দের দেশে।** একটা operator-এর NAT IP-তে বিশাল অংশ, একটা server ভারী।
+6. **"Sticky আছে, তাই least connections লাগবে না" ভাবা।** উল্টো: sticky থাকলে algorithm শুধু প্রথম request-এ চলে।
+7. **Socket.IO কয়েকটা server-এ, sticky ছাড়া, polling চালু।** Connection বারবার ভাঙে, local-এ ধরা পড়ে না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Sticky session: load balancer সাধারণত নিজের cookie বসিয়ে, বা app-এর cookie বা IP দেখে একজন user-কে একই server-এ ফেরায়; algorithm চলে শুধু প্রথম request-এ।',
+    'Cookie-র মেয়াদ session-এর সাথে মেলাও, মান sign বা encrypt করো, আর সেই response cache হতে দিও না।',
+    'আটকানো server গেলে load balancer নতুন server আর নতুন cookie দেয়, কিন্তু memory-র session যায়: crash-এ এক-তৃতীয়াংশ, IP hash-এ প্রায় দুই-তৃতীয়াংশ, rolling deploy-এ সবাই।',
+    'দাম আরও: ভারী user-রা এক জায়গায়, নতুন server শুধু নতুন session পায় (20 মিনিটের session-এ পুরো ভাগ পেতে 20 মিনিট)।',
+    'সত্যিকার জায়গা: এক connection কয়েকটা request জুড়ে (Socket.IO polling), আর soft affinity, যেখানে শুধু গতি নির্ভর করে, ঠিক থাকা না।',
+    'Login-এর মতো state-এ সমাধান shared store; ধাপে ধাপে দুই জায়গায় লিখে sticky থেকে বের হও।',
+  ]}
+/>
+
+## এরপর কী
+
+M04 এখানে শেষ। App server-এর স্তর এখন ভালো অবস্থায়: চারটা stateless copy, যেকোনোটা মরলে বা বদলালে কেউ টের পায় না, আর traffic বাড়লে আরেকটা যোগ করলেই হয়।
+
+কিন্তু চারটা server-ই প্রতিটা request-এ একই database-এ যায়। Server আটটা করলে database-এর ওপর চাপ দ্বিগুণ, কিন্তু database একটাই। সে কীভাবে data রাখে, কোন query কেন ধীর, কখন SQL আর কখন NoSQL, আর একটা database কীভাবে কয়েকটা হয়: সেই গল্প পরের module-এ।
+
+পরের lesson: <LessonLink id="m05-l01-sql-vs-nosql" />।

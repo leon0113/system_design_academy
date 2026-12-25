@@ -1,0 +1,95 @@
+{
+  "lessonId": "m02-l10-request-journey",
+  "scenes": [
+    {
+      "id": "enter",
+      "file": "enter.mp3",
+      "textHash": "d41b5eff798ce703",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 15.31,
+      "generatedAt": "2026-12-24T21:26:43.371Z"
+    },
+    {
+      "id": "dns",
+      "file": "dns.mp3",
+      "textHash": "aea64c7f53c9541c",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 20.92,
+      "generatedAt": "2026-12-24T21:26:49.756Z"
+    },
+    {
+      "id": "connect",
+      "file": "connect.mp3",
+      "textHash": "9a147a1e144c6169",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 17.87,
+      "generatedAt": "2026-12-24T21:26:56.163Z"
+    },
+    {
+      "id": "html",
+      "file": "html.mp3",
+      "textHash": "07923e0d5d077fb4",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 18.29,
+      "generatedAt": "2026-12-24T21:27:03.602Z"
+    },
+    {
+      "id": "assets",
+      "file": "assets.mp3",
+      "textHash": "70528e68997b271a",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 11.31,
+      "generatedAt": "2026-12-24T21:27:07.769Z"
+    },
+    {
+      "id": "api",
+      "file": "api.mp3",
+      "textHash": "5a358793be191f3a",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 17.24,
+      "generatedAt": "2026-12-24T21:27:14.424Z"
+    },
+    {
+      "id": "total",
+      "file": "total.mp3",
+      "textHash": "be9b162eabe96c4e",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 15.31,
+      "generatedAt": "2026-12-24T21:27:19.170Z"
+    },
+    {
+      "id": "second-visit",
+      "file": "second-visit.mp3",
+      "textHash": "11dba77a2ba1609f",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 15.88,
+      "generatedAt": "2026-12-24T21:27:24.440Z"
+    },
+    {
+      "id": "recap",
+      "file": "recap.mp3",
+      "textHash": "50de0aee8d2d19cf",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 14.45,
+      "generatedAt": "2026-12-24T21:27:30.972Z"
+    }
+  ]
+}

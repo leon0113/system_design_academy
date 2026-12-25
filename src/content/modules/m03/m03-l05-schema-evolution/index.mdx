@@ -1,0 +1,353 @@
+import { LostFieldLab, RegistryFlowDiagram, RollingDeployLab } from './diagrams';
+import { lostfieldCode, lostfieldInput, lostfieldOutput, lostfieldPython, registryCode, registryInput, registryOutput, registryPython, unknownCode, unknownInput, unknownOutput, unknownPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ দেখেছ একটা message কীভাবে byte হয়, আর format-এর কোন নিয়মে পুরোনো আর নতুন code একে অন্যের data পড়তে পারে (<LessonLink id="m03-l04-encoding-formats" section="6. Field tag আর নিরাপদ বদল" />)। সেখানে একটা message, দুটো version।
+
+আসল দোকানে ছবিটা বড়:
+
+- Product-এ `discount` যোগ হচ্ছে। চারটা Node.js server একটা একটা করে নতুন version-এ যাবে, যাতে site বন্ধ না হয়। 10 মিনিট ধরে দুই version একসাথে চলবে, একই MongoDB-তে।
+- Mobile app-এর পুরোনো version মাসের পর মাস কেউ কেউ চালাবে।
+- `orders` collection-এ 2021 সালের order আছে, তখনকার আকারে।
+- Order service প্রতিটা order-এর event queue-তে পাঠায়; analytics আর email service আলাদা দলের, আলাদা দিনে deploy হয়।
+
+প্রশ্ন: **এত version একসাথে চললে কোন বদল নিরাপদ, কে আগে deploy হবে, আর কোথায় data নীরবে হারায়?**
+
+## এক লাইনে উত্তর
+
+<Term name="Schema Evolution">সময়ের সাথে data-র আকার (schema) বদলানো, এমনভাবে যাতে পুরোনো আর নতুন code, পুরোনো আর নতুন data একসাথে চলতে পারে।</Term>-এর মূল কথা: পুরোনো আর নতুন সবসময় একসাথে থাকে, তাই প্রতিটা বদল এমন হতে হবে যাতে নতুন code পুরোনো data পড়ে (backward) আর পুরোনো code নতুন data পড়ে (forward)। কোন দিক ভাঙে সেটা ঠিক করে কে আগে deploy হবে; দুই দিকে ভাঙলে এক ধাপে না করে ধাপে ধাপে।
+
+## সহজ উদাহরণ
+
+একটা অফিসে নতুন form চালু হলো, তাতে একটা নতুন ঘর: "ফোন নম্বর"।
+
+- পুরোনো কর্মীরা নতুন form পেলে নতুন ঘরটা উপেক্ষা করে বাকিটা পড়ে: forward compatibility।
+- নতুন কর্মীরা পুরোনো form পেলে ফোনের ঘর খালি দেখে, "জানা নেই" লিখে কাজ চালায়: backward compatibility, default দিয়ে।
+- কিন্তু একজন পুরোনো কর্মী নতুন form-এর তথ্য পুরোনো form-এ নতুন করে লিখে file-এ রাখল। ফোন নম্বর হারিয়ে গেল, কেউ টের পেল না।
+- আর আলমারিতে দশ বছর আগের form-ও আছে।
+
+উদাহরণ কোথায় মেলে না: মানুষ অদ্ভুত form দেখলে জিজ্ঞেস করে। Program জিজ্ঞেস করে না; চুপচাপ ভুল করে, বা crash করে।
+
+## ধাপে ধাপে
+
+### 1. পুরোনো আর নতুন কেন একসাথে থাকে
+
+তিনটা কারণ, আর তিনটাই এড়ানো যায় না:
+
+1. **Server-এ rolling deploy।** <Term name="Rolling Upgrade">একবারে একটা machine update করা, যাতে বাকিগুলো চালু থেকে কাজ চালিয়ে যায়।</Term> করলে site বন্ধ হয় না, আর নতুন version-এ সমস্যা থাকলে প্রথম server-এই ধরা পড়ে। কিন্তু মাঝের সময়টায় দুই version একসাথে চলে। Deploy মাঝপথে থেমে rollback হলে আরও বেশিক্ষণ।
+2. **Client-এ user-এর ইচ্ছা।** Mobile app বা desktop app কবে update হবে, user ঠিক করে। কেউ কেউ কখনো করে না।
+3. **Database-এ পুরোনো data।** Code 10 মিনিটে বদলায়। কিন্তু 2021 সালে লেখা order এখনো 2021-এর আকারে।
+
+তাই এই lesson-এর দুটো শব্দ বারবার আসবে:
+
+- <Term name="Backward Compatibility">নতুন code পুরোনো code-এর লেখা data পড়তে পারে।</Term>
+- <Term name="Forward Compatibility">পুরোনো code নতুন code-এর লেখা data পড়তে পারে, নতুন অংশ বাদ দিয়ে।</Term>
+
+Backward সাধারণত কম কঠিন: নতুন code লেখার সময় তুমি পুরোনো আকার জানো, দরকার হলে পুরোনোটা পড়ার code রেখে দিতে পারো। Forward কঠিন: পুরোনো code লেখার সময় ভবিষ্যতের বদল জানা ছিল না, তাই তাকে আগে থেকেই এমনভাবে লিখতে হয় যাতে অচেনা জিনিস দেখলে ভেঙে না পড়ে।
+
+### 2. Data কোন পথে যায়, তাই কোন দিক লাগে
+
+Compatibility হলো যে লেখে আর যে পড়ে, তাদের মধ্যের সম্পর্ক। তাই প্রশ্ন: কে লেখে, কে পড়ে?
+
+| পথ | কে লেখে | কে পড়ে | কী লাগে |
+|---|---|---|---|
+| Database | আজকের code | কালকের code, আর deploy-এর মাঝে পুরোনো code | Backward সবসময়; rolling deploy-এ forward-ও |
+| Service call (REST, gRPC) | Client request লেখে, server response লেখে | উল্টো | Server আগে update হয় ধরে: request-এ backward, response-এ forward |
+| Queue বা event | Producer | এক বা অনেক consumer, আলাদা সময়ে | দুটোই, কারণ কে আগে deploy হবে ঠিক থাকে না আর queue-তে পুরোনো message থাকে |
+
+Database-এ লেখা আসলে নিজের ভবিষ্যতের কাছে একটা message পাঠানো। কাল তুমি যে code লিখবে, তাকে আজকের লেখা পড়তে হবে।
+
+Service call আগে দেখেছ (<LessonLink id="m03-l03-rpc-grpc" section="13. RPC-তে API বদলানো" />)। Queue নিয়ে পুরো module আছে (<LessonLink id="m07-l01-why-queue" />)।
+
+### 3. কোন বদল কোন দিকে ভাঙে, আর কে আগে যাবে
+
+আগের lesson-এর নিয়মগুলো একসাথে রাখলে, সাধারণ বদলগুলোর ফল:
+
+| বদল | Protobuf | Avro | JSON (tolerant reader) |
+|---|---|---|---|
+| নতুন field, default সহ | দুই দিকে চলে | দুই দিকে চলে | দুই দিকে চলে |
+| নতুন field, default নেই | Backward ভাঙে | Backward ভাঙে | Backward ভাঙে |
+| Default-ওয়ালা field বাদ | দুই দিকে চলে | দুই দিকে চলে | দুই দিকে চলে |
+| পুরোনো code-এ বাধ্যতামূলক field বাদ | Forward ভাঙে | Forward ভাঙে | Forward ভাঙে |
+| নাম বদল | দুই দিকে চলে | শুধু backward (alias) | দুই দিকে ভাঙে |
+| 32-bit থেকে 64-bit | Forward-এ মান কাটার ঝুঁকি | Forward ভাঙে | Forward-এ 2^53-এর ঝুঁকি |
+| পুরোনো number বা নাম নতুন অর্থে | দুই দিকে ভাঙে | দুই দিকে ভাঙে | দুই দিকে ভাঙে |
+
+এখান থেকে deploy-এর ক্রম আসে:
+
+- **দুই দিকে চলে:** যেকোনো ক্রমে।
+- **শুধু backward চলে (forward ভাঙে):** পুরোনো reader নতুন data পড়তে পারবে না। তাই **আগে সব reader** update, তারপর writer নতুন আকারে লেখা শুরু করে।
+- **শুধু forward চলে (backward ভাঙে):** নতুন reader পুরোনো data পড়তে পারবে না। আগে writer, আর পুরোনো data থাকলে তাকে migrate করতে হবে।
+- **দুই দিকে ভাঙে:** এক ধাপে নিরাপদ উপায় নেই। ধাপে ধাপে করতে হয় (section 6)।
+
+JSON-এর কলামে "tolerant reader" লেখা আছে। মানে <Term name="Tolerant Reader">যে code data পড়ার সময় অচেনা field উপেক্ষা করে আর না-থাকা ঐচ্ছিক field-এ default দেয়, ভেঙে পড়ে না।</Term>। Node.js-এ অনেক validation library-র একটা "strict" mode থাকে যা অচেনা key দেখলে request বাতিল করে। Server-এর সাথে কথা বলা client-এ এটা চালু রাখলে forward compatibility নিজেই ভেঙে দিলে।
+
+নিচের lab-এ একটা বদল বেছে deploy-এর মাঝখানে কী হয় দেখো।
+
+<RollingDeployLab />
+
+### 4. Format রাখে, application হারায়
+
+Protobuf আর Avro অচেনা field নিয়ে নিয়ম মানে। কিন্তু data আরেকটা জায়গা দিয়েও যায়: তোমার নিজের code।
+
+ঘটনা: v2 product-এ `discount` যোগ করেছে, আর v2-এর server একটা product লিখল `{ price: 2499, discount: 10 }`। Deploy-এর মাঝে v1-এর একটা server price বদলাতে চায়। সে document পড়ে নিজের `ProductV1` class-এ রাখে, যেখানে শুধু `_id`, `name`, `price`। Price 1,999 করে, তারপর পুরো object আবার লেখে।
+
+Discount নেই। কোনো error নেই, কোনো log নেই। Deploy শেষে v2 দেখে product-এর discount উধাও।
+
+উপায় তিনটা:
+
+- **শুধু নিজের field বদলাও।** MongoDB-তে `updateOne({ _id: 42 }, { $set: { price: 1999 } })`, SQL-এ `UPDATE products SET price = 1999 WHERE id = 42`। যে field চেনো না, তাকে ছোঁয়াই হলো না।
+- **অচেনা field রেখে দাও।** পুরো document লিখতেই হলে আগেরটা ছড়িয়ে দাও: `{ ...doc, price: 1999 }`। Class-এ রূপ দেওয়ার সময় বাকিটা হারিও না।
+- **Library-র আচরণ test করো।** Code sample 2-এ একই কাজ দুই ভাষায়: Python-এর protobuf অচেনা field 4 রেখে দেয়; এই sample-এর protobufjs version ফেলে দেয়। যে service message পড়ে, বদলে, আবার পাঠায়, তাকে আগে নতুন schema দাও।
+
+<LostFieldLab />
+
+### 5. Data outlives code
+
+একটা database-এ কিছু record 5 মিলিসেকেন্ড আগের, কিছু 5 বছর আগের। Code-এর নতুন version কয়েক মিনিটে পুরোনোটাকে পুরোপুরি সরিয়ে দেয়; database-এর পুরোনো data সরে না, যদি না তুমি নিজে নতুন করে লেখো। এই কথাটাকে বলে "data outlives code": data code-এর চেয়ে বেশিদিন বাঁচে।
+
+উপায়গুলো, সস্তা থেকে দামি:
+
+**ক. এমন বদল যাতে পুরোনো data নতুন করে লেখা না লাগে।** PostgreSQL-এ `ALTER TABLE products ADD COLUMN discount int` পুরোনো row ছোঁয় না; পুরোনো row পড়লে নতুন column `NULL`। PostgreSQL 11 থেকে স্থির default দিলেও (`DEFAULT 0`) পুরো table নতুন করে লেখা হয় না। Format-এর নিয়মের মতোই, database-ও পুরোনো data-কে নতুন schema-র মতো দেখায়।
+
+**খ. পড়ার সময় upgrade।** MongoDB-তে document-এর আকার database আটকায় না (<LessonLink id="m05-l02-data-relationships" />)। তাই প্রতিটা document-এ একটা `schemaVersion` রাখো, আর প্রতি version-এর জন্য একটা ছোট upgrade function:
+
+```ts
+function upgrade(doc) {
+  if ((doc.schemaVersion ?? 1) === 1) doc = { ...doc, currency: 'BDT', schemaVersion: 2 };
+  if (doc.schemaVersion === 2) doc = { ...doc, price: { amount: doc.price, currency: doc.currency }, schemaVersion: 3 };
+  return doc; // the rest of the code only ever sees version 3
+}
+```
+
+পড়ার সময় সব document সর্বশেষ আকারে আসে; লেখার সময় সবসময় সর্বশেষ আকারে লেখা হয়। যে document ছোঁয়া হয়, সেটা ধীরে ধীরে নিজেই নতুন হয়ে যায়। একে বলে <Term name="Lazy Migration">পুরোনো record একবারে না বদলে, পড়ার বা লেখার সময় একটা একটা করে নতুন আকারে তোলা।</Term>।
+
+**গ. পেছনে migration।** পুরোনো আকার query বা index জটিল করলে একটা background job ছোট ছোট batch-এ সব নতুন করে লেখে। বড় collection-এ এটা ঘণ্টার কাজ, আর চলার সময় database-এর ওপর চাপ (হিসাব 2)। শেষ হলে upgrade function-এর পুরোনো ধাপগুলো সরানো যায়।
+
+**ঘ. Archive।** Backup বা data warehouse-এ নেওয়ার সময় data কপি তো হচ্ছেই, তাই সব record এক, সর্বশেষ schema-তে লেখো। একবার লেখা আর পরে না বদলানো এই file-এর জন্য Avro-র file বা column-ভিত্তিক Parquet ভালো (<LessonLink id="m13-l07-column-storage" />)।
+
+### 6. দুই দিকে ভাঙা বদল: expand আর contract
+
+JSON API-তে `price` থেকে `unitPrice` করতে চাও। নাম JSON-এর data-র অংশ, তাই সরাসরি বদলালে পুরোনো app আর পুরোনো code দুই দিকেই ভাঙে।
+
+এক ধাপে না করে <Term name="Expand and Contract">দুই দিকে ভাঙা বদলকে ছোট ছোট compatible ধাপে ভাগ করা: আগে নতুনটা যোগ, দুটোই চালু রাখা, তারপর পুরোনোটা সরানো।</Term>:
+
+1. **Expand:** নতুন field যোগ। Writer দুটোই লেখে: `price` আর `unitPrice`।
+2. **Backfill:** পুরোনো record-এ `unitPrice` ভরো (lazy বা background)।
+3. **Reader সরাও:** সব reader `unitPrice` পড়ে, না থাকলে `price`।
+4. **যাচাই:** log বা metric দিয়ে দেখো কেউ আর `price` পড়ে না (mobile-এ এটা মাসের পর মাস)।
+5. **Contract:** Writer `price` লেখা বন্ধ করে; শেষে field সরাও, Protobuf হলে number `reserved`।
+
+প্রতিটা ধাপ নিজে দুই দিকে compatible, তাই কোনো মুহূর্তে কোনো চালু version ভাঙে না, আর প্রতিটা ধাপ ফেরত নেওয়া যায়। Public API-তে যখন এটাও যথেষ্ট না, তখন version নম্বর লাগে (<LessonLink id="m03-l07-api-versioning" />)।
+
+### 7. Writer’s schema কোথায় থাকে: schema registry
+
+Avro-তে writer’s schema ছাড়া byte পড়া যায় না (<LessonLink id="m03-l04-encoding-formats" section="8. Writer’s schema আর reader’s schema" />)। Protobuf-এ পড়া যায়, কিন্তু কোন `.proto` কোন message-এর, সেটাও কোথাও লেখা থাকা দরকার। Queue-তে কোটি message, কয়েক version-এর।
+
+উপায় <Term name="Schema Registry">একটা service যা প্রতিটা schema-র সব version আর তাদের id রাখে, আর নতুন version নেওয়ার আগে compatibility যাচাই করে।</Term>:
+
+- Producer নিজের schema registry-তে দেয়, একটা id পায়।
+- প্রতিটা message-এর শুরুতে সেই id। Kafka-র সাথে বহুল ব্যবহৃত Confluent Schema Registry-র format-এ: 1 byte `0`, তারপর 4 byte-এ id, তারপর data।
+- Consumer id দেখে registry থেকে schema আনে, একবার; তারপর memory-তে রাখে।
+- নতুন version দেওয়ার সময় registry আগেরটার সাথে মিলিয়ে দেখে। নিয়ম ঠিক করে দেওয়া যায়: BACKWARD (নতুন reader পুরোনো data পড়বে), FORWARD (পুরোনো reader নতুন data), FULL (দুটোই)। Confluent registry-র default BACKWARD; তখন consumer আগে update হয়, কারণ নতুন consumer পুরোনো message পড়তে পারে।
+
+<RegistryFlowDiagram />
+
+### 8. Schema কেন লাভের
+
+JSON-এর schema-ছাড়া স্বাধীনতা ছেড়ে schema রাখার কারণগুলো:
+
+- **ছোট:** field-এর নাম data-য় যায় না (আগের lesson)।
+- **Document যা কখনো পুরোনো হয় না:** decode করতে schema লাগেই, তাই schema আর বাস্তব কখনো আলাদা হয় না। হাতে লেখা document প্রায়ই পিছিয়ে পড়ে, এখানে সেটা সম্ভব না।
+- **Deploy-এর আগে যাচাই:** registry-তে, বা CI-তে। Protobuf-এর জন্য `buf breaking`-এর মতো tool আগের version-এর সাথে মিলিয়ে ভাঙা বদল ধরে।
+- **Typed code:** TypeScript-এর মতো ভাষায় schema থেকে type বানানো, তাই ভুল field-এর নাম compile-এ ধরা।
+
+সারকথা: schema evolution দেয় schema-ছাড়া JSON database-এর মতো নমনীয়তা, সাথে data নিয়ে নিশ্চয়তা আর ভালো tool।
+
+## নিজে চালিয়ে দেখো
+
+উপরের তিনটা visual একসাথে: rolling deploy lab-এ বদল আর deploy-এর অবস্থা, হারানো field lab-এ লেখার তিন উপায়, আর registry diagram-এ একটা event-এর পুরো পথ। এখানে আরেকবার deploy lab-এ এই তিনটা চেষ্টা করো:
+
+1. Avro, "Field বাদ, যা পুরোনো code-এ বাধ্যতামূলক", 2/4 server: কত পড়া ভাঙে, আর কে আগে deploy হবে?
+2. JSON, "Field-এর নাম বদল": কেন দুই দিকেই ভাঙে, আর Protobuf-এ কেন না?
+3. Protobuf, "পুরোনো number নতুন অর্থে": কোনো deploy-এর ক্রমেই কেন বাঁচানো যায় না?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: 10 মিনিটের deploy-এ কত পড়া মিশ্র।** 4টা server, প্রতি সেকেন্ডে 200টা request, প্রতিটা ধাপ 5 মিনিট। কোন server লিখেছে আর কোন server পড়ছে, দুটোই এলোমেলো।
+
+<Calc
+  title="পুরোনো code নতুন data পড়ছে"
+  steps={[
+    { label: 'প্রতি ধাপে request', expression: '200 × 300 সেকেন্ড', result: '60,000' },
+    { label: '1টা নতুন: লেখক নতুন × পাঠক পুরোনো', expression: '1/4 × 3/4 = 3/16', result: '18.75% → 11,250' },
+    { label: '2টা নতুন', expression: '2/4 × 2/4 = 1/4', result: '25% → 15,000' },
+    { label: '3টা নতুন', expression: '3/4 × 1/4 = 3/16', result: '18.75% → 11,250' },
+    { label: 'মোট', expression: '11,250 + 15,000 + 11,250', result: '37,500 বার পুরোনো code নতুন data পড়ল' },
+  ]}
+/>
+
+"Deploy তো কয়েক মিনিটের" ভেবে forward compatibility বাদ দেওয়ার উপায় নেই।
+
+**হিসাব 2: বড় migration।** 5 কোটি order document, প্রতি batch-এ 1,000টা, প্রতি batch 200 ms।
+
+<Calc
+  title="একবারে সব নতুন করে লেখা"
+  steps={[
+    { label: 'Batch-এর সংখ্যা', expression: '50,000,000 ÷ 1,000', result: '50,000' },
+    { label: 'মোট সময়', expression: '50,000 × 0.2 সেকেন্ড', result: '10,000 সেকেন্ড' },
+    { label: 'ঘণ্টায়', expression: '10,000 ÷ 3,600', result: '≈ 2.78 ঘণ্টা, পুরো সময় database-এ বাড়তি লেখা' },
+  ]}
+/>
+
+এই কারণে ছোট বদলে lazy migration বা "পুরোনো row না ছোঁয়া" বদল বেশি পছন্দের। পুরো migration-ও করা যায়, তবে ধীরে, রাতে, আর মাঝপথে থামিয়ে আবার চালানো যায় এমনভাবে।
+
+**হিসাব 3: message-এ schema id বনাম পুরো schema।** OrderPlaced v2-এর data 15 byte; schema JSON-এ 167 byte। দিনে 1 কোটি event।
+
+<Calc
+  title="প্রতি message-এ কী পাঠাবে"
+  steps={[
+    { label: 'পুরো schema সহ', expression: '167 + 15', result: '182 byte' },
+    { label: 'Schema id সহ', expression: '5 + 15', result: '20 byte' },
+    { label: 'দিনে, পুরো schema', expression: '10,000,000 × 182', result: '1.82 GB' },
+    { label: 'দিনে, id', expression: '10,000,000 × 20', result: '0.2 GB' },
+  ]}
+/>
+
+Schema data-র চেয়ে 11 গুণ বড়। Registry ছাড়া binary format-এর সব লাভ চলে যেত।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. হারানো field, আর পাঁচ বছরের তিন আকার"
+  code={lostfieldCode}
+  input={lostfieldInput}
+  output={lostfieldOutput}
+  python={lostfieldPython}
+>
+
+- **Part 1:** `ProductV1` class-এ discount নেই। `toDoc()` দিয়ে পুরো document লিখলে discount হারায়।
+- **Fix 1:** `{ ...doc, price }`: বাকি সব যেমন ছিল।
+- **Fix 2:** শুধু price বদলানো, MongoDB-র `$set`-এর মতো।
+- **Part 2:** তিনটা পুরোনো আকার (version ছাড়া, v2, v3), একটা `upgrade` function, আর বাকি code সবসময় v3 দেখে।
+
+কোথায় লাগে: MongoDB-তে যেকোনো read-modify-write, আর যেকোনো collection যেখানে document-এর আকার সময়ের সাথে বদলেছে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. পুরোনো code নতুন Protobuf message আবার লিখলে"
+  code={unknownCode}
+  input={unknownInput}
+  output={unknownOutput}
+  python={unknownPython}
+>
+
+- নতুন code 33 byte লিখল, tags সহ।
+- পুরোনো pricing job decode করে দাম কমাল, আবার encode করল।
+- **Node.js (protobufjs 8.8):** 19 byte, tags নেই।
+- **Python (protobuf 7.36):** 33 byte, tags আছে; পুরোনো class field 4 চেনে না, কিন্তু অচেনা field হিসেবে রেখে আবার লিখেছে।
+- Node.js-এ নিরাপদ উপায়: যে job message পড়ে-বদলে-লেখে, তাকে আগে নতুন `.proto` দাও।
+
+কোথায় লাগে: যেকোনো service যা message নিয়ে কিছু বদলে আরেক জায়গায় পাঠায়: queue-এর মাঝের worker, proxy, cache।
+
+</CodeSample>
+
+<CodeSample
+  title="3. একটা ছোট schema registry"
+  code={registryCode}
+  input={registryInput}
+  output={registryOutput}
+  python={registryPython}
+>
+
+- FULL mode-এ v1, তারপর v2 (currency, default BDT): দুটোই নেওয়া হলো।
+- v3 (coupon, default নেই): বাতিল। Forward চলত, কিন্তু backward না: নতুন reader পুরোনো message-এ coupon পাবে না।
+- Message-এর প্রথম 5 byte: `00`, তারপর `00 00 00 02` (id 2), তারপর Avro data।
+- পুরোনো consumer (v1) নতুন message পড়ে currency বাদ দিয়ে; নতুন consumer (v2) পুরোনো message-এ BDT বসায়।
+
+কোথায় লাগে: Kafka-র সাথে Confluent Schema Registry বা এরকম কোনো service। আসল registry type-ও মেলায়, আর সব আগের version-এর সাথেও মেলাতে পারে (transitive mode)।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="পুরোনো data সামলানোর উপায়"
+  rows={[
+    {
+      option: 'Compatible বদল (default-সহ field, nullable column)',
+      benefits: 'কিছু নতুন করে লিখতে হয় না; deploy যেকোনো ক্রমে; ফেরত নেওয়া ঝামেলাহীন।',
+      costs: 'Code-কে না-থাকা আর default সামলাতে হয়; সব বদল এভাবে হয় না।',
+      chooseWhen: 'প্রায় সব সাধারণ বদলে, প্রথম পছন্দ।',
+    },
+    {
+      option: 'পড়ার সময় upgrade (schemaVersion)',
+      benefits: 'বাকি code শুধু সর্বশেষ আকার দেখে; database-এ বাড়তি চাপ নেই।',
+      costs: 'Upgrade-এর ধাপ জমতে থাকে; query আর index-কে তবু পুরোনো আকার মানতে হয়।',
+      chooseWhen: 'MongoDB-র মতো document database, আকার মাঝে মাঝে বদলায়।',
+    },
+    {
+      option: 'Background migration',
+      benefits: 'শেষে সব data এক আকারে; পুরোনো code সরানো যায়।',
+      costs: 'ঘণ্টা বা দিন; database-এ চাপ; মাঝপথে থামা আর আবার চালানোর ব্যবস্থা লাগে।',
+      chooseWhen: 'পুরোনো আকার query বা index ভাঙছে, বা upgrade-এর ধাপ অনেক জমেছে।',
+    },
+    {
+      option: 'Expand আর contract',
+      benefits: 'দুই দিকে ভাঙা বদলও কোনো মুহূর্তে কিছু না ভেঙে করা যায়।',
+      costs: 'অনেক ধাপ, অনেক দিন; মাঝে দুটো field রাখা আর দুটোই লেখা।',
+      chooseWhen: 'নাম বা type বদল, বিশেষ করে public API আর mobile client থাকলে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **প্রতিটা rolling deploy:** দুই version একই database-এ। তাই অনেক দল নিয়ম রাখে: একটা release-এ শুধু compatible বদল; ভাঙা বদল expand আর contract-এ কয়েক release জুড়ে।
+- **MongoDB app:** `schemaVersion` আর upgrade-on-read খুব প্রচলিত ধাঁচ।
+- **PostgreSQL migration tool (Prisma, Knex, Flyway ইত্যাদি):** প্রতিটা migration-এর আগে প্রশ্ন: এটা চলার সময় কি পুরোনো code চালু থাকবে? Column সরানো বা নাম বদলানো তখন দুই release-এ ভাগ হয়।
+- **Kafka আর event-ভিত্তিক system:** schema registry প্রায় বাধ্যতামূলক।
+- **Mobile API:** পুরোনো field মাসের পর মাস রাখা; ব্যবহার metric দেখে তবে সরানো।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Registry লাগবে না। কিন্তু তিনটা অভ্যাস আজ থেকেই: MongoDB-তে পুরো document replace না করে `$set`; নতুন field-কে ঐচ্ছিক ধরা আর না-থাকলে default; আর column বা field সরানো বা নাম বদলানো দুই deploy-এ ভাগ করা।
+
+## সাধারণ ভুল
+
+1. **"Deploy তো কয়েক মিনিট" ভেবে forward compatibility বাদ।** সেই কয়েক মিনিটে হাজার হাজার মিশ্র পড়া।
+2. **Model class দিয়ে পড়ে পুরো document replace।** নতুন field নীরবে মুছে যায়।
+3. **Library অচেনা field রাখে ধরে নেওয়া।** কিছু রাখে, কিছু না; test করে দেখো।
+4. **নতুন field-কে প্রথম দিনেই বাধ্যতামূলক করা।** পুরোনো data আর পুরোনো client-এর জন্য backward ভাঙে।
+5. **একই deploy-এ column-এর নাম বদল।** পুরোনো server পুরোনো নাম খোঁজে, নতুন server নতুন।
+6. **5 কোটি document একবারে, দিনের বেলায় migrate।** Database বসে যায়, আর মাঝপথে থামলে অর্ধেক data দুই আকারে।
+7. **Strict validation দিয়ে অচেনা field-এ request বাতিল।** নিজের হাতে forward compatibility ভাঙা।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'পুরোনো আর নতুন সবসময় একসাথে: rolling deploy, দেরিতে update হওয়া client, আর database-এর পুরোনো data। তাই backward (নতুন পড়ে পুরোনো) আর forward (পুরোনো পড়ে নতুন) দুটোই ভাবতে হয়।',
+    'কোন দিক লাগে ঠিক করে data-র পথ: database-এ backward, deploy-এর মাঝে forward-ও; service call-এ request-এ backward, response-এ forward; queue-তে দুটোই।',
+    'Forward ভাঙলে আগে reader update; backward ভাঙলে আগে writer আর পুরোনো data migrate; দুই দিকে ভাঙলে expand আর contract।',
+    'Format অচেনা field রাখলেও application হারাতে পারে: পুরো document replace না করে শুধু নিজের field বদলাও ($set), আর library test করো।',
+    'Data outlives code: compatible বদল, schemaVersion আর পড়ার সময় upgrade, দরকারে ধীরে background migration; archive-এ সব এক schema-তে।',
+    'Schema registry প্রতিটা version-এর id রাখে (message-এ 5 byte), আর নতুন version deploy-এর আগে যাচাই করে।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ দেখলে একটা record-এর আকার কীভাবে নিরাপদে বদলায়। এবার API-র আরেকটা রোজকার প্রশ্ন, যা ছোট app-এও প্রথম মাসেই আসে।
+
+দোকানে 50 হাজার product। `GET /api/products` কি সবগুলো একসাথে দেবে? না দিলে পাতায় ভাগ করবে কীভাবে? `?page=3` দিলে, আর ঠিক তখন কেউ একটা নতুন product যোগ করলে, user কি একটা product দুবার দেখবে বা একটা হারাবে? আর page 2,000-এ গেলে database কেন ধীর হয়ে যায়?
+
+পরের lesson: <LessonLink id="m03-l06-pagination" />।
