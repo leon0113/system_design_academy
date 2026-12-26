@@ -1,0 +1,345 @@
+import { ConflictLab, TopologyLab } from './diagrams';
+import { lwwCode, lwwInput, lwwOutput, lwwPython, ringCode, ringInput, ringOutput, ringPython, overtakeCode, overtakeInput, overtakeOutput, overtakePython } from './code';
+
+## আজকের সমস্যা
+
+তোমার e-commerce এখন ইউরোপেও বিক্রি করে। Database-এর leader Singapore-এ, Frankfurt-এ কয়েকটা read replica। পড়া দ্রুত, কারণ replica কাছে। কিন্তু দুটো অভিযোগ:
+
+- ইউরোপের customer checkout-এ চাপলে প্রায় এক সেকেন্ড অপেক্ষা করে। প্রতিটা লেখা Singapore ঘুরে আসে।
+- এক রাতে Singapore আর ইউরোপের মাঝের network link 20 মিনিট বিচ্ছিন্ন ছিল। Frankfurt-এর server চালু, replica চালু, কিন্তু একটা order-ও নেওয়া যায়নি। Leader নাগালের বাইরে।
+
+সমস্যার মূল: **একটাই leader, আর প্রতিটা লেখা তার কাছে যেতেই হবে।** যদি Frankfurt-এও লেখা নেওয়া যেত?
+
+## এক লাইনে উত্তর
+
+Multi-leader replication-এ একাধিক node লেখা নেয়, প্রতিটা leader নিজের লেখা অন্য leader-দের পাঠায়। দূরের region-এ লেখা দ্রুত হয় আর বিচ্ছিন্ন হলেও চলে, কিন্তু দাম বড়: দুই জায়গায় একই data একসাথে বদলালে **write conflict**, যা পরে মেলাতে হয়, আর অনেক নিয়মে কোনো একটা লেখা চুপচাপ হারায়। তাই সম্ভব হলে conflict এড়াও: প্রতিটা record-এর লেখা একটা নির্দিষ্ট leader-এ পাঠাও।
+
+## সহজ উদাহরণ
+
+একটা পরিবারের দুটো বাড়ি, দুটোতেই একটা করে বাজারের খাতা। যে বাড়িতে আছে, সে সেই খাতায় লেখে। সপ্তাহে একবার দুই খাতা মিলিয়ে নেওয়া হয়।
+
+- সুবিধা: অন্য বাড়িতে ফোন করে জিজ্ঞেস না করেই লেখা যায়। ফোন না লাগলেও খাতা চলে।
+- সমস্যা: এক বাড়িতে লেখা হলো "চাল 5 কেজি", অন্য বাড়িতে একই দিনে "চাল 10 কেজি"। মেলানোর দিন কোনটা ঠিক? কেউ জানে না।
+
+উদাহরণ কোথায় মেলে না: খাতা মেলানো হয় মানুষ দিয়ে, যে প্রশ্ন করে বুঝে নিতে পারে। Database মেলায় নিয়ম দিয়ে, millisecond-এ, কাউকে জিজ্ঞেস না করে, আর ভুল নিয়ম হলে চুপচাপ একটা লেখা ফেলে দেয়।
+
+## ধাপে ধাপে
+
+### 1. Multi-leader কী
+
+গত দুই lesson-এ লেখা নিত একটাই leader (<LessonLink id="m05-l19-leader-follower-replication" />)। স্বাভাবিক সম্প্রসারণ: একাধিক node লেখা নিক। Replication একইভাবে চলে, যে node লেখা নেয় সে বদলটা বাকি সবাইকে পাঠায়।
+
+<Term name="Multi-Leader Replication">একাধিক node লেখা নেয়, আর প্রতিটা leader নিজের লেখা অন্য leader-দের পাঠায়; প্রতিটা leader একই সাথে অন্যদের follower। একে master-master বা active-active-ও বলে।</Term>
+
+সাধারণ নকশা: প্রতিটা data center-এ একটা leader আর তার follower। Data center-এর ভেতরে সাধারণ leader-follower; data center-গুলোর মাঝে leader থেকে leader-এ, async।
+
+### 2. কোথায় মানায়: কয়েকটা data center
+
+তিন দিক থেকে single-leader আর multi-leader তুলনা করি, তোমার Singapore আর Frankfurt দিয়ে:
+
+| | এক leader (Singapore) | প্রতি data center-এ একটা leader |
+|---|---|---|
+| **লেখার গতি** | ইউরোপের প্রতিটা লেখা internet পেরিয়ে Singapore যায় | লেখা কাছের data center-এ, অন্যত্র পাঠানো হয় পরে (async); দূরত্বের দেরি user টের পায় না |
+| **পুরো data center নষ্ট** | Singapore গেলে failover করে অন্য জায়গার follower-কে leader বানাতে হয় | প্রতিটা data center নিজে চলে; নষ্টটা ফিরলে replication ধরে নেয় |
+| **Data center-এর মাঝে network সমস্যা** | Link-টার ওপর খুব নির্ভর; link গেলে দূরের user লিখতে পারে না | Async, তাই সাময়িক বিচ্ছিন্নতায় লেখা থামে না, শুধু lag বাড়ে |
+
+হিসাব 1-এ দেখবে ইউরোপের checkout-এর এক সেকেন্ড কোথা থেকে আসে।
+
+এক data center-এর ভেতরে multi-leader প্রায় কখনো মানায় না। সেখানে latency কম, network ভালো, তাই লাভ কম আর জটিলতা অনেক বেশি।
+
+আরও একটা সতর্কতা: অনেক database-এ multi-leader পরে জুড়ে দেওয়া feature (PostgreSQL-এ BDR বা pgEdge-এর মতো extension, MySQL-এ Group Replication-এর multi-primary mode, Oracle-এ GoldenGate)। তাই অন্য feature-এর সাথে অদ্ভুত সংঘাত: **auto-increment id** (দুই leader একই id দেয়; সমাধান যেমন MySQL-এ `auto_increment_increment` আর `auto_increment_offset` দিয়ে একটা জোড়, অন্যটা বিজোড়, বা UUID), **trigger** (একটা লেখা দুই জায়গায় trigger চালায়), **unique বা foreign key constraint** (প্রতিটা leader নিজে check করে পাস, মিলিয়ে দেখলে ভাঙা)। এজন্য multi-leader-কে বিপজ্জনক এলাকা ধরা হয়, পারলে এড়ানো ভালো।
+
+### 3. কোথায় মানায়: offline-এ চলা app আর একসাথে editing
+
+**Offline client।** ধরো তোমার delivery rider-দের app: rider internet না থাকলেও "delivered" চাপতে পারে, পরে network এলে sync হয়। প্রতিটা phone-এর local database নিজেই একটা leader (লেখা নেয়), আর server ও অন্য device-এর সাথে async multi-leader replication চলে। এখানে lag কয়েক ঘণ্টা বা দিনও হতে পারে।
+
+নকশার দিক থেকে এটা data center-এর মাঝে multi-leader-এরই চরম রূপ: প্রতিটা device একটা "data center", আর network খুবই অনির্ভরযোগ্য। Calendar বা notes app-এর sync-এ ভুলের লম্বা ইতিহাস দেখায় এটা ঠিক করা কত কঠিন। CouchDB আর তার browser-সঙ্গী PouchDB এই কাজের জন্যই বানানো।
+
+**একসাথে editing (Google Docs-এর মতো)।** একজন লিখলে বদলটা সাথে সাথে তার browser-এর copy-তে বসে, পরে async-এ server আর অন্যদের কাছে যায়। এটাও offline client-এর মতো।
+
+কোনো conflict চাইলে না: document-এ lock নাও, একজন edit শেষ করে ছাড়লে আরেকজন। সেটা কার্যত single-leader। কিন্তু দ্রুত সহযোগিতার জন্য বদলের একক খুব ছোট (একটা keystroke) আর lock নেই, তাই multi-leader-এর সব সমস্যা, conflict সমাধানসহ। এই ধরনের স্বয়ংক্রিয় মেলানোর algorithm (CRDT, operational transformation) <LessonLink id="m05-l23-concurrent-writes" />-এ।
+
+### 4. Write conflict: সবচেয়ে বড় সমস্যা
+
+Singapore-এর admin A product-এর title বদলে লিখল "Charger 65W"। প্রায় একই মুহূর্তে Frankfurt-এর admin B লিখল "Charger 65W USB-C"। দুজনেই নিজের leader-এ সফল। তারপর async replication-এ দুটো লেখা একে অপরের leader-এ পৌঁছায়, আর ধরা পড়ে: একই record, দুই আলাদা মান।
+
+<Term name="Write Conflict">দুই leader-এ একই data একসাথে (একে অপরের লেখা না জেনে) আলাদাভাবে বদলানো, যা replication-এর সময় ধরা পড়ে আর মেলাতে হয়।</Term>
+
+এক leader-এ এমন হয় না: দ্বিতীয় লেখক হয় অপেক্ষা করে (lock), নয়তো তার transaction বাতিল হয়ে আবার চেষ্টা করতে হয়। User সাথে সাথে জানে।
+
+Multi-leader-এ দুটো লেখাই **সফল**, conflict ধরা পড়ে পরে, async। ততক্ষণে user চলে গেছে, তাকে জিজ্ঞেস করার সুযোগ নেই।
+
+লেখা সব leader-এ পৌঁছানো পর্যন্ত অপেক্ষা করে তারপর "সফল" বললে conflict তখনই ধরা যেত। কিন্তু তাহলে multi-leader-এর মূল সুবিধা, প্রতিটা leader স্বাধীনভাবে লেখা নেওয়া, শেষ। Sync conflict detection চাইলে single-leader-ই নাও।
+
+এটা <LessonLink id="m05-l15-lost-updates-locking" section="7. Replication থাকলে: lock আর compare-and-set কাজ করে না" />-এ দেখা সমস্যার বড় রূপ: lock নেওয়ার মতো একক কোনো জায়গা নেই।
+
+### 5. সবচেয়ে ভালো কৌশল: conflict এড়ানো
+
+সবচেয়ে সরল আর সবচেয়ে বেশি সুপারিশ করা উপায়: **conflict হতেই দিও না।** একটা record-এর সব লেখা যদি সবসময় একই leader-এ যায়, conflict অসম্ভব।
+
+<Term name="Conflict Avoidance">একটা record-এর সব লেখা সবসময় একই leader-এ পাঠানো, যাতে multi-leader থাকলেও সেই record-এর জন্য কার্যত single-leader থাকে আর conflict হয় না।</Term>
+
+তোমার app-এ: প্রতিটা user-এর একটা **home region**। বাংলাদেশ আর এশিয়ার user Singapore-এ, ইউরোপের user Frankfurt-এ। User-এর নিজের cart, order, profile পড়া-লেখা তার home region-এর leader-এ। প্রতিটা user-এর চোখে system single-leader, শুধু আলাদা user-এর leader আলাদা।
+
+কোথায় ভেঙে পড়ে:
+
+- **Data center নষ্ট:** Frankfurt বন্ধ হলে তার user-দের Singapore-এ পাঠাতে হয়। Frankfurt-এর যে লেখা তখনো Singapore-এ পৌঁছায়নি, ফিরে এলে সেগুলো Singapore-এ হওয়া নতুন লেখার সাথে সংঘাতে পড়ে (হিসাব 4)।
+- **User জায়গা বদলালে:** ইউরোপে চলে যাওয়া user-এর home region বদলানোর সময়টুকু দুই জায়গায় লেখা হতে পারে।
+- **ভাগের data:** product-এর title, stock, price কোনো একজন user-এর না; দুই region-এর admin বা customer একই product বদলায়। এর জন্য product-এর একটা "home" region ঠিক করা যায় (সব stock বদল Singapore-এ), তখন দূরের region-এর সেই লেখা আবার ধীর।
+
+### 6. Conflict হলে: শেষে সবাইকে মিলতেই হবে
+
+এক leader-এ লেখা একটা ক্রমে বসে, একই field-এ কয়েকটা লেখা হলে শেষেরটাই থাকে। Multi-leader-এ কোনো নির্দিষ্ট ক্রম নেই। Singapore-এ আগে A তারপর B এল, Frankfurt-এ আগে B তারপর A। কোনো ক্রমই "বেশি ঠিক" না।
+
+প্রতিটা leader যদি পাওয়ার ক্রমে বসায়, Singapore-এ শেষ মান B, Frankfurt-এ A। চিরকাল আলাদা। এটা চলে না: প্রতিটা replication নকশাকে শেষে সব copy এক করতেই হবে।
+
+<Term name="Convergent Conflict Resolution">Conflict এমনভাবে মেটানো যাতে সব বদল সবখানে পৌঁছানোর পর প্রতিটা replica একই শেষ মানে পৌঁছায়।</Term>
+
+চারটা উপায়:
+
+1. **প্রতিটা লেখার একটা অনন্য id, বড় id জেতে।** id যদি timestamp হয়, নাম **last write wins (LWW)**। খুব প্রচলিত, আর খুব বিপজ্জনক: হেরে যাওয়া লেখা কোনো error ছাড়াই হারায়, আর server-এর ঘড়ি মিলে না থাকলে যে লেখা আসলে পরে হয়েছিল সেটাই হারতে পারে (code 1, <LessonLink id="m10-l03-unreliable-clocks" />)।
+2. **প্রতিটা replica-র একটা id, বড় id-এর replica-র লেখা সবসময় জেতে।** এটাতেও data হারায়।
+3. **মান মিলিয়ে ফেলা।** যেমন দুটো title অক্ষরক্রমে সাজিয়ে জুড়ে দেওয়া: "Charger 65W / Charger 65W USB-C"। কিছু হারায় না, কিন্তু ফলটা কেউ চায়নি।
+4. **Conflict-টাই রেখে দেওয়া।** দুটো মান একটা বিশেষ কাঠামোয় রাখো, পরে app নিয়ম দিয়ে বা মানুষকে জিজ্ঞেস করে মেটাবে।
+
+<Term name="Last Write Wins">Conflict হলে যে লেখার timestamp সবচেয়ে বড় সেটা রেখে বাকিগুলো ফেলে দেওয়ার নিয়ম; সবাই মেলে, কিন্তু হারা লেখা চুপচাপ হারায়।</Term>
+
+<ConflictLab />
+
+### 7. নিজের conflict logic: লেখার সময় না পড়ার সময়
+
+কোন সমাধান ঠিক তা app-এর ওপর নির্ভর করে। তাই বেশিরভাগ multi-leader tool app-কে নিজের code দিয়ে conflict মেটাতে দেয়, দুই জায়গায়:
+
+- **লেখার সময় (on write):** database replication log-এ conflict পেলেই একটা handler চালায়। এটা background-এ চলে, দ্রুত শেষ হতে হয়, user-কে প্রশ্ন করতে পারে না। (পুরোনো উদাহরণ Bucardo, PostgreSQL-এর জন্য।)
+- **পড়ার সময় (on read):** conflict হলে সব মান জমা থাকে। পরের read-এ app সবগুলো পায়, নিজে মেলায় বা user-কে দেখায়, তারপর মেলানো মান লিখে দেয়। CouchDB এভাবে কাজ করে।
+
+একটা গুরুত্বপূর্ণ খুঁটিনাটি: conflict সমাধান হয় সাধারণত **প্রতিটা row বা document আলাদাভাবে**, পুরো transaction ধরে না। একটা transaction যদি order আর stock দুটো একসাথে লেখে, conflict-এর সময় দুটো আলাদাভাবে বিচার হয়: order টিকতে পারে, stock-এর বদল হারাতে পারে।
+
+নিজের logic-ও ভুল করে। ধরো cart-এর conflict নিয়ম: "দুই version-এর সব item-ই রাখো" (union)। যোগ করা item হারায় না, ভালো। কিন্তু এক device-এ মুছে ফেলা item অন্য device-এর পুরোনো version-এ আছে, তাই মেলানোর পর **মুছে ফেলা item ফিরে আসে।** বাস্তবে বড় e-commerce-এও এমন ঘটনা ঘটেছে। ঠিক করতে "মুছেছি" তথ্যটাও রাখতে হয়; এই ধরনের কাঠামো আর স্বয়ংক্রিয় মেলানো (CRDT) <LessonLink id="m05-l23-concurrent-writes" />-এ।
+
+### 8. সব conflict চোখে পড়ে না
+
+Title-এর conflict স্পষ্ট: একই field, দুই মান। কিছু conflict সূক্ষ্ম।
+
+ধরো তোমার app-এ "pickup slot" book করা যায়, একটা slot-এ একজনই। Singapore-এ একজন 5টার slot book করল, Frankfurt-এ আরেকজন একই slot। প্রতিটা leader নিজের কাছে check করেছে "slot খালি?", দুজনেই "হ্যাঁ" পেয়েছে। দুটো আলাদা row, কোনো field-এ সংঘাত নেই, তবু নিয়ম ভাঙল: এক slot-এ দুজন।
+
+এটা <LessonLink id="m05-l16-write-skew-phantoms" />-এর write skew, শুধু এবার দুই machine-এ। এক leader-এ serializable বা materializing conflict দিয়ে ঠেকানো যেত; দুই leader-এ কোনো একক জায়গা নেই। Booking বা stock-এর মতো "সীমা অতিক্রম করা চলবে না" ধরনের data-র লেখা তাই একটা নির্দিষ্ট leader-এই রাখো।
+
+### 9. Topology: লেখা কোন পথে যায়
+
+<Term name="Replication Topology">লেখা এক node থেকে আরেক node-এ কোন পথে ছড়ায় তার নকশা, যেমন circular, star বা all-to-all।</Term>
+
+দুই leader হলে পথ একটাই: একে অপরকে পাঠাও। তিন বা বেশি হলে:
+
+- **Circular:** প্রতিটা node এক জনের কাছ থেকে পায় আর এক জনকে পাঠায় (নিজের লেখা আর অন্যের লেখা দুটোই)। MySQL-এর পুরোনো multi-source নকশায় প্রচলিত।
+- **Star:** একটা কেন্দ্রীয় node সবাইকে পাঠায়, বাকিরা শুধু কেন্দ্রকে। এর সাধারণ রূপ tree।
+- **All-to-all:** প্রতিটা leader সরাসরি বাকি সবাইকে পাঠায়।
+
+Circular আর star-এ লেখা কয়েকটা node পেরিয়ে যায়, তাই node-কে অন্যের লেখা forward করতে হয়। লেখা যেন চিরকাল ঘুরতে না থাকে, প্রতিটা node-এর একটা অনন্য id, আর প্রতিটা লেখার সাথে লেখা থাকে সে কোন কোন node পেরিয়েছে। নিজের id-ওয়ালা লেখা এলে node বাদ দেয় (code 2)।
+
+দুই topology-রই দুর্বলতা: **একটা node নষ্ট হলে অন্যদের মাঝের প্রবাহ থেমে যায়।** Circular-এ একটা node গেলে তার পরের সবাই লেখা পায় না; star-এ কেন্দ্র গেলে কেউ কারো লেখা পায় না। পথ বদলানো যায়, তবে প্রায়ই হাতে। All-to-all-এ লেখা অনেক পথে যেতে পারে, একটা node গেলে বাকিরা তবু পায়: single point of failure নেই।
+
+<TopologyLab />
+
+### 10. All-to-all-এর নিজের ফাঁদ: আগে-পরে পৌঁছানো
+
+All-to-all-এ কিছু link অন্যদের চেয়ে দ্রুত। ফলে একটা লেখা আরেকটাকে "পেরিয়ে" যেতে পারে।
+
+Leader 1-এ order 501 তৈরি (status: pending)। Leader 3 সেটা পেয়ে status "paid" করল। Leader 2-এর কাছে leader 3-এর link দ্রুত, তাই আগে আসে update, তারপর insert। Leader 2-এর চোখে update এমন row-এর, যা এখনো নেই (code 3)।
+
+এটা <LessonLink id="m05-l20-replication-lag" section="7. সমস্যা 3: উত্তর আগে, প্রশ্ন পরে" />-এর consistent prefix সমস্যার আত্মীয়: update insert-এর ওপর নির্ভর করে, তাই সবাইকে আগে insert বসাতে হবে। প্রতিটা লেখায় timestamp দিয়ে সাজালেও চলে না, কারণ ঘড়ি যথেষ্ট মেলানো থাকে না। ঠিক উপায় version vector, <LessonLink id="m05-l23-concurrent-writes" />-এ।
+
+অনেক multi-leader tool এসব ভালোভাবে সামলায় না: কেউ লেখার কার্যকারণ ক্রম রাখে না, কেউ conflict ধরতেই চেষ্টা করে না। Multi-leader ব্যবহার করলে docs খুঁটিয়ে পড়ো আর নিজে test করো যে তুমি যে নিশ্চয়তা ভাবছ, সত্যিই সেটা পাচ্ছ।
+
+## নিজে চালিয়ে দেখো
+
+1. ConflictLab-এর default ("যে আগে আসে"): দুই leader-এর শেষ মান কী? চিরকাল এমনই থাকবে কেন?
+2. "Last write wins" বেছে নাও। কে জিতল, কে হারাল? এবার Frankfurt-এর ঘড়ি −300 ms করো। এখন?
+3. Admin B-কে +400 ms-এ নাও (দেরি 150 ms)। "একসাথে লেখা?" কী বলে? Last write wins-এ ঘড়ি −600 ms করলে কী হয়, আর কেন এটা আরও খারাপ?
+4. "দুটোই রাখো" বেছে নাও। কিছু হারাল? এখন কার কাজ বাড়ল?
+5. TopologyLab-এ circular বেছে নাও, লেখা Singapore থেকে, Frankfurt বন্ধ করো। কে পায়, কে পায় না? এবার star-এ লেখা Frankfurt থেকে শুরু করে কেন্দ্র Singapore বন্ধ করো। শেষে all-to-all-এ একই কাজ।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: দূরের leader-এ লেখার দাম।** ধরো (**অনুমান**) Frankfurt থেকে Singapore round trip 160 ms, data center-এর ভেতরে 1 ms। Checkout-এ database-এর সাথে পরপর 4টা round trip: transaction শুরু, order insert, stock update, commit।
+
+<Calc
+  title="Frankfurt-এর customer-এর checkout-এ database-এর সময়"
+  steps={[
+    { label: 'Leader Singapore-এ', expression: '4 × 160 ms', result: '640 ms' },
+    { label: 'Leader Frankfurt-এ (multi-leader)', expression: '4 × 1 ms', result: '4 ms' },
+    { label: 'পার্থক্য', expression: '640 − 4', result: '636 ms' },
+  ]}
+/>
+
+Network-এর বাকি সময় যোগ হলে ইউরোপের checkout-এ প্রায় এক সেকেন্ড কেন, বোঝা যায়। Round trip কমানো (এক query-তে কয়েক কাজ, stored procedure) এর একটা অংশ কমায়, পুরোটা না।
+
+**হিসাব 2: কত ঘনঘন conflict?** দুই leader-এর মাঝে দেরি 150 ms, তাই দুই লেখা একে অপরকে না জেনে হয় যদি তারা 150 ms-এর কাছাকাছি হয়: জানালা মোট 0.3 s। (**অনুমান**) 50,000 product, প্রতি region-এ ঘণ্টায় 2,000টা title বা price বদল, product এলোমেলো।
+
+<Calc
+  title="সাধারণ product বনাম flash sale-এর stock"
+  steps={[
+    { label: 'এক product-এ Frankfurt-এর বদলের হার', expression: '2,000 ÷ 3,600 ÷ 50,000', result: '≈ 0.0000111/s' },
+    { label: 'Singapore-এর একটা বদলের conflict সম্ভাবনা', expression: '0.0000111 × 0.3 s', result: '≈ 0.0000033' },
+    { label: 'দিনে conflict', expression: '2,000 × 0.0000033 × 24', result: '≈ 0.16 (প্রায় 6 দিনে একটা)' },
+    { label: 'Flash sale: এক product-এর stock, প্রতি region-এ 50 order/s', expression: '50 × 0.3 s', result: 'প্রতিটা লেখার জানালায় ≈ 15টা অন্য লেখা' },
+  ]}
+/>
+
+সাধারণ data-য় conflict বিরল, তাই multi-leader অনেক জায়গায় চলে। কিন্তু hot data-য় (stock counter, জনপ্রিয় product) প্রায় প্রতিটা লেখাই conflict। সেখানে LWW মানে বেশিরভাগ stock কমানো হারানো, মানে overselling। এমন data একটা home region-এ রাখো।
+
+**হিসাব 3: topology-র দাম।** ধরো (**অনুমান**) প্রতি hop 80 ms।
+
+<Calc
+  title="4টা আর 10টা leader"
+  steps={[
+    { label: '4 node: সবচেয়ে দূরের node পর্যন্ত', expression: 'circular 3 × 80, star 2 × 80, all 1 × 80', result: '240, 160, 80 ms' },
+    { label: '4 node: link সংখ্যা', expression: 'circular 4, star 2 × 3, all 4 × 3', result: '4, 6, 12' },
+    { label: '10 node: circular-এ দূরের node', expression: '9 × 80', result: '720 ms' },
+    { label: '10 node: all-to-all-এ link', expression: '10 × 9', result: '90' },
+  ]}
+/>
+
+All-to-all দ্রুত আর একটা node নষ্টে থামে না, কিন্তু node বাড়লে link বর্গের হারে বাড়ে। Circular-এ link কম, কিন্তু প্রতিটা node এক একটা single point of failure।
+
+**হিসাব 4: home region-এর failover-এ জমে থাকা লেখা।** Frankfurt-এ (**অনুমান**) 200 লেখা/s, Singapore-এ পাঠানোর lag 2 s। হঠাৎ Frankfurt বন্ধ, user-রা Singapore-এ যায়।
+
+<Calc
+  title="Frankfurt-এ আটকে থাকা লেখা"
+  steps={[
+    { label: 'Singapore-এ পৌঁছায়নি এমন লেখা', expression: '200 × 2 s', result: '400' },
+    { label: 'Frankfurt ফিরলে এগুলো আসে', expression: 'Singapore-এ সেই record-এ নতুন লেখা থাকলে', result: 'conflict' },
+  ]}
+/>
+
+এই 400টা লেখা হারায়নি, Frankfurt-এর disk-এ আছে। কিন্তু 20 মিনিট পরে যখন আসে, ততক্ষণে অনেক user Singapore-এ একই cart বা profile আবার বদলেছে। এখানেই conflict avoidance ভাঙে, আর conflict সমাধানের নিয়ম লাগে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Last write wins: সবাই মেলে, কিন্তু একটা লেখা চুপচাপ হারায়"
+  code={lwwCode}
+  input={lwwInput}
+  output={lwwOutput}
+  python={lwwPython}
+>
+
+- **Input:** দুই leader, replication-এ 150 ms, Frankfurt-এর ঘড়ি 300 ms পিছিয়ে।
+- **প্রথম ক্ষেত্র:** দুই admin 100 ms ব্যবধানে লিখল। Frankfurt-এর লেখা আসলে পরে, কিন্তু তার stamp −200 ms, তাই হারল। কেউ error দেখেনি।
+- **দ্বিতীয় ক্ষেত্র:** Frankfurt-এর admin Singapore-এর title (বানান ভুলসহ) দেখে 250 ms পরে ঠিক করল। এটা conflict-ও না, সাধারণ update। তবু LWW-তে ভুল বানানটাই টিকল, কারণ stamp −50 ms।
+- শিক্ষা: LWW "শেষ লেখা" জানে না, জানে শুধু "বড় timestamp"।
+
+কোথায় লাগে: Cassandra-র মতো database-এ LWW default। Cache বা "শেষ দেখা সময়"-এর মতো data-য়, যেখানে একটা লেখা হারালে ক্ষতি নেই, এটা ঠিক আছে। টাকা, stock, order-এ না।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Circular topology: id দিয়ে loop ঠেকানো, আর একটা node নষ্টের ফল"
+  code={ringCode}
+  input={ringInput}
+  output={ringOutput}
+  python={ringPython}
+>
+
+- **Input:** চারটা node একটা চক্রে, লেখা শুরু Singapore থেকে।
+- **সব চালু:** 3 hop-এ সবাই পেল; চতুর্থ hop-এ লেখা Singapore-এ ফিরল, path-এ নিজের নাম দেখে Singapore বাদ দিল। নইলে লেখা চিরকাল ঘুরত।
+- **Frankfurt বন্ধ:** প্রথম hop-এই থামল। Virginia আর Mumbai চালু, তবু কিছু পায়নি।
+- শিক্ষা: circular-এ প্রতিটা node একটা single point of failure।
+
+কোথায় লাগে: নিজে replication বা sync বানালে (যেমন কয়েকটা service-এর মাঝে event ছড়ানো), প্রতিটা event-এ উৎসের id রাখো।
+
+</CodeSample>
+
+<CodeSample
+  title="3. All-to-all: update যখন insert-এর আগে পৌঁছায়"
+  code={overtakeCode}
+  input={overtakeInput}
+  output={overtakeOutput}
+  python={overtakePython}
+>
+
+- **Input:** order 501-এর insert (v1) leader 1 থেকে, তার update "paid" (v2) leader 3 থেকে। Leader 2-এ আগে আসে v2।
+- **সরল নিয়মে:** row নেই বলে update বাদ, তারপর insert বসে। Leader 2-এ order চিরকাল "pending", বাকিদের কাছে "paid"।
+- **অপেক্ষা করিয়ে:** v2 ধরে রাখা হলো যতক্ষণ v1 আসে, তারপর দুটো ক্রমে। সবাই "paid"।
+- শিক্ষা: replication-এ কোন লেখা কোনটার ওপর নির্ভর করে, তা জানা দরকার।
+
+কোথায় লাগে: event বা webhook গ্রহণ করার সময়ও একই সমস্যা: "order.paid" event "order.created"-এর আগে আসতে পারে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কয়েকটা region-এ লেখা: কোন পথ"
+  rows={[
+    {
+      option: 'এক leader, অন্য region-এ read replica',
+      benefits: 'Conflict নেই; transaction, constraint, auto-increment সব স্বাভাবিক।',
+      costs: 'দূরের region-এ প্রতিটা লেখা ধীর (হিসাব 1-এ 636 ms বাড়তি); link গেলে দূরের region লিখতে পারে না।',
+      chooseWhen: 'বেশিরভাগ app; লেখা কম বা দূরের user-এর লেখায় কয়েকশো ms চলে।',
+    },
+    {
+      option: 'Multi-leader, home region দিয়ে conflict এড়ানো',
+      benefits: 'প্রতিটা user-এর লেখা কাছে আর দ্রুত; প্রায় কোনো conflict নেই।',
+      costs: 'Failover বা user জায়গা বদলালে conflict; ভাগের data (stock) কোথায় লিখবে তা আলাদা ঠিক করতে হয়।',
+      chooseWhen: 'User-ভিত্তিক data, কয়েকটা মহাদেশে user।',
+    },
+    {
+      option: 'Multi-leader, LWW দিয়ে মেটানো',
+      benefits: 'সরল, সবাই মেলে, কোনো app code লাগে না।',
+      costs: 'হেরে যাওয়া লেখা চুপচাপ হারায়; ঘড়ি সরলে পরের লেখাও হারে।',
+      chooseWhen: 'যে data হারালে ক্ষতি নেই: cache, শেষ দেখা সময়, metrics।',
+    },
+    {
+      option: 'Multi-leader, conflict রেখে app-এ মেটানো',
+      benefits: 'কিছু হারায় না; app-এর নিয়ম অনুযায়ী মেলানো।',
+      costs: 'প্রতিটা data ধরনের জন্য নিয়ম লেখা; নিয়মে ভুল হলে মুছে ফেলা item ফেরে।',
+      chooseWhen: 'Offline app, cart, notes; যেখানে দুই দিকের বদলই মূল্যবান।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **কয়েক মহাদেশের app:** প্রায়ই সবচেয়ে বাস্তব নকশা হলো data-কে region অনুযায়ী ভাগ করা (প্রতিটা user-এর data তার region-এ), যা কার্যত home region। পুরো multi-region নকশা <LessonLink id="m12-l08-multi-region" />-এ।
+- **Managed database:** কিছু cloud database একাধিক region-এ লেখা নেয় আর conflict LWW দিয়ে মেটায় (যেমন DynamoDB global tables, তার default eventual consistency mode-এ)। ব্যবহারের আগে docs-এ দেখো কোন নিয়মে conflict মেটে।
+- **Offline-first mobile app:** rider app, field sales app, notes। CouchDB/PouchDB বা নিজের sync।
+- **একসাথে editing:** Google Docs, Figma-র মতো tool; algorithm <LessonLink id="m05-l23-concurrent-writes" />-এ।
+- **Node.js-এ:** multi-leader সাধারণত database-এর ভেতরের কাজ; তোমার code-এর কাজ হলো home region অনুযায়ী request পাঠানো আর conflict হলে কী হবে তা ঠিক করা।
+
+**তোমার ছোট app-এ কি লাগবে?** প্রায় নিশ্চিত না। এক region, এক leader, কয়েকটা replica অনেক দূর নিয়ে যায়। যখন দুই মহাদেশে অনেক user আর লেখার দেরি সত্যিই সমস্যা, তখনও আগে ভাবো home region দিয়ে কাজ চলে কিনা।
+
+## সাধারণ ভুল
+
+1. **এক data center-এর ভেতরে multi-leader।** লাভ প্রায় নেই, conflict পুরোটাই।
+2. **LWW-কে নিরাপদ default ভাবা।** লেখা চুপচাপ হারায়, আর ঘড়ির ভুলে পরের লেখাও।
+3. **Stock বা booking-এর মতো সীমার data দুই leader-এ লিখতে দেওয়া।** প্রতিটা leader নিজে check করে, মিলিয়ে দেখলে overselling।
+4. **Auto-increment id রেখে দেওয়া।** দুই leader একই id দেয়; জোড়-বিজোড় বা UUID দাও।
+5. **Conflict-এর সময় transaction অটুট থাকবে ভাবা।** সমাধান হয় প্রতিটা row আলাদাভাবে।
+6. **Failover-এর পর home region-এর conflict ভুলে যাওয়া।** পুরোনো region ফিরলে তার জমা লেখা আসে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Multi-leader: কয়েকটা node লেখা নেয়, একে অপরকে async-এ পাঠায়। কোথায় মানায়: কয়েকটা data center, offline-এ চলা app, একসাথে editing; এক data center-এর ভেতরে প্রায় কখনো না।',
+    'সবচেয়ে বড় সমস্যা write conflict: দুটো লেখাই সফল, conflict ধরা পড়ে পরে। Sync detection চাইলে single-leader-ই নাও।',
+    'সবচেয়ে ভালো কৌশল এড়ানো: একটা record-এর সব লেখা এক leader-এ (home region)। Failover, জায়গা বদল আর ভাগের data-য় এড়ানো ভাঙে।',
+    'Conflict হলে সবাইকে মিলতেই হবে: LWW (data হারায়), replica অগ্রাধিকার (হারায়), মান মেলানো, বা রেখে দিয়ে app-এ মেটানো (on write বা on read, row ধরে)।',
+    'Topology: circular আর star-এ একটা node নষ্টে প্রবাহ থামে, id দিয়ে loop ঠেকাতে হয়; all-to-all-এ লেখা আগে-পরে পৌঁছাতে পারে।',
+  ]}
+/>
+
+## এরপর কী
+
+Multi-leader-এ তবু প্রতিটা লেখা কোনো একটা leader দিয়ে যায়, আর leader-রা ক্রম ঠিক করে। আরও এক ধাপ: যদি কোনো leader-ই না থাকে? Client সরাসরি কয়েকটা node-এ লেখে, কয়েকটা node থেকে পড়ে, আর কয়টার উত্তর পেলে সফল বলবে তা একটা গণিত দিয়ে ঠিক হয়। কোনো node নষ্ট হলে failover-এর দরকারই নেই।
+
+পরের lesson: <LessonLink id="m05-l22-leaderless-quorum" />।

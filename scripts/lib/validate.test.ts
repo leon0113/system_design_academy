@@ -90,6 +90,12 @@ describe('validateLesson', () => {
     expect(errors.some((e) => e.startsWith('markdown link to /lessons/m01-l00-earlier'))).toBe(true);
     expect(errors).toHaveLength(2);
   });
+  it('rejects LessonLink to a problem page even though it is in the curriculum', () => {
+    const lesson = validLesson();
+    lesson.mdx += '\n<LessonLink id="p05-key-value-store" />';
+    const errors = validateLesson(lesson, new Set([...ids, 'p05-key-value-store']), entry);
+    expect(errors).toEqual(['<LessonLink id="p05-key-value-store"> is not a lesson (problems and projects cannot be linked this way)']);
+  });
   it('flags a lesson missing from the curriculum', () => {
     expect(validateLesson(validLesson(), ids, undefined).join('\n')).toContain('not in src/content/curriculum.ts');
   });

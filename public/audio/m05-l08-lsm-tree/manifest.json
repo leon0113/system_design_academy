@@ -1,0 +1,75 @@
+{
+  "lessonId": "m05-l08-lsm-tree",
+  "scenes": [
+    {
+      "id": "intro",
+      "file": "intro.mp3",
+      "textHash": "2ececd2ff5cc1b2c",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 11,
+      "generatedAt": "2026-12-25T15:33:34.903Z"
+    },
+    {
+      "id": "sorted",
+      "file": "sorted.mp3",
+      "textHash": "afcd0301c249c4e8",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 16.2,
+      "generatedAt": "2026-12-25T15:33:42.643Z"
+    },
+    {
+      "id": "memtable",
+      "file": "memtable.mp3",
+      "textHash": "caccba9e4e4d5167",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 13.4,
+      "generatedAt": "2026-12-25T15:33:47.724Z"
+    },
+    {
+      "id": "flush",
+      "file": "flush.mp3",
+      "textHash": "d1ee7916561dfe20",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 12.12,
+      "generatedAt": "2026-12-25T15:33:52.542Z"
+    },
+    {
+      "id": "read",
+      "file": "read.mp3",
+      "textHash": "a9907a87b05b3d88",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 13.17,
+      "generatedAt": "2026-12-25T15:33:58.700Z"
+    },
+    {
+      "id": "compact",
+      "file": "compact.mp3",
+      "textHash": "02cab0cbe849a3a2",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 10.27,
+      "generatedAt": "2026-12-25T15:34:04.079Z"
+    },
+    {
+      "id": "recap",
+      "file": "recap.mp3",
+      "textHash": "f0cdaf0785cc3226",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 14.37,
+      "generatedAt": "2026-12-25T15:34:09.112Z"
+    }
+  ]
+}

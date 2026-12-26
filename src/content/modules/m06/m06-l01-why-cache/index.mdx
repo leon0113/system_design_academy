@@ -1,0 +1,409 @@
+import { CacheHitLab, CacheLayersDiagram } from './diagrams';
+import { localCode, localInput, localOutput, localPython, memoCode, memoInput, memoOutput, memoPython, topkCode, topkInput, topkOutput, topkPython } from './code';
+
+## আজকের সমস্যা
+
+M05-এর শেষে দোকানের চেহারা ছিল এরকম:
+
+```text
+Customer ──▶ load balancer ──▶ app × 4 ──▶ PgBouncer ──▶ PostgreSQL leader (লেখা)
+                                                    └──▶ read replica × 2 (পড়া)
+```
+
+Database এখন শক্তপোক্ত। কিন্তু একটা জিনিস একই আছে: **প্রতিটা product page প্রতিবার database পর্যন্ত যায়।**
+
+একটা product page খুলতে app 4টা query চালায়: product-এর তথ্য, দাম আর stock, review-এর সারাংশ, category। Eid sale-এ প্রতি সেকেন্ডে 2,000টা product page খোলা হয়। মানে প্রতি সেকেন্ডে 8,000টা query, দুটো replica-র ওপর।
+
+অথচ সেই 8,000টা query-র বেশিরভাগ একই জিনিস জানতে চায়। Sale-এর banner-এ যে 20টা product, সেগুলোর page-ই সবাই খোলে। একটা জনপ্রিয় ফোনের দাম দিনে হয়তো একবার বদলায়, কিন্তু পড়া হয় লাখবার। প্রতিবার database একই disk page খুঁজে, একই row পড়ে, একই JSON বানিয়ে পাঠায়।
+
+Replica বাড়ানো যায় (<LessonLink id="m05-l19-leader-follower-replication" section="2. Leader আর follower" />)। কিন্তু প্রতিটা replica একটা পুরো database server: আলাদা machine, আলাদা খরচ, আলাদা replication lag।
+
+প্রশ্ন: **একই উত্তর বারবার বানানো বন্ধ করে, একবার বানিয়ে কাছে রেখে দেওয়া যায় না?**
+
+## এক লাইনে উত্তর
+
+<Term name="Cache">দামি কাজের ফল কাছে জমিয়ে রাখা, যাতে পরের বার আবার না করতে হয়।</Term> Database-এর উত্তর একটা দ্রুত জায়গায়, সাধারণত memory-তে, রেখে দাও; পরের বার আগে সেখানে খোঁজো, না পেলে তবেই database-এ যাও। এটা কাজ করে কারণ memory database-এর চেয়ে অনেক দ্রুত, অল্প কয়েকটা জিনিসই বেশিরভাগ বার পড়া হয়, আর সেগুলো খুব কম বদলায়। দাম দিতে হয় একটা: cache-এর copy মাঝে মাঝে পুরোনো হতে পারে।
+
+## সহজ উদাহরণ
+
+মুদি দোকানের মালিক চাল, ডাল, তেল, চিনি রাখেন counter-এর ঠিক পাশের তাকে। বাকি হাজারটা জিনিস পেছনের গুদামে। দিনের বেশিরভাগ খদ্দের ঐ চার-পাঁচটা জিনিসই চায়, তাই তিনি প্রায় কখনো গুদামে যান না। কেউ কম চলতি কিছু চাইলে তবেই গুদামে যান, আর সেটা বারবার চাওয়া হতে থাকলে সামনের তাকে এনে রাখেন।
+
+উদাহরণ কোথায় মেলে না: সামনের তাকের তেলের বোতল আর গুদামের তেলের বোতল একই জিনিস। Cache-এ থাকে **copy**। গুদামে দাম বদলে গেলে সামনের তাকের দামের ট্যাগ নিজে থেকে বদলায় না; কাউকে বদলাতে হয়, নইলে খদ্দের পুরোনো দাম দেখে। আর দোকানের তাক ভরলে মালিক চোখে দেখে ঠিক করেন কী সরাবেন; cache-কে এর জন্য একটা নিয়ম দিতে হয় (lesson 6)।
+
+## ধাপে ধাপে
+
+### 1. Cache আসলে কী
+
+Cache একটা key → value-এর ভান্ডার। App একটা key দিয়ে খোঁজে, যেমন `product:42`:
+
+- **পেলে:** <Term name="Cache Hit">চাওয়া জিনিস cache-এ পাওয়া গেল, তাই মূল উৎসে যেতে হলো না।</Term> Database-এ যাওয়াই লাগে না।
+- **না পেলে:** <Term name="Cache Miss">চাওয়া জিনিস cache-এ নেই বা মেয়াদ শেষ, তাই মূল উৎস থেকে আনতে হলো।</Term> App database থেকে আনে, উত্তর দেয়, আর পরের জনের জন্য cache-এ রেখে দেয়।
+
+শব্দগুলো চেনা লাগছে, কারণ CDN-এ ঠিক এই জিনিস দেখেছ (<LessonLink id="m02-l09-cdn" section="3. Pull CDN: miss, hit আর TTL" />)। CDN হলো file-এর cache। এই module-এ একই ধারণা যাবে আরও ভেতরে: database-এর উত্তর, হিসাবের ফল, পুরো API response।
+
+সবচেয়ে জরুরি নিয়ম: **cache আসল সত্য না।** আসল data থাকে database-এ, যেটা system of record। Cache-এর সব কিছু মুছে গেলেও database থেকে আবার বানানো যায়; একে derived data বলে (<LessonLink id="m05-l03-normalization-denormalization" />)। তাই যা হারালে ক্ষতি, যেমন নতুন order, সেটা কখনো শুধু cache-এ রাখা যায় না।
+
+### 2. কেন কাজ করে, কারণ 1: গতির ফারাক
+
+Latency ladder-এ দেখেছ, RAM থেকে একটা মান পড়তে প্রায় 100 ns, আর data center-এর ভেতরে একটা network round trip প্রায় 0.5 ms (<LessonLink id="m01-l08-estimation-numbers" section="5. Latency ladder: কোন কাজে কত সময়" />)। একটা database query-তে আরও যোগ হয়: query parse, plan, index খোঁজা, হয়তো disk, row থেকে উত্তর বানানো।
+
+এই lesson-এ আমরা তিনটা আন্দাজ ধরব (benchmark না, ঘর বোঝার জন্য):
+
+| কোথা থেকে পড়া | ধরা সময় |
+|---|---|
+| App process-এর নিজের memory | 0.01 ms |
+| একই data center-এর Redis | 0.5 ms |
+| Database-এর একটা query | 6 ms |
+
+App-এর memory database-এর চেয়ে প্রায় 600 গুণ, Redis প্রায় 12 গুণ দ্রুত। আর শুধু গতি না: cache থেকে যে উত্তর গেল, সেই query database-কে করতেই হলো না। Database-এর CPU আর connection বাঁচল।
+
+### 3. কেন কাজ করে, কারণ 2: অল্প কয়েকটা জিনিসই বেশি পড়া হয়
+
+দোকানে 10,000 product। সব product সমান জনপ্রিয় হলে cache-এ 200টা রাখলে মাত্র 2% request ধরা পড়ত। কিন্তু বাস্তবে জনপ্রিয়তা খুব অসমান: banner-এর product, ভাইরাল ফোন, সস্তা চার্জার। শেষের হাজার হাজার product মাসে হয়তো একবার খোলা হয়।
+
+এই অসমান ছবিটা মাপার একটা প্রচলিত মডেল আছে, যাকে **Zipf ধাঁচ** বলে: জনপ্রিয়তার তালিকায় i নম্বর জিনিসের ভাগ মোটামুটি 1/i-এর অনুপাতে। 1 নম্বর product 2 নম্বরের দ্বিগুণ, 10 নম্বরের দশ গুণ বার খোলা হয়। এই মডেলে 10,000-এর সবচেয়ে জনপ্রিয় 200টা (2%) মোট request-এর প্রায় 60% পায় (code sample 2)।
+
+আরেকটা দিক হলো সময়: যা এইমাত্র পড়া হলো, সেটা খুব শিগগির আবার পড়া হওয়ার সম্ভাবনা বেশি। একে বলে <Term name="Temporal Locality">যে data এইমাত্র পড়া হয়েছে, সেটাই খুব শিগগির আবার পড়া হওয়ার প্রবণতা; এই কারণেই সম্প্রতি পড়া জিনিস cache-এ রাখলে কাজ দেয়।</Term> একজন customer একটা product খুলল, এক মিনিট পরে আবার, তারপর বন্ধুকে link পাঠাল, বন্ধুও খুলল। Sale-এর ঘণ্টায় যে product গরম, সেই ঘণ্টায় সেটাই বারবার আসে।
+
+এই দুই কারণে ছোট একটা cache বড় একটা ভাগ ধরে ফেলে। নিচের lab-এ "সবাই সমান জনপ্রিয়" আর "বেশি ঝোঁক" পাশাপাশি দেখলে পার্থক্যটা চোখে পড়বে।
+
+### 4. কেন কাজ করে, কারণ 3: পড়া বেশি, বদল কম
+
+একটা product-এর দাম দিনে একবার বদলালে আর লাখবার পড়া হলে, একবার বানানো উত্তর প্রায় লাখবার কাজে লাগে। উল্টো দিকে, যে data প্রতি সেকেন্ডে বদলায় আর একবারই পড়া হয়, তার cache-এ রাখা মানে শুধু বাড়তি কাজ: লেখার সময় cache-ও ঠিক করো, অথচ পড়ার আগেই সেটা পুরোনো।
+
+তাই cache-এর ভালো প্রার্থী চেনার তিনটা প্রশ্ন:
+
+1. **বারবার পড়া হয়?** একই key অনেকবার।
+2. **কম বদলায়?** প্রতিটা বদলের মাঝে অনেকগুলো পড়া।
+3. **বানাতে দামি?** ধীর query, কয়েকটা table জোড়া, বাইরের API call।
+
+তিনটাই "হ্যাঁ" হলে cache প্রায় নিশ্চিত লাভ।
+
+### 5. Hit ratio: একটা সংখ্যায় cache-এর কাজ
+
+<Term name="Hit Ratio">মোট request-এর কত ভাগ cache থেকে উত্তর পেল।</Term> বাকিটা <Term name="Miss Ratio">মোট request-এর যে ভাগ cache-এ পাওয়া যায়নি আর মূল উৎসে যেতে হয়েছে; 1 থেকে hit ratio বাদ দিলে পাওয়া যায়।</Term>। দুটো হিসাব এই সংখ্যা থেকেই আসে:
+
+- **Database-এর চাপ** = মোট query × miss ratio। শুধু miss-গুলোই database-এ যায়।
+- **গড় সময়** = hit ratio × cache-এর সময় + miss ratio × (cache-এর সময় + database-এর সময়)। Miss হলেও আগে cache-এ খোঁজা হয়েছে, সেই সময়টাও যোগ হয়।
+
+এখানে একটা জিনিস প্রথমে চোখ এড়িয়ে যায়: **hit ratio 90% থেকে 99% করা মানে database-এর চাপ 10 গুণ কমানো।** Miss 10% থেকে 1%-এ নামে। Hit ratio-র সংখ্যা মাত্র 9 ঘর বাড়ল, কিন্তু database যে সংখ্যা টের পায় সেটা miss ratio (হিসাব 3)। তাই cache-এর কথা বলার সময় অভিজ্ঞ engineer-রা প্রায়ই miss ratio দিয়ে ভাবেন।
+
+উল্টো দিকেও সাবধান: hit ratio খুব কম হলে cache ক্ষতি করে। প্রায় সব request miss হলে প্রতিটা request cache-এ খোঁজার সময় বাড়তি দেয়, আর কিছু বাঁচায় না।
+
+### 6. Cache কোথায় কোথায় থাকে
+
+একটা product page-এর request customer থেকে database-এর disk পর্যন্ত অনেকগুলো স্তর পার হয়। প্রায় প্রতিটা স্তরেই একটা cache বসতে পারে। যত কাছে, তত দ্রুত, কিন্তু তত কম মানুষের ভাগের আর তত কম নিয়ন্ত্রণ।
+
+| স্তর | কোথায় | কী রাখে | কে নিয়ন্ত্রণ করে |
+|---|---|---|---|
+| Browser cache | Customer-এর device | ছবি, CSS, JS, কখনো API-র উত্তর | Server-এর পাঠানো header (lesson 2) |
+| CDN | Customer-এর শহরের edge | Static file, কখনো public page | Header আর CDN-এর নিয়ম |
+| Reverse proxy | Nginx, load balancer-এর পাশে | পুরো HTTP response | Nginx-এর config |
+| App-এর memory | Node.js process-এর ভেতরে | যেকোনো object | তোমার code |
+| Shared cache | Redis বা Memcached server | যেকোনো value, key দিয়ে | তোমার code |
+| Database-এর নিজের cache | Database server-এর RAM | Table আর index-এর page | Database নিজে |
+
+প্রথম তিনটা স্তর HTTP response cache করে: পুরো উত্তর, URL ধরে। পরের দুটো app-এর ভেতরে, যেখানে তুমি ঠিক করো কী রাখবে: একটা product object, একটা হিসাবের ফল, বাইরের API-র উত্তর। শেষেরটা database নিজে চালায়, তুমি শুধু আকার ঠিক করো।
+
+এই module-এর বেশিরভাগ lesson app-এর স্তর নিয়ে, কারণ সেখানেই সবচেয়ে বেশি সিদ্ধান্ত তোমার। Browser আর CDN-এর header-এর খুঁটিনাটি পরের lesson-এ।
+
+<CacheLayersDiagram />
+
+### 7. Database-এর নিজের cache: buffer pool
+
+তুমি কিছু না করলেও database নিজে একটা cache চালায়। B-tree lesson-এ দেখেছ, database disk থেকে data পড়ে page ধরে, সাধারণত কয়েক KB-এর টুকরোয় (<LessonLink id="m05-l09-btree-index" />)। একবার পড়া page সে RAM-এর একটা অংশে রেখে দেয়, যাকে বলে <Term name="Buffer Pool">Database-এর নিজের RAM-এর যে অংশে সে সম্প্রতি পড়া table আর index-এর page রাখে, যাতে পরের query disk-এ না গিয়ে উত্তর পায়।</Term>।
+
+- **PostgreSQL:** `shared_buffers` setting। Default মাত্র 128 MB; PostgreSQL-এর নিজের documentation একটা dedicated database server-এ RAM-এর প্রায় 25% দিয়ে শুরু করতে বলে।
+- **MongoDB:** WiredTiger storage engine-এর নিজের cache। Default আকার (RAM − 1 GB)-এর 50% বা 256 MB, যেটা বড়।
+
+এর নিচে আরেকটা স্তর আছে: operating system নিজেও disk থেকে পড়া file-এর অংশ খালি RAM-এ রেখে দেয়, যাকে বলে <Term name="Page Cache">Operating system-এর খালি RAM-এ রাখা সম্প্রতি পড়া file-এর অংশ; একই file আবার পড়লে disk-এ যেতে হয় না।</Term>। PostgreSQL এর ওপর অনেকটা নির্ভর করে; এজন্যই তার buffer pool-এর পরামর্শ পুরো RAM না, এক-চতুর্থাংশ।
+
+M01-এ শিখেছিলে working set RAM-এ আঁটলে database দ্রুত থাকে (<LessonLink id="m01-l10-separate-database" />)। কথাটার ভেতরের মানে এটাই: working set buffer pool আর page cache-এ বসে থাকে।
+
+PostgreSQL-এ buffer pool কতটা কাজ করছে, এক query-তে দেখা যায়:
+
+```sql
+-- blks_hit: page found in shared_buffers; blks_read: page had to be read from the OS
+SELECT datname,
+       blks_hit,
+       blks_read,
+       round(blks_hit * 100.0 / nullif(blks_hit + blks_read, 0), 2) AS hit_pct
+FROM pg_stat_database
+WHERE datname = current_database();
+```
+
+একটা দিক মনে রাখো: `blks_read` মানেই disk না। PostgreSQL-এর buffer pool-এ না পেলে সে OS-কে চায়, আর OS-এর page cache-এ থাকলে disk ছোঁয়াই লাগে না। তাই এই সংখ্যা শুধু PostgreSQL-এর নিজের স্তরের hit ratio।
+
+**তাহলে buffer pool থাকতে app-এ আলাদা cache কেন?** কারণ buffer pool hit হলেও query-র বাকি সব খরচ থাকে: app থেকে database-এ network round trip, connection, parse, plan, কয়েকটা table জোড়া, row থেকে JSON বানানো। Buffer pool disk বাঁচায়, query বাঁচায় না। App-এর cache পুরো query-টাই বাদ দেয়, আর তৈরি উত্তর হাতে দেয়।
+
+### 8. App-এর memory, নাকি shared cache
+
+App-এর স্তরে দুটো পথ:
+
+**1. <Term name="In-process Cache">App-এর নিজের process-এর memory-তে রাখা cache, যেমন Node.js-এর একটা Map; network ছাড়াই সবচেয়ে দ্রুত পড়া, কিন্তু প্রতিটা server-এর আলাদা copy আর restart হলে খালি।</Term>** Node.js-এ একটা `Map`, বা `lru-cache`-এর মতো package। সবচেয়ে দ্রুত: network নেই, serialize নেই।
+
+কিন্তু দোকানে 4টা app server। প্রতিটার নিজের Map:
+
+- **Memory 4 গুণ:** একই product চার জায়গায়।
+- **Miss-ও 4 গুণ:** প্রতিটা server নতুন key-এর জন্য নিজে একবার database-এ যায়।
+- **চার রকম সত্য:** seller দাম বদলাল, request গেল app-1-এ। app-1 নিজের copy মুছল, কিন্তু app-2, 3, 4 জানে না। এখন কোন server-এ পড়ল, তার ওপর নির্ভর করে customer 1,200 বা 999 টাকা দেখে (code sample 3)।
+- **Deploy-এ খালি:** process restart মানে cache শূন্য।
+
+**2. <Term name="Shared Cache">সব app server-এর ভাগের একটা আলাদা cache server, যেমন Redis বা Memcached; প্রতিটা key-এর একটাই copy, সব server একই জিনিস দেখে।</Term>** একটা আলাদা server, memory-তে key → value রাখে, সব app server network দিয়ে তাকে জিজ্ঞেস করে। এক copy, এক জায়গায় মোছা, সব server একই উত্তর পায়, app restart হলেও cache থাকে। দাম: প্রতিটা পড়ায় একটা network round trip, আর চালানোর মতো আরেকটা জিনিস।
+
+দুটো প্রচলিত shared cache: **Memcached**, শুধু string key আর value রাখে, খুব হালকা; আর **Redis**, যে list, set, sorted set, hash-এর মতো data structure, মেয়াদ, Pub/Sub আর disk-এ লেখার মতো অনেক কিছু জানে। দোকানে Redis আগে থেকেই আছে, session-এর জন্য। তার ভেতরটা lesson 3-এ।
+
+বাস্তবে অনেক সময় দুটোই একসাথে চলে: খুব গরম, প্রায় কখনো না-বদলানো জিনিস (category-র তালিকা, config) কয়েক সেকেন্ডের জন্য app-এর memory-তে, বাকি সব Redis-এ। App-এর memory-তে রাখলে মেয়াদ খুব ছোট রাখো, যাতে চার রকম সত্য বেশিক্ষণ না থাকে।
+
+### 9. কী cache করবে, কী করবে না
+
+শুধু database row না। Cache-এ রাখা যায় যেকোনো দামি ফল:
+
+- **Database-এর উত্তর:** product-এর তথ্য, category-র তালিকা।
+- **হিসাবের ফল:** "এই category-তে কয়টা product, দামের পরিসর কত", review-এর গড় rating।
+- **পুরো তৈরি উত্তর:** product page-এর পুরো JSON, বা server-এ render করা HTML।
+- **বাইরের API-র উত্তর:** ডলারের বিনিময় হার, courier-এর এলাকার তালিকা। বাইরের API ধীর, আর প্রায়ই প্রতি call-এ টাকা বা rate limit থাকে।
+- **Session:** M01-এ যেটা Redis-এ রেখেছিলে।
+
+আর যা cache করা বিপজ্জনক বা অর্থহীন:
+
+- **যা একদম ঠিক হতেই হবে:** checkout-এর মুহূর্তে stock, wallet-এর balance। Product page-এ "stock আছে" cache থেকে দেখানো চলে, কিন্তু order নেওয়ার সময় database-এ transaction দিয়ে আবার দেখতে হয় (<LessonLink id="m05-l15-lost-updates-locking" />)।
+- **যা প্রায় কখনো দ্বিতীয়বার পড়া হয় না:** একজন user-এর একবারের search-এর ফল। Memory নষ্ট, hit ratio কমে।
+- **যা খুব ঘন ঘন বদলায়:** প্রতি সেকেন্ডে বদলানো counter। Cache ঠিক রাখতেই সব শক্তি যায়।
+- **একজনের ব্যক্তিগত data, ভুল key-তে:** cache key-তে user-এর পরিচয় না থাকলে একজনের cart আরেকজন দেখে। CDN-এ এই বিপদ দেখেছিলে; app-এর cache-এও একই।
+
+### 10. Cache-এর দাম
+
+Cache বিনা খরচে আসে না। চারটা দাম আগে থেকে জেনে রাখো, কারণ এই module-এর বাকি lesson এগুলোরই সমাধান।
+
+**1. পুরোনো data।** Cache-এ থাকা copy database বদলালে নিজে থেকে বদলায় না। সেই অবস্থার নাম <Term name="Stale Data">যে copy মূল data-র বদল এখনো পায়নি, তাই পুরোনো মান দেখায়; cache আর replica দুই জায়গাতেই হয়।</Term>। Replication lag-এ follower-এর পুরোনো data-র সাথে এর মিল আছে (<LessonLink id="m05-l20-replication-lag" />)। কতক্ষণ পুরোনো চলবে, তা একটা ব্যবসার সিদ্ধান্ত: product-এর বর্ণনা এক ঘণ্টা পুরোনো চলে, flash sale-এর দাম এক মিনিটও না। সবচেয়ে প্রচলিত হাতিয়ার মেয়াদ বা TTL (lesson 4), আর বদলের সাথে সাথে cache ঠিক করা (lesson 5 আর 7)।
+
+**2. Memory সীমিত।** RAM disk-এর চেয়ে অনেক দামি। সব রাখা না গেলে ঠিক করতে হয় কোনটা বাদ যাবে (lesson 6)।
+
+**3. খালি cache।** Cache server restart হলো, বা নতুন deploy-এ app-এর memory শূন্য। তখন <Term name="Cold Cache">যে cache সবে চালু হয়েছে বা খালি হয়ে গেছে, তাই প্রায় সব request miss হয়ে মূল উৎসে যায়, যতক্ষণ না আবার ভরে।</Term>: প্রায় সব request miss, পুরো চাপ database-এ। Cache যত ভালো কাজ করে, database তত ছোট রাখার লোভ হয়, আর তত বড় বিপদ cache খালি হলে (হিসাব 4)। একটা জনপ্রিয় key-এর মেয়াদ ফুরানোর মুহূর্তে হাজার request একসাথে database-এ ছুটলে সেটা cache stampede (lesson 8)।
+
+**4. আরেকটা জিনিস চালানো।** Redis-এর নিজের memory, monitoring, failover লাগে। Redis নিজেই single point of failure হতে পারে (<LessonLink id="m01-l13-single-point-of-failure" />)। আর code-এ এখন দুটো জায়গা: কোন পথে data এলো, বুঝতে debug কঠিন হয়।
+
+### 11. M06-এর পরিকল্পনা
+
+এই module-এ দোকানের সাথে যা যোগ হবে:
+
+1. Browser আর CDN-এর জন্য ঠিক header (lesson 2)।
+2. Redis চেনা: data structure, মেয়াদ, memory (lesson 3)।
+3. প্রথম আর সবচেয়ে প্রচলিত pattern: আগে cache, না পেলে database, তারপর cache-এ রাখা, মেয়াদ সহ (lesson 4)।
+4. লেখার সময় cache কীভাবে ঠিক রাখবে: write-through, write-back, write-around (lesson 5)।
+5. Memory ভরলে কী বাদ যাবে: LRU, LFU (lesson 6)।
+6. Database বদলালে cache-এর পুরোনো copy সরানো (lesson 7)।
+7. মেয়াদ ফুরানোর মুহূর্তে হাজার request-এর ভিড় (lesson 8)।
+8. একটা key এত জনপ্রিয় যে একটা Redis server-ই পারে না (lesson 9)।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা diagram, নিচে একটা lab।
+
+<CacheHitLab />
+
+1. "Cache নেই" বাছো। 2,000 page/s-এ replica-রা কত % ব্যস্ত? কত page/s পর্যন্ত তারা 100%-এর নিচে থাকে?
+2. "একটা shared Redis", "বেশি ঝোঁক", cache-এ 2%। Hit ratio কত? এবার "সবাই সমান জনপ্রিয়" করো: একই 200টা product রেখে কতটা ধরে?
+3. "বেশি ঝোঁক"-এ cache 2% থেকে 20% করো। Hit ratio কতটা বাড়ল? আর 20% থেকে 40%? Chart-এর বাঁক দেখে বলো, প্রথম কয়েক শতাংশ কেন সবচেয়ে বেশি কাজ দেয়।
+4. Cache 100% করো, তারপর "প্রতিটা server-এর memory" বাছো। Memory কত? একটা product-এর কয়টা copy?
+5. যেকোনো cache-এ "Restart-এর পরপর database-এ" সংখ্যাটা দেখো। 2,000 page/s-এ cache খালি হলে কী হয়?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Database-এর চাপ।** 2,000 page/s, প্রতিটায় 4টা query। দুটো replica মিলে আরামে 5,000 query/s সামলায় (আন্দাজ)। Cache-এ শুধু সবচেয়ে জনপ্রিয় 200টা product, জনপ্রিয়তা 1/i ধাঁচের, তাই hit ratio 60.06% (code sample 2)।
+
+<Calc
+  title="Cache ছাড়া আর 200টা product-এর cache সহ"
+  steps={[
+    { label: 'মোট query', expression: '2,000 × 4', result: '8,000 query/s' },
+    { label: 'Cache ছাড়া replica-র ব্যস্ততা', expression: '8,000 ÷ 5,000', result: '160%, ক্ষমতার বাইরে' },
+    { label: 'Miss ratio', expression: '1 − 0.6006', result: '0.3994' },
+    { label: 'Database-এ যায়', expression: '8,000 × 0.3994', result: 'প্রায় 3,195 query/s' },
+    { label: 'Replica-র ব্যস্ততা', expression: '3,195 ÷ 5,000', result: 'প্রায় 64%' },
+  ]}
+/>
+
+মাত্র 2% product cache করে database 160% থেকে 64%-এ নামল। কোনো নতুন replica লাগল না।
+
+**হিসাব 2: গড় সময়।** Redis-এ খোঁজা 0.5 ms, database 6 ms (আন্দাজ)। একটা page-এর 4টা query পরপর চলে।
+
+<Calc
+  title="Hit ratio থেকে গড় সময়"
+  steps={[
+    { label: 'Cache ছাড়া, এক query', expression: '6', result: '6 ms' },
+    { label: 'Hit 60%', expression: '0.6 × 0.5 + 0.4 × (0.5 + 6)', result: '0.3 + 2.6 = 2.9 ms' },
+    { label: 'Hit 90%', expression: '0.9 × 0.5 + 0.1 × 6.5', result: '0.45 + 0.65 = 1.1 ms' },
+    { label: 'Hit 99%', expression: '0.99 × 0.5 + 0.01 × 6.5', result: '0.495 + 0.065 = 0.56 ms' },
+    { label: 'এক page (4 query), cache ছাড়া বনাম 99%', expression: '4 × 6 বনাম 4 × 0.56', result: '24 ms বনাম 2.24 ms' },
+  ]}
+/>
+
+খেয়াল করো, 99%-এও গড় সময় Redis-এর 0.5 ms-এর নিচে নামে না। Cache যতই ভালো হোক, প্রতিটা request-কে অন্তত cache-এর সময়টা দিতে হয়। আরও কমাতে হলে আরও কাছের স্তর লাগে: app-এর memory বা browser।
+
+**হিসাব 3: 9 ঘর বাড়লে 10 গুণ কম।** একই 8,000 query/s।
+
+<Calc
+  title="Hit ratio না, miss ratio দেখো"
+  steps={[
+    { label: 'Hit 90% হলে database-এ', expression: '8,000 × 0.10', result: '800 query/s' },
+    { label: 'Hit 99% হলে database-এ', expression: '8,000 × 0.01', result: '80 query/s' },
+    { label: 'Database-এর চাপের অনুপাত', expression: '800 ÷ 80', result: '10 গুণ কম' },
+    { label: 'Hit 99.9% হলে', expression: '8,000 × 0.001', result: '8 query/s' },
+  ]}
+/>
+
+90 থেকে 99 আর 99 থেকে 99.9: দুবারই database-এর চাপ 10 গুণ কমে। ওপরের দিকের প্রতিটা ঘর নিচের দিকের চেয়ে অনেক দামি।
+
+**হিসাব 4: Memory, আর cache খালি হলে।** প্রতিটা product-এর JSON প্রায় 2 KB।
+
+<Calc
+  title="কত memory, আর restart-এর মুহূর্ত"
+  steps={[
+    { label: 'সব 10,000 product, Redis-এ এক copy', expression: '10,000 × 2 KB', result: '20,000 KB = 20 MB' },
+    { label: 'একই জিনিস 4টা server-এর memory-তে', expression: '20 MB × 4', result: '80 MB' },
+    { label: '50 লাখ user-এর জন্য বানানো recommendation, 1 KB করে', expression: '5,000,000 × 1 KB', result: '5,000,000 KB = 5 GB' },
+    { label: 'সেটা 4টা server-এর memory-তে', expression: '5 GB × 4', result: '20 GB, প্রতিটা server-এ 5 GB' },
+    { label: 'Cache খালি হলে database-এ', expression: '2,000 × 4 × 1 (সব miss)', result: '8,000 query/s = 160%' },
+  ]}
+/>
+
+পুরো product catalog মাত্র 20 MB: এই দোকানে বেছে বেছে রাখার দরকারই নেই, সবটা রাখা যায়। Recommendation-এর মতো বড় জিনিস প্রতিটা app server-এ রাখা চলে না; সেটা shared cache-এ যায়। আর শেষ লাইনটা মনে রাখো: cache-এর ভরসায় database ছোট রাখলে, cache খালি হওয়ার মুহূর্তে database ক্ষমতার 160% চাপ পায়।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. একটা Map দিয়ে in-process cache"
+  code={memoCode}
+  input={memoInput}
+  output={memoOutput}
+  python={memoPython}
+>
+
+- **Cache ছাড়া:** 10,000 request, 10,000 database call, কাল্পনিক ঘড়িতে 60,000 ms।
+- **Cache সহ:** database call মাত্র 902টা, প্রতিটা product প্রথমবার একবার। বাকি 9,098টা hit, hit ratio 91.0%।
+- **সময়:** 10,000 × 0.01 + 902 × 6 = 100 + 5,412 = 5,512 ms, প্রায় 11 গুণ কম।
+- **জনপ্রিয়তা:** product 1 একাই 1,325 বার এসেছে। 1,000-এর মধ্যে 98টা product একবারও আসেনি, তাই cache-এ নেই।
+
+কোথায় লাগে: এটাই cache-এর মূল চেহারা: আগে খোঁজো, না পেলে আনো, রেখে দাও। এখানে মেয়াদ নেই আর cache কখনো ভরে না; বাস্তবে দুটোই লাগে (lesson 4 আর 6)।
+
+</CodeSample>
+
+<CodeSample
+  title="2. কতগুলো রাখলে কত ভাগ ধরা পড়ে"
+  code={topkCode}
+  input={topkInput}
+  output={topkOutput}
+  python={topkPython}
+>
+
+- **সবাই সমান (s = 0):** যত % রাখো, তত % hit। 2% রাখলে 2%।
+- **বেশি ঝোঁক (s = 1):** 2% রাখলে 60.1%, 10% রাখলে 76.5%, 20% রাখলে 83.6%।
+- **বাঁক:** প্রথম 2% যতটা দেয় (60 ঘর), পরের 18% মিলে দেয় মাত্র আরও 23.5 ঘর।
+- **শেষ লাইন:** সবগুলো রাখতে মাত্র 20 MB।
+
+কোথায় লাগে: cache-এর আকার ঠিক করতে। প্রথমে জানো তোমার data কতটা ঝোঁকা: access log থেকে key ধরে গুনে দেখো, সবচেয়ে বেশি পড়া 1%, 10% কত ভাগ request পায়।
+
+</CodeSample>
+
+<CodeSample
+  title="3. প্রতিটা server-এর আলাদা cache বনাম একটা shared cache"
+  code={localCode}
+  input={localInput}
+  output={localOutput}
+  python={localPython}
+>
+
+- **আলাদা cache:** প্রথমে প্রতিটা server একবার করে miss করল, database-এ 4টা পড়া।
+- **দাম বদল:** app-1 database আর নিজের copy ঠিক করল। app-2, 3, 4 তখনো 1,200 দেখায়। একই মুহূর্তে দুই customer দুই দাম দেখে।
+- **Shared cache:** database-এ একটাই পড়া, একটা delete-এ চারটা server-ই 999 দেখে, memory-তে একটাই copy।
+
+কোথায় লাগে: in-process cache বেছে নেওয়ার আগে এই প্রশ্ন করো: একেক server একেক মান দেখালে কি চলবে, আর কতক্ষণ? চললে, ছোট মেয়াদ দিয়ে রাখো; না চললে shared cache।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="App-এর পড়া দ্রুত করার উপায়"
+  rows={[
+    {
+      option: 'Cache নেই, শুধু database (আর replica)',
+      benefits: 'সবসময় সর্বশেষ data (leader থেকে পড়লে); একটা জিনিস কম চালাতে হয়।',
+      costs: 'প্রতিটা request-এ query; ভিড়ে replica বাড়াতে হয়, প্রতিটা একটা পুরো database server।',
+      chooseWhen: 'Traffic কম, বা data এত ঘন ঘন বদলায় যে cache কাজে আসে না।',
+    },
+    {
+      option: 'Database-এর buffer pool বড় করা',
+      benefits: 'Code-এ কোনো বদল নেই; database নিজেই ঠিক রাখে, পুরোনো data-র প্রশ্ন নেই।',
+      costs: 'Disk বাঁচায়, query বাঁচায় না: network, parse, join সব থাকে। RAM-এর সীমা এক machine-এর।',
+      chooseWhen: 'সবার আগে: working set RAM-এ আঁটছে কিনা দেখো।',
+    },
+    {
+      option: 'In-process cache (app-এর memory)',
+      benefits: 'সবচেয়ে দ্রুত; network বা নতুন server নেই।',
+      costs: 'প্রতিটা server-এ আলাদা copy: memory বেশি, একেক server একেক মান; deploy-এ খালি।',
+      chooseWhen: 'ছোট, খুব গরম, প্রায় না-বদলানো data, ছোট মেয়াদে; বা একটাই server।',
+    },
+    {
+      option: 'Shared cache (Redis, Memcached)',
+      benefits: 'এক copy, সব server একই মান দেখে; app restart-এ টিকে থাকে; আলাদাভাবে বড় করা যায়।',
+      costs: 'প্রতি পড়ায় network round trip; আরেকটা server চালানো আর তার failure সামলানো।',
+      chooseWhen: 'কয়েকটা app server আর বারবার পড়া data: বেশিরভাগ web app-এর মূল cache।',
+    },
+    {
+      option: 'Browser আর CDN cache',
+      benefits: 'Request server পর্যন্ত আসেই না; সবচেয়ে বড় সাশ্রয়।',
+      costs: 'একবার পাঠানোর পর নিয়ন্ত্রণ কম; ব্যক্তিগত data-য় বিপদ।',
+      chooseWhen: 'ছবি, static file, সবার জন্য একই public উত্তর।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **প্রায় সব বড় web app:** database-এর সামনে Redis বা Memcached। বড় social network আর e-commerce-এ পড়ার বিশাল অংশ cache থেকে আসে, database দেখে শুধু miss আর লেখা।
+- **E-commerce:** product page, category-র তালিকা, search-এর জনপ্রিয় ফল, cart আর session।
+- **বাইরের API:** বিনিময় হার, ঠিকানা থেকে location, payment gateway-এর config: ধীর আর প্রায়ই প্রতি call-এ খরচ।
+- **Database নিজে:** প্রতিটা PostgreSQL, MySQL, MongoDB-তে buffer pool সবসময় চালু।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** প্রথমে database-এর নিজের cache কাজে লাগাও: ঠিক index আর যথেষ্ট RAM। তারপর যখন মাপা দেখায় একই ধীর query বারবার চলছে, বা database-এর CPU ভিড়ে উঠে যায়, তখন Redis আনো, শুধু সেই query-গুলোর জন্য। আন্দাজে সব কিছু cache করলে পুরোনো data-র bug আসে, লাভ আসে না। আর একটাই server থাকলে একটা `Map` বা `lru-cache` দিয়ে শুরু করাও ঠিক আছে।
+
+## সাধারণ ভুল
+
+1. **Cache-কে আসল জায়গা ভাবা।** শুধু Redis-এ order বা payment রাখা; restart-এ হারায়।
+2. **মাপার আগে cache।** ধীর query-র আসল কারণ হয়তো index না থাকা; cache সেটা ঢেকে রাখে, সারায় না।
+3. **Hit ratio না মাপা।** Cache আছে, কিন্তু 20% hit; প্রতিটা request বাড়তি সময় দিচ্ছে।
+4. **একদম ঠিক হওয়া দরকার এমন জিনিস cache থেকে নেওয়া।** Checkout-এ stock বা balance cache থেকে পড়ে সিদ্ধান্ত।
+5. **Key-তে user-এর পরিচয় না রাখা।** একজনের cart বা order আরেকজন দেখে।
+6. **কয়েকটা server-এ in-process cache, লম্বা মেয়াদে।** একেক server একেক দাম দেখায়, অনেকক্ষণ ধরে।
+7. **Cache খালি হওয়ার দিনের কথা না ভাবা।** Database এত ছোট যে cache ছাড়া এক মিনিটও টেকে না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Cache: দামি কাজের ফল দ্রুত জায়গায় (সাধারণত memory) রাখা। আগে সেখানে খোঁজো (hit), না পেলে মূল উৎস থেকে এনে রেখে দাও (miss)। আসল সত্য database-এ।',
+    'কেন কাজ করে: memory database-এর চেয়ে অনেক দ্রুত, অল্প কয়েকটা জিনিসই বেশিরভাগ বার পড়া হয় (Zipf ধাঁচ, temporal locality), আর পড়া অনেক বেশি, বদল কম।',
+    'Database-এর চাপ = মোট query × miss ratio। Hit 90% থেকে 99% মানে database-এর চাপ 10 গুণ কম। গড় সময় কখনো cache-এর নিজের সময়ের নিচে নামে না।',
+    'স্তর: browser, CDN, reverse proxy, app-এর memory, shared cache (Redis, Memcached), database-এর buffer pool আর OS-এর page cache। Buffer pool disk বাঁচায়, app-এর cache পুরো query।',
+    'In-process: সবচেয়ে দ্রুত, কিন্তু প্রতি server-এ আলাদা copy আর আলাদা মান। Shared: এক copy, সবাই একই মান, দামে একটা network round trip।',
+    'দাম: পুরোনো data, সীমিত memory, খালি cache-এ পুরো চাপ database-এ, আর চালানোর মতো আরেকটা জিনিস।',
+  ]}
+/>
+
+## এরপর কী
+
+সবচেয়ে কাছের cache হলো customer-এর নিজের browser: সেখানে hit হলে request server পর্যন্ত আসেই না। কিন্তু browser নিজে জানে না কোন উত্তর কতক্ষণ রাখা নিরাপদ। Product-এর ছবি এক বছর রাখা চলে, cart-এর উত্তর এক সেকেন্ডও না।
+
+এটা ঠিক হয় server-এর পাঠানো কয়েকটা header দিয়ে। আর মেয়াদ শেষ হলেও পুরোটা আবার না পাঠিয়ে "বদলায়নি" বলার একটা উপায় আছে, যা bandwidth বাঁচায়।
+
+পরের lesson: <LessonLink id="m06-l02-browser-cdn-cache" />।

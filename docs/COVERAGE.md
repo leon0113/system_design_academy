@@ -35,24 +35,29 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | DDIA | 1 Reliable, Scalable, Maintainable | Scaling up vs out, shared-nothing, elastic vs manual scaling | `m01-l11-vertical-horizontal-scaling` | done |
 | DDIA | 1 Reliable, Scalable, Maintainable | Rethink architecture at each order of magnitude; no one-size-fits-all scaling; keep a stateful database on one node until cost or availability forces distribution | `m01-l11-vertical-horizontal-scaling` | done |
 | DDIA | 1 Reliable, Scalable, Maintainable | Operability, simplicity (accidental complexity, abstraction), evolvability | `m01-l07-maintainability` | done |
-| DDIA | 2 Data Models | Relational vs document model; birth of NoSQL | `m05-l01-sql-vs-nosql` | planned |
-| DDIA | 2 Data Models | Object-relational mismatch; JSON document locality | `m05-l01-sql-vs-nosql` | planned |
-| DDIA | 2 Data Models | One-to-many, many-to-one, many-to-many relationships; joins; IDs vs duplicated text | `m05-l02-data-relationships` | planned |
+| DDIA | 2 Data Models | Relational vs document model; birth of NoSQL | `m05-l01-sql-vs-nosql` | done |
+| DDIA | 2 Data Models | Object-relational mismatch; JSON document locality | `m05-l01-sql-vs-nosql` | done |
+| DDIA | 2 Data Models | One-to-many, many-to-one, many-to-many relationships; joins; IDs vs duplicated text | `m05-l02-data-relationships` | done |
 | DDIA | 2 Data Models | Hierarchical model (IMS) and network model (CODASYL) history | `m05-l01-sql-vs-nosql` | merged (one paragraph on why the relational model won; product details skipped) |
-| DDIA | 2 Data Models | Schema-on-read vs schema-on-write; data locality; convergence of relational and document DBs | `m05-l02-data-relationships` | planned |
-| DDIA | 2 Data Models | Normalization vs duplication trade-off | `m05-l03-normalization-denormalization` | planned |
-| DDIA | 2 Data Models | Declarative vs imperative queries; declarative queries on the web (CSS analogy) | `m05-l04-query-languages` | planned |
+| DDIA | 2 Data Models | Schema-on-read vs schema-on-write; data locality; convergence of relational and document DBs | `m05-l02-data-relationships` | done |
+| DDIA | 2 Data Models | Normalization vs duplication trade-off | `m05-l03-normalization-denormalization` | done |
+| DDIA | Part III intro | Systems of record vs derived data (denormalized values, indexes, caches as derived data) | `m05-l03-normalization-denormalization` | done |
+| DDIA | 2 Data Models | Declarative vs imperative queries; declarative queries on the web (CSS analogy) | `m05-l04-query-languages` | done |
 | DDIA | 2 Data Models | MapReduce querying | `m05-l04-query-languages` | merged (taught as the idea behind MongoDB aggregation pipeline; MongoDB's mapReduce command is deprecated) |
-| DDIA | 2 Data Models | Property graphs, Cypher | `m05-l05-graph-databases` | planned |
-| DDIA | 2 Data Models | Graph queries in SQL (recursive CTE) | `m05-l05-graph-databases` | planned |
+| DDIA | 2 Data Models | Property graphs, Cypher | `m05-l05-graph-databases` | done |
+| DDIA | 2 Data Models | Graph queries in SQL (recursive CTE) | `m05-l05-graph-databases` | done |
 | DDIA | 2 Data Models | Triple-stores and SPARQL | `m05-l05-graph-databases` | merged (short comparison with property graphs) |
 | DDIA | 2 Data Models | Datalog | — | skipped, approved by Leon 2026-12-24 (academic query language with almost no use in today's app development; the rule-based idea is shown through Cypher) |
-| DDIA | 3 Storage and Retrieval | Append-only log as a database; hash index; segments, compaction, merging; tombstones; crash recovery | `m05-l07-log-and-hash-index` | planned |
-| DDIA | 3 Storage and Retrieval | SSTables, memtable, LSM-Tree, sparse index, compaction strategies (size-tiered, leveled) | `m05-l08-lsm-tree` | planned |
-| DDIA | 3 Storage and Retrieval | Bloom filter in LSM reads | `m05-l08-lsm-tree` | planned |
-| DDIA | 3 Storage and Retrieval | B-Tree pages, branching factor, page splits, WAL, latches | `m05-l09-btree-index` | planned |
-| DDIA | 3 Storage and Retrieval | Comparing B-Trees and LSM-Trees (write amplification, throughput, compaction interference) | `m05-l10-index-types` | planned |
-| DDIA | 3 Storage and Retrieval | Secondary indexes; clustered, covering, heap file; multi-column (concatenated) indexes | `m05-l10-index-types` | planned |
+| DDIA | 2 Data Models | Column-family (Bigtable) model as a way to manage locality | `m05-l06-kv-widecolumn-timeseries` | done |
+| DDIA | 3 Storage and Retrieval | Column families in Cassandra/HBase are mostly row-oriented, not column-oriented storage | `m05-l06-kv-widecolumn-timeseries` | done |
+| DDIA | 6 Partitioning | Cassandra compound primary key: first part picks the partition, the rest sorts rows inside it; (user_id, timestamp) for one-to-many | `m05-l06-kv-widecolumn-timeseries` | done (data model taught here; the hashing and partition side again in `m05-l24-partitioning-sharding`) |
+| not in books | — | Key-value store design (key naming, TTL, hand-made secondary index) and time-series databases (series and tags, cardinality, time chunks, roll-up, retention, delta-of-delta compression) | `m05-l06-kv-widecolumn-timeseries` | done |
+| DDIA | 3 Storage and Retrieval | Append-only log as a database; hash index; segments, compaction, merging; tombstones; crash recovery | `m05-l07-log-and-hash-index` | done |
+| DDIA | 3 Storage and Retrieval | SSTables, memtable, LSM-Tree, sparse index, compaction strategies (size-tiered, leveled) | `m05-l08-lsm-tree` | done |
+| DDIA | 3 Storage and Retrieval | Bloom filter in LSM reads | `m05-l08-lsm-tree` | done |
+| DDIA | 3 Storage and Retrieval | B-Tree pages, branching factor, page splits, WAL, latches | `m05-l09-btree-index` | done |
+| DDIA | 3 Storage and Retrieval | Comparing B-Trees and LSM-Trees (write amplification, throughput, compaction interference) | `m05-l10-index-types` | done |
+| DDIA | 3 Storage and Retrieval | Secondary indexes; clustered, covering, heap file; multi-column (concatenated) indexes | `m05-l10-index-types` | done |
 | DDIA | 3 Storage and Retrieval | Multi-dimensional / spatial indexes (R-tree) | `m10-l20-geohash` | planned |
 | DDIA | 3 Storage and Retrieval | Full-text and fuzzy indexes | `m13-l04-inverted-index` | planned |
 | DDIA | 3 Storage and Retrieval | In-memory databases | `m06-l03-redis-basics` | planned |
@@ -73,40 +78,40 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | DDIA | 4 Encoding and Evolution | Service API versioning | `m03-l07-api-versioning` | done |
 | DDIA | 4 Encoding and Evolution | Message-passing dataflow: brokers, actor model | `m07-l06-rabbitmq` | planned |
 | DDIA | Part II intro | Shared-memory (cost grows faster than size, NUMA, one location), shared-disk (lock contention), shared-nothing (no special hardware, multi-region, extra complexity) | `m01-l11-vertical-horizontal-scaling` | done |
-| DDIA | Part II intro | Replication vs partitioning as the two ways to distribute data | `m05-l19-leader-follower-replication` | planned |
-| DDIA | 5 Replication | Leaders and followers; sync vs async replication; semi-sync | `m05-l19-leader-follower-replication` | planned |
-| DDIA | 5 Replication | Setting up new followers (snapshot + log position) | `m05-l19-leader-follower-replication` | planned |
-| DDIA | 5 Replication | Follower failure (catch-up recovery); leader failure (failover, split brain, STONITH) | `m05-l19-leader-follower-replication` | planned |
-| DDIA | 5 Replication | Replication logs: statement-based, WAL shipping, logical (row-based), trigger-based | `m05-l19-leader-follower-replication` | planned |
-| DDIA | 5 Replication | Replication lag; eventual consistency | `m05-l20-replication-lag` | planned |
-| DDIA | 5 Replication | Read-your-writes, monotonic reads, consistent prefix reads; solutions | `m05-l20-replication-lag` | planned |
-| DDIA | 5 Replication | Multi-leader: multi-datacenter, offline clients, collaborative editing | `m05-l21-multi-leader-replication` | planned |
-| DDIA | 5 Replication | Write conflicts: avoidance, convergence, LWW, custom resolution | `m05-l21-multi-leader-replication` | planned |
-| DDIA | 5 Replication | Automatic conflict resolution: CRDTs, mergeable data, operational transformation | `m05-l23-concurrent-writes` | planned |
-| DDIA | 5 Replication | Multi-leader topologies (circular, star, all-to-all) | `m05-l21-multi-leader-replication` | planned |
-| DDIA | 5 Replication | Leaderless replication; read repair; anti-entropy | `m05-l22-leaderless-quorum` | planned |
-| DDIA | 5 Replication | Quorums w + r > n; limitations of quorum consistency; monitoring staleness | `m05-l22-leaderless-quorum` | planned |
-| DDIA | 5 Replication | Sloppy quorums and hinted handoff; multi-datacenter leaderless | `m05-l22-leaderless-quorum` | planned |
-| DDIA | 5 Replication | Detecting concurrent writes: LWW, happens-before, concurrency, siblings, version vectors | `m05-l23-concurrent-writes` | planned |
-| DDIA | 6 Partitioning | Partitioning and replication combined | `m05-l24-partitioning-sharding` | planned |
-| DDIA | 6 Partitioning | Partitioning by key range; by hash of key; skew and hot spots | `m05-l24-partitioning-sharding` | planned |
+| DDIA | Part II intro | Replication vs partitioning as the two ways to distribute data | `m05-l19-leader-follower-replication` | done |
+| DDIA | 5 Replication | Leaders and followers; sync vs async replication; semi-sync | `m05-l19-leader-follower-replication` | done |
+| DDIA | 5 Replication | Setting up new followers (snapshot + log position) | `m05-l19-leader-follower-replication` | done |
+| DDIA | 5 Replication | Follower failure (catch-up recovery); leader failure (failover, split brain, STONITH) | `m05-l19-leader-follower-replication` | done |
+| DDIA | 5 Replication | Replication logs: statement-based, WAL shipping, logical (row-based), trigger-based | `m05-l19-leader-follower-replication` | done |
+| DDIA | 5 Replication | Replication lag; eventual consistency | `m05-l20-replication-lag` | done |
+| DDIA | 5 Replication | Read-your-writes, monotonic reads, consistent prefix reads; solutions | `m05-l20-replication-lag` | done |
+| DDIA | 5 Replication | Multi-leader: multi-datacenter, offline clients, collaborative editing | `m05-l21-multi-leader-replication` | done |
+| DDIA | 5 Replication | Write conflicts: avoidance, convergence, LWW, custom resolution | `m05-l21-multi-leader-replication` | done |
+| DDIA | 5 Replication | Automatic conflict resolution: CRDTs, mergeable data, operational transformation | `m05-l23-concurrent-writes` | done |
+| DDIA | 5 Replication | Multi-leader topologies (circular, star, all-to-all) | `m05-l21-multi-leader-replication` | done |
+| DDIA | 5 Replication | Leaderless replication; read repair; anti-entropy | `m05-l22-leaderless-quorum` | done |
+| DDIA | 5 Replication | Quorums w + r > n; limitations of quorum consistency; monitoring staleness | `m05-l22-leaderless-quorum` | done |
+| DDIA | 5 Replication | Sloppy quorums and hinted handoff; multi-datacenter leaderless | `m05-l22-leaderless-quorum` | done |
+| DDIA | 5 Replication | Detecting concurrent writes: LWW, happens-before, concurrency, siblings, version vectors | `m05-l23-concurrent-writes` | done |
+| DDIA | 6 Partitioning | Partitioning and replication combined | `m05-l24-partitioning-sharding` | done |
+| DDIA | 6 Partitioning | Partitioning by key range; by hash of key; skew and hot spots | `m05-l24-partitioning-sharding` | done |
 | DDIA | 6 Partitioning | Relieving hot spots (key salting) | `m06-l09-hot-keys` | planned |
 | DDIA | 6 Partitioning | Consistent hashing (as used for partitioning) | `m10-l11-consistent-hashing` | planned |
-| DDIA | 6 Partitioning | Secondary indexes by document (local, scatter/gather) and by term (global) | `m05-l25-partition-secondary-indexes` | planned |
-| DDIA | 6 Partitioning | Rebalancing: why not hash mod N; fixed partitions; dynamic; proportional to nodes | `m05-l26-rebalancing-routing` | planned |
-| DDIA | 6 Partitioning | Automatic vs manual rebalancing | `m05-l26-rebalancing-routing` | planned |
-| DDIA | 6 Partitioning | Request routing; coordination service (ZooKeeper); gossip | `m05-l26-rebalancing-routing` | planned |
-| DDIA | 6 Partitioning | Parallel query execution (MPP) | `m05-l26-rebalancing-routing` | planned |
-| DDIA | 7 Transactions | What a transaction is; meaning of ACID; BASE | `m05-l12-transactions-acid` | planned |
-| DDIA | 7 Transactions | Single-object and multi-object operations; handling errors and aborts | `m05-l12-transactions-acid` | planned |
-| DDIA | 7 Transactions | Read committed: no dirty reads, no dirty writes; implementation | `m05-l13-read-committed` | planned |
-| DDIA | 7 Transactions | Snapshot isolation, repeatable read, read skew, MVCC, visibility rules, indexes with MVCC | `m05-l14-snapshot-isolation` | planned |
-| DDIA | 7 Transactions | Lost updates: atomic writes, explicit locking (SELECT FOR UPDATE), automatic detection, compare-and-set | `m05-l15-lost-updates-locking` | planned |
-| DDIA | 7 Transactions | Conflict resolution and replication for lost updates | `m05-l15-lost-updates-locking` | planned |
-| DDIA | 7 Transactions | Write skew, phantoms, materializing conflicts | `m05-l16-write-skew-phantoms` | planned |
-| DDIA | 7 Transactions | Actual serial execution; stored procedures; partitioning for serial execution | `m05-l17-serializability` | planned |
-| DDIA | 7 Transactions | Two-phase locking (2PL); predicate locks; index-range locks | `m05-l17-serializability` | planned |
-| DDIA | 7 Transactions | Serializable snapshot isolation (SSI); pessimistic vs optimistic concurrency control | `m05-l17-serializability` | planned |
+| DDIA | 6 Partitioning | Secondary indexes by document (local, scatter/gather) and by term (global) | `m05-l25-partition-secondary-indexes` | done |
+| DDIA | 6 Partitioning | Rebalancing: why not hash mod N; fixed partitions; dynamic; proportional to nodes | `m05-l26-rebalancing-routing` | done |
+| DDIA | 6 Partitioning | Automatic vs manual rebalancing | `m05-l26-rebalancing-routing` | done |
+| DDIA | 6 Partitioning | Request routing; coordination service (ZooKeeper); gossip | `m05-l26-rebalancing-routing` | done |
+| DDIA | 6 Partitioning | Parallel query execution (MPP) | `m05-l26-rebalancing-routing` | done |
+| DDIA | 7 Transactions | What a transaction is; meaning of ACID; BASE | `m05-l12-transactions-acid` | done |
+| DDIA | 7 Transactions | Single-object and multi-object operations; handling errors and aborts | `m05-l12-transactions-acid` | done |
+| DDIA | 7 Transactions | Read committed: no dirty reads, no dirty writes; implementation | `m05-l13-read-committed` | done |
+| DDIA | 7 Transactions | Snapshot isolation, repeatable read, read skew, MVCC, visibility rules, indexes with MVCC | `m05-l14-snapshot-isolation` | done |
+| DDIA | 7 Transactions | Lost updates: atomic writes, explicit locking (SELECT FOR UPDATE), automatic detection, compare-and-set | `m05-l15-lost-updates-locking` | done |
+| DDIA | 7 Transactions | Conflict resolution and replication for lost updates | `m05-l15-lost-updates-locking` | done |
+| DDIA | 7 Transactions | Write skew, phantoms, materializing conflicts | `m05-l16-write-skew-phantoms` | done |
+| DDIA | 7 Transactions | Actual serial execution; stored procedures; partitioning for serial execution | `m05-l17-serializability` | done |
+| DDIA | 7 Transactions | Two-phase locking (2PL); predicate locks; index-range locks | `m05-l17-serializability` | done |
+| DDIA | 7 Transactions | Serializable snapshot isolation (SSI); pessimistic vs optimistic concurrency control | `m05-l17-serializability` | done |
 | DDIA | 8 Trouble with Distributed Systems | Faults and partial failures; cloud computing vs supercomputing | `m10-l01-partial-failure` | planned |
 | DDIA | 8 Trouble with Distributed Systems | Unreliable networks; network faults in practice; network partitions | `m10-l02-unreliable-networks` | planned |
 | DDIA | 8 Trouble with Distributed Systems | Detecting faults | `m10-l02-unreliable-networks` | planned |
@@ -179,11 +184,11 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 |---|---|---|---|---|
 | SDI | 1 Scale from Zero to Millions | Single server setup; request flow; traffic sources | `m01-l01-one-server-app` | done |
 | SDI | 1 Scale from Zero to Millions | Separating web tier and data tier | `m01-l10-separate-database` | done |
-| SDI | 1 Scale from Zero to Millions | Which database to use (relational vs non-relational) | `m05-l01-sql-vs-nosql` | planned |
+| SDI | 1 Scale from Zero to Millions | Which database to use (relational vs non-relational) | `m05-l01-sql-vs-nosql` | done |
 | SDI | 1 Scale from Zero to Millions | Vertical vs horizontal scaling and their limits | `m01-l11-vertical-horizontal-scaling` | done |
 | SDI | 1 Scale from Zero to Millions | Load balancer, private IPs, failover between web servers | `m04-l01-why-load-balancer` | done |
 | SDI | 1 Scale from Zero to Millions | Failover between web servers in depth: detecting a failed server (health checks), removing and returning it | `m04-l04-health-checks-failover` | done |
-| SDI | 1 Scale from Zero to Millions | Database replication (master/slave), its advantages, failover | `m05-l19-leader-follower-replication` | planned |
+| SDI | 1 Scale from Zero to Millions | Database replication (master/slave), its advantages, failover | `m05-l19-leader-follower-replication` | done |
 | SDI | 1 Scale from Zero to Millions | Cache tier; read-through; considerations (when, expiration, consistency, SPOF, eviction) | `m06-l04-cache-aside` | planned |
 | SDI | 1 Scale from Zero to Millions | Eviction policies (LRU, LFU, FIFO) | `m06-l06-eviction-lru-lfu` | planned |
 | SDI | 1 Scale from Zero to Millions | CDN; TTL; cost, expiry, fallback, invalidation | `m02-l09-cdn` | done |
@@ -191,7 +196,7 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | SDI | 1 Scale from Zero to Millions | Data centers; geoDNS routing; data sync; multi-DC testing | `m12-l08-multi-region` | planned |
 | SDI | 1 Scale from Zero to Millions | Message queue; decoupling producers and consumers | `m07-l01-why-queue` | planned |
 | SDI | 1 Scale from Zero to Millions | Logging, metrics, automation | `m15-l05-logs-metrics-traces` | planned |
-| SDI | 1 Scale from Zero to Millions | Sharding; sharding key; resharding; celebrity problem; joins and denormalization | `m05-l24-partitioning-sharding` | planned |
+| SDI | 1 Scale from Zero to Millions | Sharding; sharding key; resharding; celebrity problem; joins and denormalization | `m05-l24-partitioning-sharding` | done |
 | SDI | 1 Scale from Zero to Millions | Summary path to millions of users | `m09-l12-capstone-architecture` | planned |
 | SDI | 2 Back-of-the-Envelope | Power of two (data volume units) | `m01-l08-estimation-numbers` | done |
 | SDI | 2 Back-of-the-Envelope | Latency numbers every programmer should know | `m01-l08-estimation-numbers` | done |
@@ -216,14 +221,14 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 | SDI | 6 Key-Value Store | Single-server vs distributed KV store; design scope | `p05-key-value-store` | planned |
 | SDI | 6 Key-Value Store | CAP theorem (CP, AP, CA) | `m10-l07-cap-pacelc` | planned |
 | SDI | 6 Key-Value Store | Data partition and replication with consistent hashing | `p05-key-value-store` | planned |
-| SDI | 6 Key-Value Store | Quorum consensus (N, W, R) | `m05-l22-leaderless-quorum` | planned |
+| SDI | 6 Key-Value Store | Quorum consensus (N, W, R) | `m05-l22-leaderless-quorum` | done |
 | SDI | 6 Key-Value Store | Consistency models (strong, weak, eventual) | `m10-l05-strong-eventual-consistency` | planned |
-| SDI | 6 Key-Value Store | Versioning and vector clocks | `m05-l23-concurrent-writes` | planned |
+| SDI | 6 Key-Value Store | Versioning and vector clocks | `m05-l23-concurrent-writes` | done |
 | SDI | 6 Key-Value Store | Failure detection with gossip protocol | `m10-l02-unreliable-networks` | planned |
-| SDI | 6 Key-Value Store | Temporary failures: sloppy quorum, hinted handoff | `m05-l22-leaderless-quorum` | planned |
-| SDI | 6 Key-Value Store | Permanent failures: anti-entropy with Merkle trees | `m05-l22-leaderless-quorum` | planned |
+| SDI | 6 Key-Value Store | Temporary failures: sloppy quorum, hinted handoff | `m05-l22-leaderless-quorum` | done |
+| SDI | 6 Key-Value Store | Permanent failures: anti-entropy with Merkle trees | `m05-l22-leaderless-quorum` | done |
 | SDI | 6 Key-Value Store | Data center outage handling | `p05-key-value-store` | planned |
-| SDI | 6 Key-Value Store | Write path (commit log, memtable, SSTable) and read path (Bloom filter) | `m05-l08-lsm-tree` | planned |
+| SDI | 6 Key-Value Store | Write path (commit log, memtable, SSTable) and read path (Bloom filter) | `m05-l08-lsm-tree` | done |
 | SDI | 7 Unique ID Generator | Multi-master auto-increment, UUID, ticket server, Twitter Snowflake | `m10-l17-unique-ids` | planned |
 | SDI | 7 Unique ID Generator | Snowflake bit layout, timestamp, sequence; clock sync; tuning section lengths | `m10-l17-unique-ids` | planned |
 | SDI | 7 Unique ID Generator | Full design problem | `p04-unique-id-generator` | planned |
@@ -270,12 +275,12 @@ Extracted text: `.cache/books/<book>/<NN>-<chapter>.txt` (never committed). Chap
 |---|---|---|---|---|
 | Quorum | M10 | `m05-l22-leaderless-quorum` | Quorum is the core of leaderless replication and cannot be taught apart from it; M10 lessons build on it | moved |
 | Fencing tokens | M10 (distributed locks are M09) | `m09-l08-distributed-locks-fencing` | Fencing tokens are the fix for unsafe distributed locks, so they are taught together | moved |
-| WAL | M05 | `m05-l09-btree-index` | Taught where it is needed: crash safety of B-Tree pages; reused in replication | merged |
+| WAL | M05 | `m05-l08-lsm-tree`, `m05-l09-btree-index` | First taught in l08 (memtable crash recovery), reused in l09 for B-Tree page crash safety and later in replication | merged |
 | Leader election | M10 | `m10-l12-consensus-coordination` | Leader election is a consensus problem; taught with coordination services | merged |
 | Unreliable networks and clocks | M10 (one item) | `m10-l02-unreliable-networks`, `m10-l03-unreliable-clocks` | Split into two lessons, each 15-20 minutes | moved |
 | Strong and eventual consistency; linearizability and causality | M10 | `m10-l05` to `m10-l08` | Split into four lessons so the theory stays correct | moved |
 | Redundancy | M12 | `m12-l05-redundancy-failover` | Taught with failover | merged |
-| Database cache | M06 | `m06-l01-why-cache` | Taught as one of the cache layers, with DB buffer pool | merged |
+| Database cache | M06 | `m06-l01-why-cache` | Taught as one of the cache layers, with DB buffer pool and OS page cache | done |
 | Windows and event time | M13 (one item) | `m13-l11-windows-event-time` | Video lesson | planned |
 | OWASP Top 10 | M14 | `m14-l09-owasp-part1`, `m14-l10-owasp-part2` | Split to stay within 20 minutes | moved |
 | Privacy and data ethics | not in CLAUDE.md list | `m14-l13-privacy-data-ethics` | Added to cover DDIA chapter 12 ethics sections | planned |

@@ -1,0 +1,393 @@
+import { LayoutLab, ModelExplorer } from './diagrams';
+import { documentCode, documentInput, documentOutput, documentPython, jsoncolCode, jsoncolInput, jsoncolOutput, jsoncolPython, relationalCode, relationalInput, relationalOutput, relationalPython } from './code';
+
+## আজকের সমস্যা
+
+M04-এর শেষে দোকানের অবস্থা এমন:
+
+```text
+Customer ──▶ load balancer ──▶ app × 4 (stateless)
+                                  ├──▶ Redis (session)
+                                  └──▶ database (একটাই)
+```
+
+App server-এর স্তর এখন মজবুত। কিন্তু প্রতিটা request শেষে যায় একটা database-এ। এই module-এ সেই database-কে খুলে দেখব: সে data কীভাবে রাখে, কোন query কেন ধীর, একসাথে অনেক লেখা এলে কী হয়, আর একটা database কীভাবে কয়েকটা হয়।
+
+শুরুটা একটা তর্ক দিয়ে। দোকানের নতুন feature-এর আলোচনায় দলের দুজন দুই দিকে:
+
+- একজন: "MongoDB নাও। আমাদের সব data তো JSON, schema-র ঝামেলা নেই, আর NoSQL scale করে।"
+- আরেকজন: "PostgreSQL নাও। সবাই ব্যবহার করে, order আর payment-এ SQL ছাড়া চলে না।"
+
+দুজনের কথাতেই কিছু সত্যি আছে, কিছু ভুল। প্রশ্ন: **SQL আর NoSQL database আসলে কোথায় আলাদা, আর দোকানের মতো একটা app-এর জন্য কীভাবে বাছবে?**
+
+## এক লাইনে উত্তর
+
+<Term name="Relational Database">যে database data রাখে table-এ (row আর column), table-গুলোর সম্পর্ক রাখে id দিয়ে, আর SQL দিয়ে query করা যায়; যেমন PostgreSQL, MySQL।</Term> একটা জিনিসের তথ্য কয়েকটা table-এ ভাগ করে রাখে আর পড়ার সময় JOIN দিয়ে জোড়ে। <Term name="Document Database">যে database একটা জিনিসের সব তথ্য একটা JSON-এর মতো document-এ একসাথে রাখে; যেমন MongoDB।</Term> একটা জিনিসের সব তথ্য একসাথে রাখে, তাই পুরোটা একবারে পড়া দ্রুত, কিন্তু অনেক জায়গার ভাগের তথ্য বদলানো কঠিন। "NoSQL" কোনো একটা প্রযুক্তি না, relational না এমন অনেক database-এর ছাতা নাম। বাছাই হয় data-র আকার আর কোন query বেশি চলে, সেটা দেখে।
+
+## সহজ উদাহরণ
+
+একটা পাইকারি দোকানের হিসাব দুইভাবে রাখা যায়।
+
+**আলাদা খাতা:** একটা customer খাতা, একটা product খাতা, একটা বিক্রির খাতা। বিক্রির খাতায় লেখা "customer 17, product 203, 2টা"। নাম লেখা নেই, শুধু নম্বর। একটা বিক্রির পুরো ছবি পেতে তিনটা খাতা খুলে নম্বর মেলাতে হয়। কিন্তু একটা product-এর নাম বদলালে শুধু product খাতার এক লাইন বদলাও।
+
+**প্রতি customer-এর একটা ফাইল:** ফাইল খুললেই সেই customer-এর সব কেনাকাটা, product-এর নাম আর দাম সহ। একবারে সব পাওয়া যায়। কিন্তু একটা product-এর নাম বদলালে যত ফাইলে সেই product আছে, সব খুলে বদলাতে হয়।
+
+প্রথমটা relational, দ্বিতীয়টা document।
+
+উদাহরণ কোথায় মেলে না: মানুষের কাছে তিনটা খাতা মেলানো ধীর কাজ, কিন্তু database index দিয়ে নম্বর মেলায় microsecond-এ; JOIN-এর দাম খাতা মেলানোর মতো ভারী না। আর ফাইলের ক্ষেত্রে মানুষ জানে কোন কোন ফাইলে product-টা আছে, database-কে সেটা খুঁজে বের করতে হয়।
+
+## ধাপে ধাপে
+
+### 1. Data model কী, আর কেন এটা আগে ঠিক করতে হয়
+
+তোমার code-এ order একটা object: ভেতরে customer, item-এর array, প্রতিটা item-এ product। Database-কে এটা কোনো একটা আকারে রাখতে হয়। <Term name="Data Model">Data কী আকারে সাজিয়ে রাখা হয় আর কীভাবে তার মধ্যে সম্পর্ক বোঝানো হয়: table আর row, JSON document, নাকি node আর edge।</Term>
+
+Data model ঠিক করে দেয় কোন কাজ অল্প চেষ্টায় হবে আর কোনটায় কষ্ট। একবার বেছে ফেলে লাখো row জমলে বদলানো খুব দামি। তাই এই সিদ্ধান্ত code লেখার আগে।
+
+আজ দুটো model দেখব: relational আর document। বাকি তিনটা পরিবার (graph, key-value, wide-column) এই module-এর পরের lesson-গুলোতে।
+
+### 2. Relational model: table, row আর key
+
+Relational database-এ সব data থাকে <Term name="Table">Relational database-এ একই ধরনের জিনিসের তালিকা; প্রতিটা row একটা জিনিস, প্রতিটা column একটা তথ্য, আর সব row-এর column একই।</Term> দোকানের একটা order চারটা table-এ:
+
+| Table | কী রাখে | Column |
+|---|---|---|
+| `sellers` | প্রতিটা seller একবার | id, name |
+| `products` | প্রতিটা product একবার | id, name, price, seller_id |
+| `orders` | প্রতিটা order একবার | id, customer, placed_at |
+| `order_items` | একটা order-এর প্রতিটা item | order_id, product_id, qty, unit_price |
+
+দুটো জিনিস এই model-এর মূল:
+
+- <Term name="Primary Key">Table-এর যে column (বা column-এর জোড়া) প্রতিটা row-কে আলাদা করে চেনায়; দুটো row-এর একই মান হতে পারে না।</Term> `products.id = 101` মানে ঠিক একটা product।
+- <Term name="Foreign Key">একটা table-এর column, যার মান আরেকটা table-এর primary key; দুই table-এর row-কে জোড়ে, আর database চাইলে নিশ্চিত করে যে সেই row আসলেই আছে।</Term> `products.seller_id = 1` মানে "এই product seller 1-এর"। নাম লেখা নেই, শুধু id।
+
+ফলে প্রতিটা তথ্য থাকে **এক জায়গায়**। Seller-এর নাম শুধু `sellers` table-এ। বাকি সবাই id দিয়ে তাকে দেখায়। কেন এটা গুরুত্বপূর্ণ, তা অংশ 7-এ দেখবে।
+
+আর একটা নিয়ম: একটা table-এর সব row-এর column একই। নতুন column লাগলে আগে table বদলাতে হয় (`ALTER TABLE`)। Data-র আকার database আগে থেকে জানে, আর ভুল আকারের লেখা ফিরিয়ে দেয়। এর ভালো আর মন্দ দুই দিক পরের lesson-এ।
+
+### 3. SQL আর JOIN
+
+Relational database-এর ভাষা <Term name="SQL">Structured Query Language: relational database-এ data চাওয়া, লেখা আর table বানানোর ভাষা; তুমি বলো কী চাও, database ঠিক করে কীভাবে আনবে।</Term> Order page-এর জন্য চারটা table জুড়তে হয়:
+
+```sql
+SELECT o.id, o.customer, p.name AS product, s.name AS seller, i.qty, i.unit_price
+FROM orders o
+JOIN order_items i ON i.order_id = o.id
+JOIN products p ON p.id = i.product_id
+JOIN sellers s ON s.id = p.seller_id
+WHERE o.id = 5001;
+```
+
+<Term name="JOIN">SQL-এর যে কাজ দুই বা বেশি table-এর row মিলিয়ে একটা ফলাফল বানায়, সাধারণত foreign key আর primary key মিলিয়ে।</Term> এখানে প্রতিটা item-এর `product_id` দিয়ে `products`-এর row, আর তার `seller_id` দিয়ে `sellers`-এর row খুঁজে পাশাপাশি বসানো হয়।
+
+খেয়াল করো, query-তে কোথাও লেখা নেই **কীভাবে** খুঁজবে: কোন table আগে পড়বে, কোন index ব্যবহার করবে। সেটা database নিজে ঠিক করে (অংশ 8)। আর পুরোটা **একটা** query, মানে app থেকে database একবার যাওয়া-আসা।
+
+### 4. Document model: একটা জিনিস, একটা document
+
+Document database-এ একই order দেখতে এমন:
+
+```json
+{
+  "_id": 5001,
+  "customer": "Leon",
+  "placedAt": "2026-12-20",
+  "items": [
+    { "productId": 101, "product": "Power Bank", "seller": "Dhaka Gadgets", "qty": 1, "unitPrice": 1500 },
+    { "productId": 103, "product": "Cotton Panjabi", "seller": "Rong Fashion", "qty": 1, "unitPrice": 2200 }
+  ]
+}
+```
+
+- **Document:** একটা জিনিসের সব তথ্য, ভেতরে array আর nested object সহ। MongoDB এটা রাখে BSON নামের binary format-এ (<LessonLink id="m03-l04-encoding-formats" />)।
+- <Term name="Collection">Document database-এ একই ধরনের document-এর দল, relational-এর table-এর মতো; তবে সব document-এর field এক হওয়ার বাধ্যবাধকতা নেই।</Term> যেমন `orders`, `products`।
+- **ভেতরে রাখা (embed):** item-গুলো আলাদা table-এ না, order-এর ভেতরেই। Order ছাড়া item-এর আলাদা অস্তিত্ব নেই, তাই ভেতরে রাখা স্বাভাবিক।
+
+এই আকারটা একটা গাছের মতো: order-এর নিচে item, item-এর নিচে তার তথ্য। যে data এমন গাছের মতো, আর যার পুরোটা একসাথে পড়া হয় (একটা order, একটা profile, একটা blog post তার section-সহ), তার জন্য document model স্বাভাবিক।
+
+### 5. Object আর table-এর অমিল
+
+তোমার Node.js code-এ order একটা nested object। Relational database থেকে JOIN করলে আসে সমতল row-এর তালিকা, যেখানে order-এর তথ্য প্রতিটা item-এর সাথে বারবার (code sample 1: 3টা row, প্রতিটায় `5001 | Leon | 2026-12-20`)। এগুলো ভাঁজ করে আবার nested object বানাতে হয়।
+
+এই দুই আকারের পার্থক্যের নাম <Term name="Object-Relational Mismatch">App-এর code-এ data থাকে nested object হিসেবে, relational database-এ সমতল table আর row হিসেবে; দুইয়ের মাঝে অনুবাদের যে বাড়তি কাজ আর ঝামেলা।</Term> এই অনুবাদ হাতে না লিখে সাধারণত একটা library করে: <Term name="ORM">Object-Relational Mapper: যে library table-এর row-কে code-এর object-এ আর object-কে row-এ অনুবাদ করে, যাতে প্রতিটা query হাতে লিখতে না হয়; যেমন Prisma, TypeORM, Sequelize।</Term> (MongoDB-র Mongoose একই কাজ document-এর জন্য করে, তাকে বলে ODM।)
+
+ORM কাজ কমায়, কিন্তু পার্থক্য পুরো লুকাতে পারে না। সবচেয়ে প্রচলিত ফাঁদ: ORM-এ loop-এর ভেতরে সম্পর্ক পড়লে প্রতিটা item-এর জন্য আলাদা query যায়, সেই N+1 সমস্যা (<LessonLink id="m01-l10-separate-database" section="5. নতুন খরচ 1: প্রতিটা query-তে network" />)। Prisma-র `include` বা TypeORM-এর `relations` দিয়ে একসাথে আনতে বলতে হয়।
+
+Document model-এ এই অমিল কম: database থেকে যা আসে, তা প্রায় হুবহু তোমার object। অনেক Node.js developer-এর MongoDB পছন্দের বড় কারণ এটাই।
+
+### 6. Locality: সব এক জায়গায়
+
+Document database একটা document-কে disk-এ একটানা এক টুকরো হিসেবে রাখে। Order page-এর সব কিছু এক জায়গায়, তাই একটা lookup-এ শেষ। Relational-এ order-এর row, item-এর row, product আর seller-এর row disk-এ আলাদা আলাদা জায়গায়; প্রতিটার জন্য আলাদা index lookup। এই সুবিধার নাম <Term name="Data Locality">একসাথে যে data পড়া হয়, তা disk বা memory-তে পাশাপাশি রাখা, যাতে কম জায়গা থেকে পড়ে কাজ শেষ হয়।</Term>
+
+নিচের explorer-এ নিজে দেখো: একই data, দুই model-এ, দুটো কাজ।
+
+<ModelExplorer />
+
+Locality-র লাভ সত্যি, কিন্তু তিনটা শর্তে:
+
+- **পুরো document লাগলে তবেই।** Database সাধারণত পুরো document পড়ে, তুমি একটা field চাইলেও। 200 KB-র product document থেকে শুধু দাম লাগলে বাকিটা বৃথা পড়া।
+- **ছোট document-এ।** কোনো কিছু বদলালে প্রায়ই পুরো document নতুন করে লিখতে হয়। বড় document মানে প্রতিটা ছোট বদলেও বড় লেখা।
+- **যা অসীম বাড়ে, তা ভেতরে না।** MongoDB-তে একটা document সর্বোচ্চ 16 MB। Product-এর ভেতরে সব review রাখলে, review প্রতি 500 byte ধরে, প্রায় 33,554টা review-তে দেয়াল (হিসাব 3)। Review আলাদা collection-এ রাখো।
+
+Locality শুধু document database-এর একার জিনিস না। PostgreSQL-এর একটা row-এর ভেতরেই JSON রাখা যায় (অংশ 10), তখন relational-এও সেই অংশটুকু এক জায়গায়।
+
+### 7. যেখানে document অসুবিধায় পড়ে: ভাগের জিনিস
+
+উপরের document-এ `"seller": "Dhaka Gadgets"` লেখা আছে। সেই seller-এর product আছে 3,000টা order-এ। এখন seller দোকানের নাম বদলে "Dhaka Gadget House" করল।
+
+- **Relational:** `UPDATE sellers SET name = ... WHERE id = 1`। একটা row। সব page সাথে সাথে নতুন নাম দেখায়, কারণ বাকিরা শুধু id রাখে।
+- **Document, নাম copy করে:** 3,000টা document খুঁজে প্রতিটা বদলাতে হবে। আর কাজটা মাঝপথে থামলে? MongoDB-র `updateMany` প্রতিটা document আলাদাভাবে বদলায়, পুরো কাজটা একসাথে না। Code sample 2-এ 1,200টা বদলানোর পর process মারা গেছে: এখন 1,200টা order নতুন নাম, 1,800টা পুরোনো নাম দেখায়।
+
+বিকল্প হলো document-এ নামের বদলে শুধু `sellerId` রাখা। তখন নাম বদল এক জায়গায়, কিন্তু page পড়তে order আনো, তারপর product আর seller আলাদা query-তে আনো: JOIN-এর কাজটা database থেকে তোমার app-এ চলে এলো, আর round trip তিনগুণ। MongoDB-তে `$lookup` দিয়ে database-এর ভেতরেও জোড়া যায়, কিন্তু সেটা relational database-এর JOIN-এর মতো এই model-এর মূল শক্তি না।
+
+আরেকটা কথা: app বড় হলে data আরও জড়িয়ে যায়। আজ seller শুধু একটা নাম। কাল seller-এর নিজের page, rating, follower; product-এ review, review-এ customer-এর ছবি; "যারা এটা কিনেছে তারা আরও কিনেছে"। প্রতিটা নতুন feature আরেকটা সম্পর্ক যোগ করে, আর সম্পর্ক যত বাড়ে, document model তত অস্বস্তিকর হয়। সম্পর্কের ধরনগুলো খুঁটিয়ে দেখব পরের lesson-এ।
+
+নিচের lab-এ তিনটা layout-এর দাম পাশাপাশি: পড়ার দাম আর বদলানোর দাম।
+
+<LayoutLab />
+
+### 8. পুরোনো গল্প: relational কেন জিতেছিল
+
+এই তর্ক নতুন না। 1960-70-এর দশকের জনপ্রিয় database-গুলো data রাখত গাছের মতো, রেকর্ডের ভেতরে রেকর্ড, ঠিক আজকের JSON document-এর মতো। সেগুলোও one-to-many-তে ভালো ছিল, আর অনেক কিছুর সাথে সম্পর্কে খারাপ। Developer-কে ঠিক আজকের মতো বাছতে হতো: data copy করবে, নাকি হাতে হাতে reference মেলাবে।
+
+সমাধানের দুটো প্রস্তাব এসেছিল। একটায় রেকর্ড অন্য রেকর্ডকে pointer দিয়ে দেখাত, আর কোনো data পেতে developer-কে নিজে সেই pointer ধরে ধরে পথ চিনে যেতে হতো। নতুন ধরনের query লাগলে নতুন পথ, আর অনেক হাতে লেখা code নতুন করে লেখা।
+
+অন্যটা relational model: সব data খোলা table-এ। যেকোনো row যেকোনো শর্তে পড়া যায়। আর **কোন পথে** খুঁজবে, তা developer না, database নিজে ঠিক করে। এই অংশের নাম <Term name="Query Optimizer">Database-এর যে অংশ একটা query দেখে ঠিক করে কোন table আগে পড়বে, কোন index ব্যবহার করবে আর কীভাবে জোড়া দেবে, যাতে কাজটা সবচেয়ে কম খরচে হয়।</Term> নতুন index যোগ করলে পুরোনো query কোনো বদল ছাড়াই সেটা ব্যবহার শুরু করে।
+
+মূল কথা: optimizer বানানো কঠিন, কিন্তু একবার বানালে সব app তার লাভ পায়। তাই relational model টিকে গেল প্রায় চল্লিশ বছর। আর document database তার গাছের আকার ফিরিয়ে এনেছে শুধু one-to-many-র জন্য; অন্য জিনিসের reference রাখে id দিয়ে, relational-এর foreign key-র মতো, pointer-এর পথ দিয়ে না।
+
+### 9. NoSQL-এর জন্ম, আর NoSQL একটা পরিবার
+
+2009 সালে relational না এমন open-source database নিয়ে একটা meetup-এর জন্য একটা ছোট hashtag বানানো হয়েছিল: #NoSQL। নামটা টিকে গেল, পরে মানে দাঁড়াল "Not Only SQL"। <Term name="NoSQL">Relational না এমন database-গুলোর ছাতা নাম; document, key-value, wide-column আর graph database সবাই এর ভেতরে, আর তাদের মধ্যে মিলের চেয়ে অমিল বেশি।</Term>
+
+কেন মানুষ এদিকে গেল, চারটা কারণ:
+
+1. **আরও বেশি scale:** বিশাল data বা প্রতি সেকেন্ডে বিপুল লেখা, যা তখনকার একটা relational server-এ ধরত না।
+2. **Free আর open source:** দামি commercial database-এর বদলে।
+3. **বিশেষ ধরনের query:** যেমন সম্পর্কের জাল ধরে খোঁজা, যা SQL-এ অস্বস্তিকর।
+4. **কড়া schema-য় বিরক্তি:** আরও নমনীয় data model-এর ইচ্ছা।
+
+NoSQL-এর ভেতরে চারটা বড় পরিবার, প্রতিটা আলাদা সমস্যার জন্য:
+
+| পরিবার | Data-র আকার | উদাহরণ | কোথায় পড়বে |
+|---|---|---|---|
+| Document | JSON-এর মতো document | MongoDB, Couchbase | এই lesson আর পরের দুটো |
+| Key-value | একটা key, একটা মান | Redis, DynamoDB | <LessonLink id="m05-l06-kv-widecolumn-timeseries" /> |
+| Wide-column | বিশাল table, row ভেদে column | Cassandra, HBase | <LessonLink id="m05-l06-kv-widecolumn-timeseries" /> |
+| Graph | Node আর তাদের মধ্যে edge | Neo4j | <LessonLink id="m05-l05-graph-databases" /> |
+
+তাই "NoSQL নাও" কথাটা অসম্পূর্ণ। কোনটা? Redis আর Neo4j দুটোই NoSQL, কিন্তু তাদের মিল প্রায় শুধু এটুকুই যে দুটোই SQL না।
+
+আর একটা app-এ একাধিক database থাকা এখন স্বাভাবিক: order PostgreSQL-এ, session আর cache Redis-এ, search Elasticsearch-এ। এর নাম <Term name="Polyglot Persistence">একটা system-এ কাজ অনুযায়ী একাধিক ধরনের database ব্যবহার করা, যাতে প্রতিটা কাজ তার উপযুক্ত database পায়।</Term> দোকানে এটা ইতিমধ্যে শুরু হয়ে গেছে: session Redis-এ।
+
+### 10. প্রচলিত ভুল ধারণা, আর দুই দিক কাছাকাছি
+
+তর্কের শুরুর কথাগুলো একে একে দেখি।
+
+- **"NoSQL scale করে, SQL করে না।"** আংশিক। কিছু NoSQL database শুরু থেকেই অনেক machine-এ ভাগ হওয়ার জন্য বানানো। কিন্তু একটা ভালো PostgreSQL server বিপুল ভার নেয়, read-এর জন্য copy রাখা যায়, আর দরকারে ভাগও করা যায় (<LessonLink id="m05-l24-partitioning-sharding" />)। আবার MongoDB-ও নিজে থেকে scale করে না: ভাগ করার key ভুল বাছলে সমস্যায় পড়ো। দোকানের আকারে এই পার্থক্য সিদ্ধান্তের কারণ হওয়ার মতো বড় না।
+- **"NoSQL-এ schema লাগে না।"** Database schema চাপায় না, কিন্তু তোমার code ঠিকই ধরে নেয় document-এ `price` আছে আর সেটা সংখ্যা। Schema থাকে, শুধু code-এ লুকিয়ে। পরের lesson-এ এর পুরো আলোচনা।
+- **"NoSQL-এ transaction নেই।"** পুরোনো কথা। MongoDB 4.0 থেকে কয়েকটা document জুড়ে transaction চলে। তবে একটা document-এর ভেতরে লেখা সবসময়ই একসাথে হয় বা হয় না, তাই ভালো document design-এ transaction কম লাগে। Transaction কী, তা <LessonLink id="m05-l12-transactions-acid" />-এ।
+- **"SQL-এ JSON রাখা যায় না।"** যায়। PostgreSQL-এর `JSONB` column-এ JSON রাখা, ভেতরের field দিয়ে query আর index করা যায়; MySQL-এও JSON type আছে। <Term name="JSONB">PostgreSQL-এর column type, যা JSON-কে binary আকারে রাখে, ফলে ভেতরের field দিয়ে দ্রুত query আর index করা যায়।</Term>
+
+মোট কথা, দুই দিক একে অপরের দিকে এগিয়েছে। Relational database document রাখতে পারে, document database JOIN আর transaction-এর মতো কিছু পারে। তবু প্রতিটার **মূল শক্তি** আলাদা, আর বাছাই সেই মূল শক্তি দেখে।
+
+### 11. দোকানের জন্য কোনটা
+
+চারটা প্রশ্ন করো:
+
+1. **Data কি গাছের মতো, নাকি জালের মতো?** দোকানে product → seller, order → customer, order → product, review → product আর customer। অনেক জিনিস অনেককে দেখায়: জালের মতো।
+2. **কোন ভুল সবচেয়ে দামি?** টাকা, stock, order। ভুল আকারের data বা অর্ধেক লেখা এখানে মেনে নেওয়া যায় না।
+3. **কোন query সবচেয়ে বেশি চলে?** Product page, order page, seller-এর বিক্রির হিসাব। শেষেরটা অনেক order জুড়ে যোগফল, যা SQL-এ একটা query।
+4. **কোন অংশের আকার সত্যিই বদলায়?** Product-এর বৈশিষ্ট্য: phone-এর RAM আর storage, পাঞ্জাবির size আর কাপড়।
+
+সিদ্ধান্ত: **PostgreSQL মূল database।** সব product-এর যা আছে (নাম, দাম, seller) সেগুলো সাধারণ column; category ভেদে যা আলাদা, তা একটা `attributes JSONB` column-এ (code sample 3)। দুই model-এর ভালো অংশ একসাথে।
+
+MongoDB কখন সঠিক উত্তর হতো? যদি app-এর মূল জিনিসগুলো নিজেদের মধ্যে কম জড়ানো, প্রতিটা নিজে সম্পূর্ণ, আর একসাথে পড়া হয়: যেমন একটা CMS-এর article, একটা event log, একটা form builder-এর জমা দেওয়া form, যেখানে প্রতিটা form-এর field আলাদা। আর দলের অভিজ্ঞতাও একটা বৈধ কারণ: যে database দল ভালো চেনে, তাতে ভুল কম হয়।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা explorer আর একটা lab।
+
+1. Explorer-এ "Relational", "Order 5001-এর page পড়ো": কয়টা table-এর কয়টা row রং হলো? তারপর "Document" বেছে একই কাজ।
+2. এবার "Dhaka Gadgets নাম বদলাক" দুই model-এ দেখো। Document-এ কোন কোন জায়গা রং হলো, আর কেন products collection-এও?
+3. Lab-এ defaults: embed কত গুণ দ্রুত page দেখায়? নাম বদলে কত ms লাগে?
+4. Rename "দিনে 100" করো। দিনের মোট সময়ে কে জিতল? "নামের copy" 100 করলে?
+5. Round trip 2 ms করো। "শুধু id রেখে" layout-এর page কত হলো, আর JOIN-এর কত?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: order page, তিনটা layout।** Order-এ 5টা item। Round trip 0.5 ms (<LessonLink id="m01-l10-separate-database" section="5. নতুন খরচ 1: প্রতিটা query-তে network" />-এর সংখ্যা), RAM-এ থাকা index-এ একটা lookup 0.05 ms (অনুমান)।
+
+<Calc
+  title="একটা order page পড়তে কত সময়"
+  steps={[
+    { label: 'Relational: lookup সংখ্যা', expression: '1 order + 1 item-এর range + 5 product + 5 seller', result: '12' },
+    { label: 'Relational: সময়', expression: '1 × 0.5 + 12 × 0.05', result: '1.1 ms' },
+    { label: 'Document, ভেতরে copy', expression: '1 × 0.5 + 1 × 0.05', result: '0.55 ms' },
+    { label: 'Document, শুধু id: lookup', expression: '1 order + 5 product + 5 seller', result: '11' },
+    { label: 'Document, শুধু id: সময় (3 round trip)', expression: '3 × 0.5 + 11 × 0.05', result: '2.05 ms' },
+  ]}
+/>
+
+Embed সবচেয়ে দ্রুত, JOIN-এর অর্ধেক সময়। কিন্তু খেয়াল করো, তিনটাই 3 ms-এর নিচে। আর app-এ JOIN-এর বদলে আলাদা query করলে (শেষেরটা) সবচেয়ে ধীর, কারণ round trip-ই বড় খরচ।
+
+**হিসাব 2: seller-এর নাম বদল।** নামের copy আছে 3,000টা document-এ। একটা row বা document লেখা 0.2 ms (অনুমান)।
+
+<Calc
+  title="একটা নাম বদলাতে কত সময়"
+  steps={[
+    { label: 'Relational: একটা row', expression: '0.5 + 1 × 0.2', result: '0.7 ms' },
+    { label: 'Document, copy: সব document', expression: '0.5 + 3,000 × 0.2', result: '600.5 ms' },
+    { label: 'দিনে 100,000 page আর 10টা নাম বদল: relational', expression: '1.1 × 100,000 + 0.7 × 10', result: '≈ 110.0 s' },
+    { label: 'একই দিনে document, copy', expression: '0.55 × 100,000 + 600.5 × 10', result: '≈ 61.0 s' },
+    { label: 'দিনে 100টা নাম বদল হলে: relational বনাম copy', expression: '110,070 ms বনাম 115,050 ms', result: 'relational জেতে' },
+    { label: 'সমান হয় যখন দিনে নাম বদল', expression: '(1.1 − 0.55) × 100,000 ÷ (600.5 − 0.7)', result: '≈ 92টা' },
+  ]}
+/>
+
+পড়া অনেক বেশি আর বদল কম হলে copy করে রাখা মোট সময়ে লাভজনক। কিন্তু সময় একমাত্র মাপকাঠি না: copy-তে মাঝপথে থামলে ভুল নাম থেকে যায়, আর সেটা ঠিক করার code তোমাকেই লিখতে হয়।
+
+**হিসাব 3: document কতটা বড় হতে পারে।** MongoDB-তে একটা document সর্বোচ্চ 16 MB। একটা review গড়ে 500 byte।
+
+<Calc
+  title="Product-এর ভেতরে সব review রাখলে"
+  steps={[
+    { label: '16 MB byte-এ', expression: '16 × 1,024 × 1,024', result: '16,777,216 byte' },
+    { label: 'কয়টা review ধরে', expression: '16,777,216 ÷ 500', result: '≈ 33,554' },
+    { label: 'Page-এ দেখাও প্রথম 10টা, কিন্তু পড়তে হয়', expression: 'পুরো document', result: '16 MB পর্যন্ত' },
+  ]}
+/>
+
+জনপ্রিয় product দেয়ালে ধাক্কা খাবে, আর তার অনেক আগেই প্রতিটা page পড়া ধীর হবে। যা সীমাহীন বাড়ে, তা আলাদা collection বা table-এ।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. চারটা table, একটা JOIN, তারপর nested object"
+  code={relationalCode}
+  input={relationalInput}
+  output={relationalOutput}
+  python={relationalPython}
+>
+
+- **Input:** চারটা table-এ একটা order। Seller আর product-এর নাম মাত্র একবার করে লেখা।
+- **JOIN-এর output:** 3টা সমতল row। Order-এর তথ্য (`5001 | Leon | 2026-12-20`) প্রতিটা row-এ বারবার।
+- **শেষ অংশ:** row-গুলো ভাঁজ করে page-এর nested object। ORM ঠিক এই কাজটা তোমার হয়ে করে।
+- `REFERENCES` হলো foreign key: অস্তিত্বহীন product-এর id দিয়ে item লেখার চেষ্টা করলে database চাইলে ফিরিয়ে দেয়।
+
+কোথায় লাগে: PostgreSQL বা MySQL-এ যেকোনো order, invoice বা report page। Node.js-এ `pg` package বা Prisma, Python-এ `psycopg` বা SQLAlchemy দিয়ে একই query।
+
+</CodeSample>
+
+<CodeSample
+  title="2. একই order একটা document-এ, আর নাম বদলের দাম"
+  code={documentCode}
+  input={documentInput}
+  output={documentOutput}
+  python={documentPython}
+>
+
+- **Order page:** একটা lookup, 249 byte, সব item আর নাম এক জায়গায়। কোনো জোড়া নেই।
+- **নাম বদল:** 3,000টা document নতুন করে লিখতে হবে। 1,200-এর পর crash: 1,200টা নতুন নাম, 1,800টা পুরোনো।
+- **তুলনা:** relational-এ একটা row।
+- ভেতরে রাখা `productId` থাকায় দরকার হলে আসল product খুঁজে পাওয়া যায়; শুধু নাম রাখলে সেটাও যেত না।
+
+কোথায় লাগে: MongoDB-তে `findOne({ _id })` আর `updateMany`। কোন তথ্য copy করবে, তা ঠিক করার আগে জিজ্ঞেস করো: এটা কত ঘনঘন বদলায়, আর কয়টা document-এ থাকবে?
+
+</CodeSample>
+
+<CodeSample
+  title="3. Relational table-এর ভেতরে JSON column"
+  code={jsoncolCode}
+  input={jsoncolInput}
+  output={jsoncolOutput}
+  python={jsoncolPython}
+>
+
+- **Fixed column:** নাম, category, দাম: সব product-এর আছে।
+- **`attributes` JSON:** phone-এ `ramGb` আর `storageGb`, পাঞ্জাবিতে `size` আর `fabric`। নতুন category এলে table বদলাতে হয় না।
+- **Query:** JSON-এর ভেতরের `ramGb` দিয়ে filter আর দাম দিয়ে sort, একটা SQL-এ। Output-এ 8 GB আর 12 GB-র দুটো phone।
+
+কোথায় লাগে: দোকানের product table ঠিক এভাবে। PostgreSQL-এ `attributes JSONB`, query-তে `(attributes->>'ramGb')::int >= 8`, আর অনেক product হলে JSONB-র জন্য index।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Relational, document, নাকি দুটোর মিশ্রণ"
+  rows={[
+    {
+      option: 'Relational (PostgreSQL, MySQL)',
+      benefits: 'প্রতিটা তথ্য এক জায়গায়, বদল একবারে; JOIN আর যোগফলের query শক্তিশালী; schema ভুল আকারের data আটকায়; transaction পরিপক্ব।',
+      costs: 'Nested object-এ অনুবাদ লাগে (ORM); পুরো জিনিস পড়তে কয়েকটা table; আকার বদলাতে migration।',
+      chooseWhen: 'Data জালের মতো জড়ানো: e-commerce, payment, booking, inventory। সন্দেহ থাকলে default।',
+    },
+    {
+      option: 'Document (MongoDB)',
+      benefits: 'Code-এর object-এর কাছাকাছি; পুরো জিনিস এক lookup-এ; জিনিস ভেদে আলাদা field রাখা যায়।',
+      costs: 'ভাগের তথ্য copy করলে বদল অনেক জায়গায় আর মাঝপথে থামার ঝুঁকি; জোড়া দুর্বল বা app-এ; document সীমা 16 MB।',
+      chooseWhen: 'নিজে সম্পূর্ণ জিনিস, একসাথে পড়া হয়, সম্পর্ক কম: CMS article, event log, form জমা, product catalog যার বৈশিষ্ট্য খুব ভিন্ন।',
+    },
+    {
+      option: 'Relational + JSONB column',
+      benefits: 'মূল তথ্যে schema আর JOIN; বদলানো অংশে নমনীয়তা; একটাই database চালাতে হয়।',
+      costs: 'JSON-এর ভেতরে database আকার যাচাই করে না; ভেতরের field-এ query-র জন্য আলাদা index লাগে।',
+      chooseWhen: 'মূলত relational data, কিছু অংশের আকার জিনিস ভেদে আলাদা: দোকানের product attributes।',
+    },
+    {
+      option: 'একাধিক database (polyglot)',
+      benefits: 'প্রতিটা কাজ উপযুক্ত database পায়: cache-এ Redis, search-এ Elasticsearch।',
+      costs: 'আরও system চালানো, backup আর monitoring; database-গুলোর data মিলিয়ে রাখার কাজ।',
+      chooseWhen: 'একটা database একটা নির্দিষ্ট কাজ সত্যিই ভালো পারছে না, আর সেটা মেপে দেখা গেছে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **E-commerce, fintech, booking:** প্রায় সবসময় relational মূল database, কারণ টাকা আর stock-এর হিসাব আর অনেক সম্পর্ক।
+- **Content আর catalog:** CMS, blog platform, বিশাল product catalog যেখানে প্রতিটা category-র বৈশিষ্ট্য আলাদা: প্রায়ই document database।
+- **Startup-এর MERN stack:** MongoDB দিয়ে শুরু খুব প্রচলিত, কারণ দল JavaScript আর JSON চেনে। পরে order বা payment-এর অংশ relational-এ সরানোও প্রচলিত।
+- **বড় system:** প্রায় সবাই polyglot: মূল data relational বা document-এ, তার পাশে cache, search, analytics-এর আলাদা store।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Database একটা তো লাগবেই, প্রশ্ন কোনটা। সম্পর্কে ভরা data আর টাকার হিসাব থাকলে PostgreSQL দিয়ে শুরু করো, বদলানো অংশ JSONB-তে। দল MongoDB-তে অনেক বেশি অভিজ্ঞ আর data নিজে-সম্পূর্ণ জিনিসের মতো হলে MongoDB-ও ঠিক আছে। দুটো database একসাথে শুরু থেকে নিও না।
+
+## সাধারণ ভুল
+
+1. **"NoSQL" কে একটা database ভাবা।** Redis, MongoDB, Cassandra, Neo4j সম্পূর্ণ আলাদা সমস্যার জন্য।
+2. **"Scale" এর কারণে বাছা, যখন data এক machine-এ অনায়াসে ধরে।** দোকানের আকারে model আর সম্পর্কই আসল প্রশ্ন।
+3. **ভাগের, ঘনঘন বদলানো তথ্য document-এ copy করা।** নাম বদলে হাজার document, আর মাঝপথে থামলে মিশ্র নাম।
+4. **যা সীমাহীন বাড়ে, তা document-এর ভেতরে রাখা।** সব review, সব log একটা document-এ: ধীর পড়া, শেষে 16 MB-র দেয়াল।
+5. **Document database-এ app-এর loop দিয়ে জোড়া।** প্রতিটা item-এ আলাদা query, N+1।
+6. **"MongoDB-তে schema নেই" ভেবে যাচাই বাদ দেওয়া।** ভুল type-এর data জমে, পরে পড়ার code ভাঙে।
+7. **ORM-এর ভরসায় SQL না বোঝা।** ORM কোন query পাঠাচ্ছে না দেখলে N+1 আর বাড়তি JOIN ধরা পড়ে না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Relational: data table-এ, প্রতিটা তথ্য এক জায়গায়, সম্পর্ক primary key আর foreign key দিয়ে, পড়ার সময় JOIN। Document: একটা জিনিসের সব তথ্য একটা JSON document-এ।',
+    'Document-এর লাভ locality আর code-এর object-এর কাছাকাছি আকার; শর্ত: পুরো document লাগে, document ছোট, আর ভেতরে সীমাহীন কিছু নেই।',
+    'ভাগের তথ্য document-এ copy করলে বদল হাজার জায়গায় আর মাঝপথে থামার ঝুঁকি; শুধু id রাখলে জোড়া app-এ চলে আসে।',
+    'Relational জিতেছিল query optimizer-এর জন্য: কীভাবে খুঁজবে তা database ঠিক করে, তুমি শুধু বলো কী চাও।',
+    'NoSQL একটা পরিবার (document, key-value, wide-column, graph), একটা প্রযুক্তি না; এক app-এ কয়েকটা database স্বাভাবিক (polyglot persistence)।',
+    'বাছাই data-র আকার দেখে: জালের মতো সম্পর্ক আর টাকার হিসাবে relational; নিজে-সম্পূর্ণ জিনিসে document; দোকানে PostgreSQL আর বদলানো অংশ JSONB-তে।',
+  ]}
+/>
+
+## এরপর কী
+
+আজ দেখলে, ভাগের তথ্য (seller-এর নাম) copy করলে বদলানো কঠিন, আর id রাখলে জোড়া লাগে। কিন্তু "ভাগের তথ্য" কথাটা ঝাপসা রয়ে গেছে। একটা order-এর item, একটা product-এর seller, একটা customer-এর wishlist: এগুলো একই ধরনের সম্পর্ক না।
+
+Order-এর ভেতরে item রাখা ঠিক, অথচ product-এর ভেতরে seller রাখা ঝামেলার, কেন? আর schema database চাপাবে নাকি code, সেই প্রশ্নও বাকি। পরের lesson-এ সম্পর্কগুলোর নাম দেব (one-to-many, many-to-one, many-to-many), আর দেখব প্রতিটা কোন model-এ কীভাবে রাখতে হয়।
+
+পরের lesson: <LessonLink id="m05-l02-data-relationships" />।

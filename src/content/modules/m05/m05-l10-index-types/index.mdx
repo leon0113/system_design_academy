@@ -1,0 +1,441 @@
+import { AmpLab, IndexPlannerLab } from './diagrams';
+import { amplificationCode, amplificationInput, amplificationOutput, amplificationPython, compositeCode, compositeInput, compositeOutput, compositePython, heapclusteredCode, heapclusteredInput, heapclusteredOutput, heapclusteredPython } from './code';
+
+## আজকের সমস্যা
+
+আগের দুই lesson-এ দুটো storage engine দেখেছ: LSM-tree (সবসময় নতুন file, background-এ মেলানো) আর B-tree (জায়গায় page বদলানো)। এখন দুটো বাস্তব প্রশ্ন সামনে।
+
+**প্রশ্ন 1:** তোমার app-এ প্রতি সেকেন্ডে 50,000টা click event আসবে, আর order-এর তালিকা দেখাতে হবে। কোন engine-এর database নেবে? "LSM লেখায় দ্রুত, B-tree পড়ায়": এইটুকু জেনে সিদ্ধান্ত নেওয়া যায় না।
+
+**প্রশ্ন 2:** "আমার order" page-এর query:
+
+```sql
+SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 20;
+```
+
+`user_id`-এ index আছে। তবু যে user-এর 50,000টা order, তার page ধীর। কেন? Index কি `ORDER BY`-তে কাজে লাগছে না? আর `created_at`-এ আলাদা index দিলে কি ঠিক হবে?
+
+এই lesson-এ দুটোরই উত্তর: দুই engine-এর আসল তুলনা, তারপর index-এর ভেতরে কী রাখা হয় আর কয়েকটা column একসাথে কীভাবে index করা হয়।
+
+## এক লাইনে উত্তর
+
+LSM-tree সাধারণত লেখায় এগিয়ে, কারণ সব লেখা পরপর আর প্রায়ই disk-এ কম byte লেখে; কিন্তু compaction মাঝে মাঝে request ধীর করে। B-tree পড়ায় অনুমানযোগ্য, কারণ প্রতিটা key একটাই জায়গায়; কিন্তু ছোট বদলেও পুরো page লেখে। Index-এর ভেতরে row-এর ঠিকানা (heap), পুরো row (clustered) বা কয়েকটা column (covering) রাখা যায়। কয়েক column-এর index বাঁ দিক থেকে ক্রমে কাজ করে: `(user_id, created_at)` index একসাথে user খোঁজে আর তারিখ ধরে সাজানো ক্রমও দেয়।
+
+## সহজ উদাহরণ
+
+স্কুলের ভর্তি খাতা ভাবো, যেটা আগে section ধরে, তারপর section-এর ভেতরে roll ধরে সাজানো: (section, roll)।
+
+- "Section B-র সবাই": একটানা কয়েক পাতা, কারণ খাতা এভাবেই সাজানো।
+- "Section B-র roll 10 থেকে 20": একই জায়গা, আরও ছোট অংশ।
+- "সব section-এর roll 15": প্রতিটা section-এ আলাদা করে খুঁজতে হবে। খাতার ক্রম এখানে প্রায় কাজে লাগে না।
+
+এটাই multi-column index-এর নিয়ম: বাঁ দিকের column ছাড়া ডানের column দিয়ে সরাসরি খোঁজা যায় না।
+
+উদাহরণ কোথায় মেলে না: খাতায় পুরো তথ্য একই জায়গায় লেখা। Database-এর index-এ প্রায়ই শুধু key আর row-এর ঠিকানা থাকে; পুরো row আনতে আরেক জায়গায় যেতে হয়। সেই "আরেক জায়গায় যাওয়া"-র খরচ এই lesson-এর দ্বিতীয় বড় বিষয় (অংশ 8-10)।
+
+## ধাপে ধাপে
+
+### 1. "LSM লেখায়, B-tree পড়ায়": শুরু, শেষ না
+
+মোটা দাগের নিয়মটা সত্যি:
+
+- **LSM-tree লেখায় দ্রুত**, কারণ প্রতিটা লেখা শুধু WAL-এর শেষে আর memory-র memtable-এ যায়।
+- **B-tree পড়ায় দ্রুত**, কারণ একটা key একটাই জায়গায়; LSM-এ খুঁজতে memtable আর কয়েকটা SSTable দেখতে হতে পারে।
+
+কিন্তু benchmark-এ ফল প্রায়ই workload-এর খুঁটিনাটির ওপর উল্টে যায়: row-এর মাপ, key এলোমেলো না পরপর, data memory-তে ধরে কি না, disk কেমন। তাই আসল সিদ্ধান্তে লাগে নিচের বিষয়গুলো বোঝা, আর শেষে নিজের workload দিয়ে মেপে দেখা।
+
+### 2. Write amplification: এক byte লিখতে disk-এ কত byte
+
+তুমি 100 byte-এর একটা row লিখলে। Disk-এ কিন্তু শুধু 100 byte লেখা হয় না। এর নাম <Term name="Write Amplification">Database-এ একবার লেখা data সারা জীবনে disk-এ মোট যতবার বা যত byte লেখা হয়, আর আসল লেখার অনুপাত; যেমন 100 byte লিখলে disk-এ 2,000 byte গেলে amplification 20x।</Term>
+
+**B-tree-তে কোথা থেকে আসে:**
+
+- প্রতিটা বদল অন্তত দুবার লেখা হয়: একবার WAL-এ, একবার page-এ।
+- Page লেখা হয় পুরোটা। 8 KB page-এর 100 byte বদলালেও 8 KB লেখা।
+- Page split হলে আরও কয়েকটা page।
+- আধখানা লেখা page থেকে বাঁচতে কিছু engine একই page দুবার লেখে (আগের lesson-এর full page write আর doublewrite buffer)।
+
+**LSM-tree-তে কোথা থেকে আসে:**
+
+- WAL-এ একবার, flush-এ একবার।
+- তারপর প্রতিটা compaction-এ একই data আবার লেখা হয়। Data যত level বা tier পার হয়, তত বার।
+
+Code sample 1-এ একই 2,00,000টা update (মোট 20 MB) দুই ভাবে রাখা হয়েছে:
+
+| কীভাবে | Disk-এ মোট লেখা | Amplification |
+|---|---|---|
+| B-tree, প্রতিটা লেখার পরেই page disk-এ | 1,658.4 MB | 82.9x |
+| B-tree, প্রতি 1,000 লেখায় একবার page disk-এ | 1,149.5 MB | 57.5x |
+| B-tree, প্রতি 20,000 লেখায় একবার page disk-এ | 122.4 MB | 6.1x |
+| LSM size-tiered | 67.4 MB | 3.4x |
+
+দুটো শিক্ষা। এক, ছোট এলোমেলো লেখায় B-tree অনেক বাড়তি byte লেখে, কারণ প্রতিটা ছোট বদল একটা পুরো page টেনে আনে। দুই, B-tree যত বেশি বদল memory-তে জমিয়ে একসাথে লেখে, খরচ তত কমে; database-গুলো ঠিক এটাই করে (PostgreSQL-এর checkpoint)। তবে বেশি জমালে crash-এর পর WAL থেকে বেশি কাজ আবার চালাতে হয়।
+
+**কেন এটা জরুরি:**
+
+1. **Disk-এর গতি সীমিত।** Disk প্রতি সেকেন্ডে নির্দিষ্ট পরিমাণ byte লিখতে পারে। Amplification যত বেশি, তত কম লেখা প্রতি সেকেন্ডে ধরে। লেখা-ভারী app-এ এটাই প্রথম দেয়াল (হিসাব 2)।
+2. **SSD ক্ষয় হয়।** SSD-র প্রতিটা block নির্দিষ্ট সংখ্যক বার মুছে লেখা যায়। বেশি amplification মানে SSD তাড়াতাড়ি শেষ (হিসাব 1)।
+
+### 3. LSM কেন প্রায়ই বেশি লেখা সামলায়
+
+তিনটা কারণ:
+
+1. **Amplification প্রায়ই কম** (সব সময় না; setting আর workload-এর ওপর নির্ভর করে, নিচের lab-এ বদলে দেখো)।
+2. **সব লেখা পরপর।** একটা বড় SSTable একটানা লেখা, কয়েকটা এলোমেলো page জায়গায় বদলানোর চেয়ে দ্রুত। Hard disk-এ পার্থক্য বিশাল; SSD-তেও আছে।
+3. **জায়গা কম লাগে।** B-tree-র page ভাগ হলে অর্ধেক খালি থাকে; আগের lesson-এর code sample-এ এলোমেলো key-তে page গড়ে মাত্র 67.9% ভরা ছিল। LSM নিয়মিত পুরো file নতুন করে লেখে, তাই ফাঁকা জায়গা থাকে না, আর বড় block-এ compression-ও ভালো কাজ করে। Leveled compaction-এ বাড়তি জায়গা সবচেয়ে কম।
+
+একটা মজার ব্যাপার: SSD-র ভেতরের firmware নিজেই একটা log-structured কৌশল চালায়, এলোমেলো লেখাকে ভেতরে পরপর লেখায় বদলে দেয়। তাই SSD-তে B-tree-র এলোমেলো লেখার শাস্তি hard disk-এর চেয়ে অনেক কম। তবু কম byte লেখা আর ছোট data সবসময় লাভ: একই disk-এ বেশি request ধরে।
+
+### 4. LSM-এর দুর্বলতা: compaction সব সময় পাশে বসে আছে
+
+**ধীর request-এর লেজ।** Compaction background-এ চলে, কিন্তু disk একটাই। কোনো মুহূর্তে বড় একটা compaction disk ব্যস্ত রাখলে সাধারণ একটা read-কেও অপেক্ষা করতে হয়। গড় সময়ে প্রায় চোখে পড়ে না, কিন্তু সবচেয়ে ধীর 1%-এ (p99) হঠাৎ অনেক বেশি সময় দেখা যায়। <LessonLink id="m01-l05-latency-throughput-percentiles" />-এ দেখেছ, user-এর অভিজ্ঞতা আসলে এই লেজেই খারাপ হয়। B-tree-তে এমন background কাজ কম, তাই সময় বেশি অনুমানযোগ্য।
+
+**Compaction পিছিয়ে পড়া।** Disk-এর লেখার গতি ভাগ হয় দুই কাজে: নতুন লেখা (WAL আর flush) আর compaction। Database ছোট থাকলে প্রায় পুরো গতি নতুন লেখা পায়। Data যত বড়, compaction তত বেশি গতি চায়। লেখা খুব বেশি হলে compaction তাল রাখতে পারে না: না-মেলানো SSTable জমতে থাকে, প্রতিটা read আরও বেশি file দেখে, disk ভরতে থাকে।
+
+অনেক LSM engine নিজে থেকে নতুন লেখা থামায় না, তাই এটা monitoring দিয়ে ধরতে হয় (Cassandra-য় pending compaction, SSTable count)। কিছু engine, যেমন RocksDB, একটা সীমা পার হলে নতুন লেখা ইচ্ছে করে ধীর করে দেয়, যাতে compaction ধরে ফেলতে পারে।
+
+### 5. B-tree-র সুবিধা: প্রতিটা key একটাই জায়গায়
+
+LSM-এ একই key-র কয়েকটা পুরোনো-নতুন copy কয়েকটা SSTable-এ ছড়িয়ে থাকতে পারে। B-tree-তে প্রতিটা key ঠিক একটা leaf-এ।
+
+এর একটা বড় লাভ transaction-এ। ধরো দুই user একসাথে একই সময়ের slot book করতে চায়। Database-কে বলতে হবে "10:00 থেকে 11:00-এর range-এ এখন কেউ কিছু ঢোকাতে পারবে না"। B-tree-তে সেই range-এর key-গুলো পাশাপাশি এক জায়গায়, তাই lock সরাসরি tree-র সেই অংশে বসানো যায়। এই কৌশল (index-range lock) আসবে <LessonLink id="m05-l17-serializability" />-এ।
+
+তাই relational database-গুলো B-tree-তে গভীরভাবে গাঁথা: transaction, lock, replication সব এর ওপর দাঁড়িয়ে। B-tree শিগগির কোথাও যাচ্ছে না। নতুন database-গুলোয় (বিশেষ করে লেখা-ভারী, distributed) LSM দ্রুত জনপ্রিয় হচ্ছে।
+
+### 6. তাহলে কোনটা কখন
+
+| তোমার workload | ঝোঁক | কেন |
+|---|---|---|
+| প্রচুর লেখা, পড়া কম বা শুধু সাম্প্রতিক data: click, log, metric, chat message | LSM (Cassandra, ScyllaDB, RocksDB-ভিত্তিক) | পরপর লেখা, কম amplification, ভালো compression |
+| সাধারণ app: order, user, product, payment; transaction লাগে | B-tree (PostgreSQL, MySQL, MongoDB) | অনুমানযোগ্য পড়া, পরিণত transaction আর lock |
+| p99 latency-র কঠিন প্রতিশ্রুতি | B-tree, বা LSM-এ compaction সাবধানে tune করা | Compaction-এর ধাক্কা লেজে দেখা দেয় |
+| Disk খুব দামি বা data বিশাল | LSM, leveled | কম জায়গা, ভালো compression |
+
+শেষ কথা: এই টেবিল শুরু করার জায়গা। সত্যিকারের বড় সিদ্ধান্তের আগে নিজের data আর query দিয়ে দুটোকে মেপে দেখো।
+
+<AmpLab />
+
+### 7. Secondary index: একই key-তে অনেক row
+
+এতক্ষণ যে index দেখেছি সেগুলো প্রায় primary key-র মতো: প্রতিটা key একটাই row। কিন্তু বেশিরভাগ index এমন না। `orders` table-এর primary key `id`, কিন্তু খোঁজা হয় `user_id` দিয়ে, `status` দিয়ে, `created_at` দিয়ে। এগুলো <Term name="Secondary Index">Primary key ছাড়া অন্য column-এর ওপর বানানো index; এর key unique না-ও হতে পারে, যেমন একই user_id-তে অনেক order।</Term> Join দ্রুত করতেও এগুলোই লাগে: `orders.user_id`-এ index না থাকলে user আর তার order join করতে প্রতিবার পুরো `orders` পড়তে হয়।
+
+সমস্যা: একই `user_id`-তে 100টা order। Index-এর key তো একটাই। দুটো উপায়:
+
+1. **প্রতিটা key-র মান একটা তালিকা:** `user_id 42 → [id 7, id 91, id 305, ...]`। Search engine-এর inverted index ঠিক এভাবে কাজ করে (<LessonLink id="m13-l04-inverted-index" />)।
+2. **Key-টাকেই unique বানাও:** key-র শেষে row-এর id জুড়ে দাও: `(42, 7)`, `(42, 91)`, `(42, 305)`। এখন প্রতিটা key আলাদা, আর `user_id = 42` মানে `(42, যেকোনো)` থেকে `(42, সবচেয়ে বড়)` পর্যন্ত একটা range।
+
+B-tree আর LSM দুটোতেই secondary index এভাবে বানানো যায়।
+
+### 8. Index-এ মান হিসেবে কী থাকে: heap file
+
+Index-এর key হলো যেটা দিয়ে খোঁজা হয়। কিন্তু মান কী? দুই রকম হতে পারে: পুরো row, অথবা row কোথায় আছে তার ঠিকানা।
+
+ঠিকানা রাখলে row-গুলো থাকে আলাদা একটা জায়গায়, যার নাম <Term name="Heap File">Table-এর row-গুলো কোনো বিশেষ ক্রম ছাড়া যেখানে রাখা হয় সেই file; index-গুলো row-এর মান না রেখে এই file-এ row-এর ঠিকানা রাখে।</Term> PostgreSQL এভাবেই কাজ করে: table মানে heap, আর প্রতিটা index (primary key-রটাও) heap-এ row-এর ঠিকানা রাখে।
+
+লাভ: `orders`-এ 4টা index থাকলেও row-এর data একবারই রাখা, চারটা index শুধু ঠিকানা রাখে।
+
+**Row বদলালে:**
+
+- নতুন মান আগের চেয়ে বড় না হলে row জায়গায় দাঁড়িয়েই বদলানো যায়। কোনো index-এ কিছু বদলাতে হয় না।
+- বড় হলে হয়তো page-এ আর জায়গা নেই, row-কে অন্য জায়গায় সরাতে হয়। তখন দুটো উপায়: **প্রতিটা index-এ নতুন ঠিকানা লেখো**, অথবা পুরোনো জায়গায় একটা **"এখন এখানে আছি" চিহ্ন** (forwarding pointer) রেখে দাও।
+
+Code sample 3-এ 10,000 row-এর table-এ 1,000টা row সরানো হয়েছে, 3টা index সহ: সব index বদলালে 3,000টা index লেখা; চিহ্ন রাখলে 0টা index লেখা, কিন্তু পরে সেই 1,000টা row পড়তে প্রতিবার একটা বাড়তি page (মোট 11,000 page read, 10,000-এর বদলে)।
+
+বাস্তবে PostgreSQL-এ যেকোনো update আসলে row-এর একটা নতুন version বানায় (কেন, সেটা <LessonLink id="m05-l14-snapshot-isolation" />-এ)। যদি কোনো indexed column না বদলায় আর একই page-এ জায়গা থাকে, তাহলে কোনো index ছোঁয়া লাগে না (এর নাম HOT update)। না হলে প্রতিটা index-এ নতুন entry। তাই অপ্রয়োজনীয় index শুধু জায়গা না, প্রতিটা update-ও ধীর করে।
+
+### 9. Clustered index: row নিজেই index-এর ভেতরে
+
+Index থেকে heap-এ যাওয়ার বাড়তি ধাপটা কখনো খুব দামি। তাই আরেক নকশা: পুরো row-টাই index-এর leaf-এ রেখে দাও। এর নাম <Term name="Clustered Index">যে index-এর leaf-এ row-এর পুরো data থাকে, তাই table-এর row-গুলো সেই index-এর key ধরে সাজানো; এক table-এ এমন index একটাই হতে পারে।</Term>
+
+- **MySQL-এর InnoDB:** primary key সবসময় clustered index। Table-এর row মানেই primary key-র B-tree-র leaf।
+- **InnoDB-র secondary index** heap-এর ঠিকানা না, **primary key** রাখে। তাই `WHERE email = ?` মানে: আগে email index-এ নেমে primary key পাও, তারপর primary key-র B-tree-তে আবার নেমে row পাও। দুটো tree-তে নামা।
+- **SQL Server**-এ কোন index clustered হবে বেছে নেওয়া যায়, প্রতি table-এ একটা।
+
+লাভ-ক্ষতি:
+
+- Primary key দিয়ে খোঁজা আর primary key-র range পড়া খুব দ্রুত: row ঠিক সেখানেই, পাশাপাশি সাজানো।
+- Row সরলে secondary index বদলাতে হয় না, কারণ তারা primary key রাখে, ঠিকানা না।
+- কিন্তু secondary index দিয়ে প্রতিটা খোঁজায় দ্বিতীয়বার tree-তে নামতে হয়। Code sample 3-এ 3 level-এর clustered tree-তে 10,000 খোঁজায় 30,000 page read; উপরের 2 level cache-এ থাকলে 10,000।
+- **Primary key-র মাপ সব index-এ ঢোকে।** প্রতিটা secondary index-এর প্রতিটা entry-তে primary key থাকে। লম্বা primary key (যেমন 36 অক্ষরের UUID string) সব index মোটা করে (হিসাব 3)।
+- **এলোমেলো primary key মানে এলোমেলো insert।** পুরো row-ই primary key-র ক্রমে বসে, তাই এলোমেলো UUID-তে প্রতিটা insert tree-র অন্য কোনো জায়গায়, page split আর আধখালি page বেশি। পরপর বাড়া key-তে (auto-increment বা সময়-ভিত্তিক ID) নতুন row সবসময় ডানের শেষে। কীভাবে এমন ID বানানো যায়: <LessonLink id="m10-l17-unique-ids" />।
+
+### 10. Covering index: দরকারি column-গুলো index-এই রেখে দাও
+
+পুরো row (clustered) আর শুধু ঠিকানা (heap)-র মাঝামাঝি একটা উপায়: index-এ key-র সাথে কয়েকটা বাড়তি column রেখে দাও। এর নাম <Term name="Covering Index">যে index-এ খোঁজার key ছাড়াও query-র দরকারি বাকি column-গুলো রাখা থাকে, তাই database table-এ না গিয়ে শুধু index পড়েই উত্তর দিতে পারে।</Term>
+
+```sql
+-- PostgreSQL 11+ / SQL Server
+CREATE INDEX idx_orders_user_date ON orders (user_id, created_at) INCLUDE (total);
+
+-- এখন এই query table ছোঁয় না
+SELECT created_at, total FROM orders WHERE user_id = 42 AND created_at >= '2026-12-18';
+```
+
+তখন বলা হয় index টা query-টাকে **cover** করে। PostgreSQL-এর `EXPLAIN`-এ এটা দেখায় `Index Only Scan`, SQLite-এ `USING COVERING INDEX` (code sample 2-এর শেষ লাইন), MongoDB-তে "covered query"।
+
+দাম: যেকোনো duplicate data-র মতো, বেশি জায়গা আর প্রতিটা লেখায় বেশি কাজ। আর database-কে নিশ্চিত করতে হয় যে index-এর copy আর table-এর মান কখনো আলাদা দেখা না যায়। তাই শুধু খুব ঘন ঘন চলা, ধীর query-র জন্য।
+
+### 11. কয়েক column একসাথে: multi-column index
+
+এখন আজকের প্রশ্ন 2। `WHERE user_id = ? ORDER BY created_at DESC LIMIT 20`, আর index শুধু `(user_id)`-এ।
+
+Database index দিয়ে user-এর সব order খুঁজে পায়: 50,000টা। কিন্তু index-এর ভেতরে একই user-এর entry-গুলো `created_at` ধরে সাজানো না। তাই 50,000টা row আনো, `created_at` ধরে sort করো, তারপর প্রথম 20টা নাও।
+
+`created_at`-এ আলাদা একটা index দিলেও সমস্যা যায় না: সেটা সব user-এর order তারিখ ধরে সাজায়, একজন user-এর আলাদা করে না।
+
+উত্তর একটা <Term name="Composite Index">কয়েকটা column-কে ক্রমে জুড়ে একটা key বানানো index (concatenated index), যেমন (user_id, created_at): আগে প্রথম column ধরে সাজানো, প্রথমটা সমান হলে দ্বিতীয়টা ধরে।</Term>
+
+```sql
+CREATE INDEX idx_orders_user_date ON orders (user_id, created_at);
+```
+
+```js
+// MongoDB
+db.orders.createIndex({ user_id: 1, created_at: -1 });
+```
+
+এখন index-এর ভেতরে user 42-এর সব entry পাশাপাশি, আর তাদের মধ্যে `created_at` ধরে সাজানো। Query: user 42-এর অংশে নামো, শেষ থেকে 20টা পড়ো। Sort নেই, 50,000টা row আনা নেই। Code sample 2-এ ঠিক এটা: `ORDER BY created_at DESC LIMIT 20`-এ 20টা row ছোঁয়া, আর plan-এ আলাদা sort নেই। একই index-এ `ORDER BY total` চাইলে plan-এ দেখা দেয় `USE TEMP B-TREE FOR ORDER BY`, আর 95টা row ছোঁয়া।
+
+**বাঁ দিক থেকে নিয়ম (leftmost prefix):** `(user_id, created_at)` index কাজে লাগে:
+
+- `WHERE user_id = ?` (শুধু প্রথম column) ✓
+- `WHERE user_id = ? AND created_at >= ?` ✓
+- `WHERE user_id = ? ORDER BY created_at` ✓ (sort লাগে না)
+- `WHERE created_at >= ?` (প্রথম column ছাড়া) ✗: code sample 2-এ এই query পুরো 1,00,000 row পড়েছে।
+
+**Column-এর ক্রম কীভাবে ঠিক করবে:**
+
+1. Equality (`=`) শর্তের column আগে।
+2. তারপর যে column ধরে `ORDER BY`।
+3. Range (`>`, `<`, `BETWEEN`) শর্তের column শেষে। Range-এর পরের column আর খোঁজায় কাজে লাগে না, কারণ range-এর ভেতরে পরের column আর সাজানো ক্রমে থাকে না।
+
+MongoDB-র documentation এটাকে বলে ESR নিয়ম: Equality, Sort, Range।
+
+উল্টো ক্রম `(created_at, user_id)` হলে একজন user-এর শেষ 7 দিনের order খুঁজতে database শেষ 7 দিনের **সব user-এর** entry পড়ে (10 লাখ order-এ প্রায় 19,178টা), তারপর user 42 বাদে সব ফেলে দেয়। নিচের lab-এ দুটো তুলনা করো।
+
+**Selectivity দেখো।** `status`-এর মতো column-এ মাত্র 4টা মান। `status`-এ index দিয়ে "user 42-এর pending order" খুঁজলে index দেয় সব pending order: 10 লাখের চার ভাগের এক ভাগ, 2.5 লাখ। এত row এলোমেলো জায়গা থেকে আনার চেয়ে পুরো table একটানা পড়াই সস্তা (হিসাব 5)। কম আলাদা মানের column একা index করে লাভ কম; composite index-এর দ্বিতীয় column হিসেবে কাজের হতে পারে।
+
+<IndexPlannerLab />
+
+### 12. B-tree যা পারে না
+
+কয়েকটা খোঁজা সাধারণ B-tree বা LSM index দিয়ে ভালো হয় না। এগুলোর আলাদা index আছে, প্রতিটা নিজের lesson-এ:
+
+- **Map-এ একটা আয়তক্ষেত্রের সব দোকান:** `latitude BETWEEN ... AND longitude BETWEEN ...`। Composite index শুধু প্রথম column-এর range কাজে লাগায়; সব longitude-এর দোকান এনে ফেলে দিতে হয়। দরকার দুই মাত্রার index (R-tree, PostgreSQL-এ PostGIS) বা দুই সংখ্যাকে এক সংখ্যায় বদলানো (geohash): <LessonLink id="m10-l20-geohash" />। একই ধারণা অন্য দুই মাত্রার খোঁজাতেও খাটে, যেমন (তারিখ, তাপমাত্রা)।
+- **বানান ভুল বা কাছাকাছি শব্দ:** "samsng" লিখে "samsung" খোঁজা। দরকার full-text আর fuzzy index: <LessonLink id="m13-l04-inverted-index" />।
+- **পুরো data memory-তে রাখা database:** Redis-এর মতো in-memory database-এ এসব disk-কেন্দ্রিক কৌশলের অনেকটাই লাগে না: <LessonLink id="m06-l03-redis-basics" />।
+
+## নিজে চালিয়ে দেখো
+
+1. Write amplification lab-এ "একই page-এ কয়টা বদল জমে" 1 করো, তারপর 32। B-tree-র amplification কত থেকে কততে নামল?
+2. Row-এর মাপ 50 থেকে 1,000 byte করো। B-tree আর LSM-এর পার্থক্যের কী হলো, কেন?
+3. লেখার হার 2 লাখ করো। কোন engine আগে disk-এ কুলায় না? Disk-এর গতি বাড়িয়ে ঠিক করো।
+4. Data 10 GB থেকে 1 TB করো। LSM-এর level কত বাড়ল, leveled-এর amplification-এর কী হলো?
+5. Index lab-এ "একজন user-এর শেষ 20টা order" বেছে নাও। `(user_id)` আর `(user_id, created_at)`-এ table-এর row ছোঁয়া আর sort তুলনা করো।
+6. "শেষ 7 দিনের সব order"-এ `(user_id, created_at)` বেছে নাও। কেন index কাজে লাগল না? কোন index লাগবে?
+7. "একজন user-এর pending order"-এ `(status)` বেছে নাও। কত row ছুঁতে হলো? `(user_id)`-এর সাথে তুলনা করো।
+8. "একজন user-এর শেষ 7 দিনের মোট"-এ `(user_id, created_at)` আর তার INCLUDE (total) রূপ তুলনা করো। তারপর storage clustered করে আবার দেখো।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: amplification আর SSD-র আয়ু।** প্রতি সেকেন্ডে 5,000টা লেখা, প্রতিটা 200 byte। উদাহরণ হিসেবে ধরো SSD-টা সারা জীবনে 3,500 TB লেখা সইতে পারে (এই সংখ্যা SSD-ভেদে অনেক আলাদা; নিজের SSD-র datasheet দেখো)।
+
+<Calc
+  title="20x বনাম 5x amplification"
+  steps={[
+    { label: 'আসল লেখা', expression: '5,000 × 200 byte', result: '10,00,000 byte/s = 1 MB/s' },
+    { label: '20x-এ disk-এ', expression: '1 MB/s × 20 × 86,400 s', result: '17,28,000 MB ≈ 1.73 TB প্রতিদিন' },
+    { label: '20x-এ আয়ু', expression: '3,500 ÷ 1.728', result: '≈ 2,025 দিন ≈ 5.5 বছর' },
+    { label: '5x-এ disk-এ', expression: '1 MB/s × 5 × 86,400 s', result: '4,32,000 MB ≈ 0.43 TB প্রতিদিন' },
+    { label: '5x-এ আয়ু', expression: '3,500 ÷ 0.432', result: '≈ 8,102 দিন ≈ 22 বছর' },
+  ]}
+/>
+
+একই app, একই লেখা, শুধু engine আর setting বদলে SSD-র আয়ু চার গুণ।
+
+**হিসাব 2: disk কত লেখা সামলায়।** Disk প্রতি সেকেন্ডে 200 MB লিখতে পারে, row 100 byte, data 100 GB, memtable 64 MB, প্রতি level 10 গুণ বড় (lab-এর শুরুর setting)।
+
+<Calc
+  title="প্রতি সেকেন্ডে সর্বোচ্চ লেখা"
+  steps={[
+    { label: 'B-tree amplification (4টা বদল একই page-এ)', expression: '1 + 8,192 ÷ 4 ÷ 100', result: '21.48x → প্রতি লেখায় 2,148 byte' },
+    { label: 'B-tree সর্বোচ্চ', expression: '20,00,00,000 ÷ 2,148', result: '≈ 93,109টা লেখা/s' },
+    { label: 'LSM level', expression: '1,02,400 MB ÷ 64 MB = 1,600 → 10⁴ লাগে', result: '4টা level' },
+    { label: 'Size-tiered amplification', expression: '2 + 4', result: '6x → প্রতি লেখায় 600 byte' },
+    { label: 'Size-tiered সর্বোচ্চ', expression: '20,00,00,000 ÷ 600', result: '≈ 3,33,333টা লেখা/s' },
+  ]}
+/>
+
+এই model মোটা দাগের, কিন্তু দিকটা ঠিক: লেখা-ভারী কাজে disk-এর গতিই সীমা, আর amplification সেই সীমাকে সরাসরি ভাগ করে।
+
+**হিসাব 3: clustered table-এ লম্বা primary key।** InnoDB-তে 1 কোটি row, 4টা secondary index। প্রতিটা secondary index-এর প্রতিটা entry-তে primary key থাকে।
+
+<Calc
+  title="BIGINT (8 byte) বনাম UUID string (36 byte)"
+  steps={[
+    { label: 'প্রতি entry-তে বাড়তি', expression: '36 − 8', result: '28 byte' },
+    { label: 'মোট entry', expression: '4টা index × 1,00,00,000', result: '4,00,00,000টা' },
+    { label: 'বাড়তি জায়গা', expression: '28 × 4,00,00,000', result: '1,12,00,00,000 byte ≈ 1.12 GB' },
+    { label: 'UUID 16 byte binary হিসেবে রাখলে', expression: '(16 − 8) × 4,00,00,000', result: '32,00,00,000 byte = 320 MB' },
+  ]}
+/>
+
+বাড়তি 1.12 GB মানে cache-এ কম index ধরে, তাই বেশি disk read। UUID লাগলে binary হিসেবে রাখো, আর সম্ভব হলে সময় দিয়ে শুরু হয় এমন ID বেছে নাও।
+
+**হিসাব 4: "আমার order" page, 50,000 order-এর user।** এলোমেলো জায়গার একটা page পড়া 100 µs।
+
+<Calc
+  title="(user_id) বনাম (user_id, created_at)"
+  steps={[
+    { label: '(user_id): সব order আনা', expression: '50,000 × 100 µs', result: '5,000 ms = 5 সেকেন্ড, তারপর sort' },
+    { label: '(user_id, created_at): শেষ 20টা', expression: '(3 + 20) × 100 µs', result: '2.3 ms, sort নেই' },
+    { label: 'অনুপাত', expression: '5,000 ÷ 2.3', result: 'প্রায় 2,174 গুণ দ্রুত' },
+  ]}
+/>
+
+সাধারণ user-এর (100টা order) পার্থক্য ছোট: 10 ms বনাম 2.3 ms। কিন্তু সবচেয়ে বড় user-রাই সবচেয়ে ধীর page দেখে, আর তারাই প্রায়ই সবচেয়ে দামি customer।
+
+**হিসাব 5: কম selectivity-র index উল্টো ক্ষতি করে।** 10 লাখ order, প্রতিটা 200 byte, 4টা status সমান ভাগে। SSD-তে পরপর পড়া 1 GB/s, এলোমেলো page 100 µs।
+
+<Calc
+  title="(status) index দিয়ে pending খোঁজা বনাম পুরো table"
+  steps={[
+    { label: 'Pending order', expression: '10,00,000 ÷ 4', result: '2,50,000টা' },
+    { label: 'Index দিয়ে, প্রতিটা row আলাদা page', expression: '2,50,000 × 100 µs', result: '25 সেকেন্ড' },
+    { label: 'পুরো table একটানা', expression: '10,00,000 × 200 byte ÷ 1 GB/s', result: '0.2 সেকেন্ড' },
+    { label: '(user_id, status) দিয়ে একজন user-এর pending', expression: '(3 + 25) × 100 µs', result: '2.8 ms' },
+  ]}
+/>
+
+এই কারণেই database-এর planner কখনো index থাকা সত্ত্বেও full scan বেছে নেয়, আর সেটা প্রায়ই ঠিক সিদ্ধান্ত।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. একই লেখা, দুই engine: disk-এ কত byte"
+  code={amplificationCode}
+  input={amplificationInput}
+  output={amplificationOutput}
+  python={amplificationPython}
+>
+
+- **Input:** 1,00,000 key-তে 2,00,000টা এলোমেলো update, প্রতিটা 100 byte (মোট 20 MB)। B-tree-তে 8 KB page, প্রতি page-এ 80 row; LSM-এ memtable 5,000 key, size-tiered (একই tier-এর 4টা মিললে মেলানো)।
+- **B-tree:** প্রতিটা লেখার পরেই page লিখলে 82.9x; প্রতি 1,000-এ 57.5x; প্রতি 20,000-এ 6.1x।
+- **LSM:** WAL 20 MB + flush 19.5 MB + compaction 27.9 MB = 67.4 MB, 3.4x।
+
+কোথায় লাগে: database বাছাই আর tuning-এর আলোচনায়। PostgreSQL-এর `checkpoint_timeout` আর `max_wal_size` ঠিক করে কত বদল জমিয়ে page লেখা হবে; Cassandra-য় compaction strategy বাছাই একই প্রশ্নের উত্তর।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Composite index: কোন query-তে কাজে লাগে, কোনটায় না"
+  code={compositeCode}
+  input={compositeInput}
+  output={compositeOutput}
+  python={compositePython}
+>
+
+- **Input:** 1,00,000 order, 1,000 user, `(user_id, created_at)`-এ একটা index।
+- **শুধু user:** 95টা row, ঠিক 95টা ছোঁয়া।
+- **User + শেষ 20টা (created_at ধরে):** 20টা ছোঁয়া, plan-এ আলাদা sort নেই।
+- **User + দামি 20টা (total ধরে):** 95টা ছোঁয়া, plan-এ `USE TEMP B-TREE FOR ORDER BY`: index-এর ক্রম কাজে লাগেনি।
+- **শুধু তারিখ:** `SCAN orders`, 1,00,000টা ছোঁয়া: প্রথম column ছাড়া index অকেজো।
+- **Covering:** `SELECT created_at`-এ `USING COVERING INDEX`, table-এ যাওয়াই লাগেনি।
+
+কোথায় লাগে: তোমার app-এর প্রতিটা তালিকা page (`WHERE owner = ? ORDER BY created_at DESC LIMIT n`) এই একটা ধরনের index চায়। PostgreSQL-এ `EXPLAIN`-এ `Sort` node দেখলে বুঝবে index-এর ক্রম কাজে লাগছে না।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Heap, forwarding pointer আর clustered: row সরলে কী হয়"
+  code={heapclusteredCode}
+  input={heapclusteredInput}
+  output={heapclusteredOutput}
+  python={heapclusteredPython}
+>
+
+- **Input:** 10,000 row, প্রতি page-এ 50টা, 3টা secondary index। প্রতি দশম row বড় হয়ে নতুন page-এ সরে (1,000টা)।
+- **Heap, সব index বদলানো:** 3,000টা index লেখা; পরে 10,000 খোঁজায় 10,000 page read।
+- **Heap, forwarding pointer:** 0টা index লেখা; কিন্তু 11,000 page read (সরানো row-এ একটা বাড়তি লাফ)।
+- **Clustered (3 level):** 0টা index লেখা; 30,000 page read, উপরের 2 level cache-এ থাকলে 10,000।
+
+কোথায় লাগে: PostgreSQL আর MySQL-এর আচরণের পার্থক্য বোঝায়: কেন InnoDB-তে primary key-র মাপ আর ক্রম এত গুরুত্বপূর্ণ, আর কেন PostgreSQL-এ indexed column ঘন ঘন update করলে সব index-এ চাপ পড়ে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Index-এ কী রাখবে"
+  rows={[
+    {
+      option: 'শুধু ঠিকানা (heap, PostgreSQL)',
+      benefits: 'Row-এর data একবারই; অনেক index থাকলেও জায়গা কম; row জায়গায় বদলালে index ছোঁয়া লাগে না।',
+      costs: 'প্রতিটা খোঁজায় index থেকে heap-এ একটা বাড়তি লাফ; row সরলে index বদলাও বা forwarding pointer।',
+      chooseWhen: 'সাধারণ OLTP table, অনেকগুলো secondary index।',
+    },
+    {
+      option: 'পুরো row (clustered, InnoDB)',
+      benefits: 'Primary key দিয়ে খোঁজা আর range খুব দ্রুত; row সরলে secondary index বদলায় না।',
+      costs: 'Secondary index দিয়ে খুঁজলে দুটো tree-তে নামা; লম্বা বা এলোমেলো primary key সব index মোটা আর insert ধীর করে।',
+      chooseWhen: 'বেশিরভাগ খোঁজা primary key বা তার range দিয়ে; primary key ছোট আর পরপর বাড়ে।',
+    },
+    {
+      option: 'Key + কয়েকটা column (covering)',
+      benefits: 'নির্দিষ্ট query table-এ না গিয়ে শুধু index থেকে উত্তর দেয়।',
+      costs: 'Duplicate data: বেশি জায়গা, প্রতিটা লেখায় বেশি কাজ।',
+      chooseWhen: 'একটা খুব ঘন ঘন চলা, ধীর query, যার অল্প কয়েকটা column লাগে।',
+    },
+    {
+      option: 'Composite (কয়েক column ক্রমে)',
+      benefits: 'Equality + sort + range একসাথে এক index-এ; sort আর বাড়তি row আনা বাদ।',
+      costs: 'শুধু বাঁ দিক থেকে কাজ করে; ভুল ক্রমে প্রায় অকেজো; বেশি column মানে বড় index।',
+      chooseWhen: 'তালিকা page, filter + sort query: WHERE owner = ? ORDER BY time।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **PostgreSQL:** heap table, B-tree default; `INCLUDE` দিয়ে covering index (version 11 থেকে); `Index Only Scan`; HOT update।
+- **MySQL InnoDB:** primary key clustered; secondary index-এ primary key; তাই `BIGINT AUTO_INCREMENT` বা সময়-ভিত্তিক ID জনপ্রিয়।
+- **MongoDB:** compound index আর ESR নিয়ম; `explain()`-এ `IXSCAN` বনাম `COLLSCAN`, আর `SORT` stage দেখা গেলে index sort দিচ্ছে না।
+- **Cassandra, ScyllaDB, RocksDB:** LSM; compaction strategy, pending compaction আর SSTable count নিয়মিত দেখার জিনিস।
+- **তোমার e-commerce app:** `orders (user_id, created_at)`, `products (category_id, price)`, `sessions (token)` unique: এই কয়েকটা index দিয়েই বেশিরভাগ page দ্রুত।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Engine বাছাইয়ের প্রশ্ন এখন না: PostgreSQL বা MongoDB-র default-ই ঠিক। কিন্তু composite index-এর নিয়ম প্রথম দিন থেকেই কাজে লাগে। প্রতিটা তালিকা page-এর query দেখো: `WHERE` কী, `ORDER BY` কী; সেই ক্রমে একটা index দাও।
+
+## সাধারণ ভুল
+
+1. **প্রতিটা column-এ আলাদা index।** `(user_id)` আর `(created_at)` দুটো আলাদা index, `WHERE user_id = ? ORDER BY created_at`-এর জন্য `(user_id, created_at)`-এর সমান না।
+2. **Composite index-এ column-এর ক্রম উল্টো।** `(created_at, user_id)` দিয়ে একজন user-এর order খোঁজা মানে সময়ের range-এর সব user-এর entry পড়া।
+3. **কম আলাদা মানের column একা index করা।** `status`, `is_active`, `gender`: index প্রায় অর্ধেক table দেয়, full scan-এর চেয়েও ধীর হতে পারে।
+4. **InnoDB-তে এলোমেলো UUID string primary key।** সব index মোটা, insert ধীর, page আধখালি।
+5. **"LSM সবসময় দ্রুত লেখে" ধরে নেওয়া।** Compaction-এর জন্য disk-এর গতি আর জায়গা না রাখলে LSM-ও আটকে যায়, আর p99 খারাপ হয়।
+6. **Covering index-এ সব column INCLUDE করা।** তখন সেটা table-এর একটা পুরো copy: দ্বিগুণ জায়গা, প্রতিটা লেখায় দ্বিগুণ কাজ।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'LSM সাধারণত লেখায় এগিয়ে (পরপর লেখা, প্রায়ই কম write amplification, ভালো compression); B-tree পড়ায় অনুমানযোগ্য আর transaction-এর জন্য সুবিধাজনক। শেষ সিদ্ধান্ত নিজের workload মেপে।',
+    'Write amplification = disk-এ আসলে লেখা ÷ আসল লেখা। এটা disk-এর গতি ভাগ করে আর SSD-র আয়ু কমায়।',
+    'LSM-এর দাম: compaction p99 latency বাড়ায়, আর লেখা খুব বেশি হলে পিছিয়ে পড়তে পারে; monitor করো।',
+    'Index-এ মান হতে পারে heap-এর ঠিকানা (PostgreSQL), পুরো row (clustered, InnoDB) বা কয়েকটা column (covering, index-only)।',
+    'Composite index বাঁ দিক থেকে কাজ করে: equality আগে, তারপর sort, শেষে range। কম selectivity-র column একা index করে লাভ কম।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন জানো কোন index কোন query-তে কাজে লাগে। কিন্তু বাস্তবে query লেখো তুমি, আর index বেছে নেয় database-এর planner। কোন query আসলে কোন index ব্যবহার করছে, কোথায় full scan হচ্ছে, কোথায় অপ্রয়োজনীয় sort, কোথায় N+1 query-তে একই কাজ একশো বার হচ্ছে: এগুলো ধরতে লাগে `EXPLAIN` পড়া আর ধীর query খুঁজে বের করার কৌশল।
+
+পরের lesson: <LessonLink id="m05-l11-query-optimization" />।

@@ -1,0 +1,343 @@
+import { GrowthDiagram, SchemaDesignerLab } from './diagrams';
+import { districtCode, districtInput, districtOutput, districtPython, junctionCode, junctionInput, junctionOutput, junctionPython, schemaCode, schemaInput, schemaOutput, schemaPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ দোকানের জন্য PostgreSQL বাছা হলো, আর দেখলে seller-এর নাম copy করলে বদলানো কঠিন। এই সপ্তাহে তিনটা নতুন feature আসছে, আর প্রতিটাতেই একই প্রশ্ন ফিরে আসছে:
+
+- **Delivery charge জেলা ভেদে।** Customer-এর ঠিকানার form-এ জেলা একটা text box। এখন database-এ "Dhaka", "dhaka", "ঢাকা", "Dhaka City" সব আছে, আর charge-এর হিসাব অর্ধেক customer-এর জন্য খুঁজেই পায় না।
+- **Review।** জনপ্রিয় product-এ হাজার হাজার review আসবে।
+- **Wishlist।** একজন customer অনেক product রাখবে, আর seller জানতে চায় তার product কতজনের wishlist-এ।
+
+দলের যে অংশ আগে MongoDB-তে কাজ করেছে, তারা জিজ্ঞেস করছে: "Review product-এর ভেতরে রাখলেই তো হয়?" আর "জেলা id রাখার কী দরকার, নাম লিখলেই তো পড়া যায়?"
+
+প্রশ্ন: **জিনিসগুলোর মধ্যে কত রকম সম্পর্ক হয়, প্রতিটা relational আর document-এ কীভাবে রাখতে হয়, আর data-র আকার কে ঠিক করবে, database নাকি code?**
+
+## এক লাইনে উত্তর
+
+সম্পর্ক তিন রকম। **One-to-many:** একটা জিনিসের মালিকানায় অনেকগুলো (order-এর item); সংখ্যায় অল্প হলে আর একসাথে পড়া হলে document-এর ভেতরে, নয়তো আলাদা table বা collection-এ মালিকের id সহ। **Many-to-one:** অনেকে একটা ভাগের জিনিস দেখায় (অনেক customer, একটা জেলা); নাম copy না করে id রাখো। **Many-to-many:** দুই দিকেই অনেক (customer আর wishlist-এর product); মাঝে একটা junction table। আর data-র আকার database লেখার সময় যাচাই করলে schema-on-write, code পড়ার সময় বুঝে নিলে schema-on-read।
+
+## সহজ উদাহরণ
+
+একটা স্কুলের কথা ভাবো।
+
+- একজন ছাত্রের অনেকগুলো খাতা (প্রতিটা পরীক্ষার)। খাতাগুলো শুধু তারই, তার ফাইলেই রাখা যায়: **one-to-many**।
+- অনেক ছাত্র একই section-এ, "Class 8, Section B"। প্রতিটা ছাত্রের ফাইলে section-এর পুরো বিবরণ (শ্রেণি শিক্ষক, রুম নম্বর) লিখে রাখলে শিক্ষক বদলালে শত ফাইল বদলাতে হয়। তাই ফাইলে শুধু "8B", আর বিবরণ অফিসের একটা তালিকায়: **many-to-one**।
+- একজন ছাত্র কয়েকটা club-এ, একটা club-এ অনেক ছাত্র। ছাত্রের ফাইলে club-এর তালিকা রাখলে "Science club-এ কে কে?" জানতে সব ফাইল খুলতে হয়। তাই আলাদা একটা register, প্রতিটা লাইনে "ছাত্র, club": **many-to-many**।
+
+উদাহরণ কোথায় মেলে না: স্কুলের অফিস ঘর একটাই, ফাইল খোলা ধীর। Database-এ index থাকলে "8B-র সব ছাত্র" বা "Science club-এর সবাই" milliseconds-এ বের হয়, তাই জোড়ার দাম অনেক কম। আবার স্কুলে ফাইল হারায় না; database-এ copy মিলিয়ে রাখার কাজটা মাঝপথে থেমে গেলে অর্ধেক ফাইল পুরোনো থেকে যায়।
+
+## ধাপে ধাপে
+
+### 1. তিন রকম সম্পর্ক
+
+দোকানের সব সম্পর্ক এই তিনটার কোনো একটা:
+
+| সম্পর্ক | মানে | দোকানে উদাহরণ |
+|---|---|---|
+| <Term name="One-to-Many">একটা জিনিসের অধীনে অনেকগুলো জিনিস, আর প্রতিটার মালিক ঠিক একজন; যেমন একটা order-এর অনেক item।</Term> | একটা মালিক, অনেক অংশ | order → item, product → review, customer → order |
+| <Term name="Many-to-One">অনেক জিনিস একই একটা ভাগের জিনিসকে দেখায়; যেমন অনেক customer একই জেলায়, অনেক product একই seller-এর।</Term> | অনেকে একটা ভাগের জিনিস দেখায় | product → seller, customer → জেলা, item → product |
+| <Term name="Many-to-Many">দুই দিকেই অনেক: একটা জিনিস অনেকের সাথে যুক্ত, আর ওপাশের প্রতিটাও অনেকের সাথে; যেমন customer আর তাদের wishlist-এর product।</Term> | দুই দিকেই অনেক | customer ↔ wishlist-এর product, product ↔ category |
+
+খেয়াল করো, one-to-many আর many-to-one একই সম্পর্কের দুই দিক হতে পারে: "একজন seller-এর অনেক product" আর "অনেক product একজন seller-এর"। পার্থক্যটা **মালিকানায়**: item order-এর অংশ, order মুছলে item-এরও মানে থাকে না। কিন্তু seller product-এর অংশ না; seller নিজে একটা আলাদা জিনিস, যাকে অনেকে দেখায়। কোন দিক থেকে বেশি পড়া হয় আর কে কার অংশ, সেটাই design ঠিক করে।
+
+### 2. One-to-many: ভেতরে, নাকি আলাদা
+
+**Relational-এ** উত্তর একটাই: অংশগুলো আলাদা table-এ, প্রতিটা row-এ মালিকের id (foreign key)। `order_items.order_id`, `reviews.product_id`। পড়ার সময় JOIN বা `WHERE order_id = ?`।
+
+**Document-এ** দুটো পথ, আর বাছতে তিনটা প্রশ্ন:
+
+1. **অংশগুলো কি শুধু এই মালিকের?** Order-এর item হ্যাঁ। Review-ও product-এর, কিন্তু একজন customer-এরও।
+2. **সংখ্যায় কত, আর সেটা কি সীমিত?** একটা order-এ 1 থেকে 30টা item, সীমিত। একটা product-এর review: 0 থেকে লাখ, সীমাহীন।
+3. **সবসময় একসাথে পড়া হয়?** Order page-এ সব item লাগে। Product page-এ 50,000 review-এর মধ্যে প্রথম 10টা লাগে।
+
+তিনটাতেই "হ্যাঁ, অল্প, হ্যাঁ" হলে ভেতরে রাখো (<Term name="Document Embedding">Document database-এ সম্পর্কিত data আলাদা না রেখে মালিক document-এর ভেতরেই nested object বা array হিসেবে রাখা।</Term>)। একটাতেও "না" হলে আলাদা collection-এ রাখো, প্রতিটায় মালিকের id সহ (<Term name="Referencing">Document database-এ সম্পর্কিত data আলাদা document-এ রেখে শুধু তার id দিয়ে দেখানো, relational-এর foreign key-র মতো।</Term>)।
+
+একটা ছোট সূত্র মনে রাখো:
+
+- **অল্প কয়েকটা** (একটা customer-এর 2-3টা ঠিকানা): ভেতরে।
+- **শত বা হাজার** (একটা seller-এর product): আলাদা, প্রতিটা অংশে মালিকের id।
+- **সীমাহীন** (review, log, event): অবশ্যই আলাদা। মালিকের ভেতরে id-র array-ও রেখো না, কারণ সেই array-ও সীমাহীন বাড়ে।
+
+### 3. Many-to-one: নাম না, id
+
+Customer-এর জেলা text box-এ লেখা হলে code sample 2-এ দেখো: 9 জন customer, 8 রকম "জেলা", আর 7 জনের delivery charge খুঁজেই পাওয়া যায়নি। নামের বদলে একটা তালিকা থেকে id রাখলে (form-এ drop-down) পাঁচটা লাভ:
+
+1. **এক বানান।** "Dhaka", "dhaka", "Dhaka " সব এক id: 26।
+2. **দ্ব্যর্থতা নেই।** "Mirpur" ঢাকার একটা এলাকাও, কুষ্টিয়ার একটা উপজেলাও। Id বললে কোনটা, তা পরিষ্কার।
+3. **এক জায়গায় বদল।** একটা নাম বদলালে (2018-এ Chittagong-এর সরকারি ইংরেজি বানান হলো Chattogram) তালিকার একটা row বদলালেই সব customer-এর ঠিকানায় নতুন বানান।
+4. **অনুবাদ।** তালিকায় ইংরেজি আর বাংলা দুটো নামই থাকলে page-এর ভাষা অনুযায়ী দেখানো যায়।
+5. **ভালো খোঁজ।** তালিকা জানে কোন জেলা কোন বিভাগে; "Khulna বিভাগের সব customer" খোঁজা যায়, যা "Kushtia" লেখা থেকে বোঝা যায় না।
+
+মূল কারণ: id-র মানুষের কাছে কোনো মানে নেই, তাই সেটা কখনো বদলাতে হয় না। মানুষের কাছে যার মানে আছে (নাম, বানান, ছবি), সেটা একদিন বদলাবেই, আর সেটা যত জায়গায় copy, তত জায়গায় বদলাতে হবে। Copy সরিয়ে প্রতিটা তথ্য এক জায়গায় রাখার নিয়মের একটা নাম আছে, normalization; পুরো আলোচনা পরের lesson-এ।
+
+**Document database-এ many-to-one:** এখানে JOIN দুর্বল, তাই id রাখলে নাম আনতে আরেকটা query লাগে। কিন্তু তালিকাটা ছোট আর প্রায় বদলায় না (64টা জেলা), তাই সেটা app-এর memory-তেই রেখে দেওয়া যায়; তখন জোড়া হয় app-এ, প্রায় বিনা খরচে। বড় আর ঘনঘন বদলানো জিনিসে (seller, product) সেটা চলে না।
+
+### 4. Many-to-many: মাঝে একটা table
+
+Wishlist-এ দুই দিকের প্রশ্ন: "Leon-এর wishlist-এ কী কী?" আর "Power Bank কতজনের wishlist-এ?"
+
+**Relational-এ** মাঝে একটা <Term name="Junction Table">Many-to-many সম্পর্ক রাখার জন্য মাঝের একটা table, যার প্রতিটা row দুই পাশের দুটো id-র একটা জোড়া; যেমন wishlist(customer_id, product_id)।</Term>:
+
+```sql
+CREATE TABLE wishlist (
+  customer_id INTEGER NOT NULL REFERENCES customers(id),
+  product_id  INTEGER NOT NULL REFERENCES products(id),
+  added_at    TIMESTAMP NOT NULL,
+  PRIMARY KEY (customer_id, product_id)
+);
+CREATE INDEX wishlist_by_product ON wishlist (product_id);
+```
+
+- Primary key `(customer_id, product_id)`: একই জোড়া দুবার ঢোকে না (code sample 1-এর শেষ লাইন), আর "Leon-এর wishlist" এই index দিয়েই দ্রুত।
+- দ্বিতীয় index `product_id`-তে: উল্টো দিকের প্রশ্নের জন্য। এটা না থাকলে "Power Bank কতজনের?" জানতে পুরো table পড়তে হয়।
+- জোড়ার নিজের তথ্যও এখানে থাকে: কবে যোগ হলো (`added_at`)।
+
+**Document-এ** তিনটা পথ:
+
+- **Customer-এর ভেতরে productId-র array:** "আমার wishlist" এক lookup। উল্টো দিকের প্রশ্নের জন্য MongoDB array-র ভেতরের মানেও index বানাতে পারে (multikey index), তাই সেটাও চলে। কিন্তু array সীমাহীন বাড়তে দিলে বিপদ।
+- **Customer-এর ভেতরে product-এর পুরো copy (নাম, দাম):** সবচেয়ে খারাপ। দাম বদলালে wishlist পুরোনো দাম দেখায়।
+- **আলাদা `wishlist` collection, প্রতিটা document একটা জোড়া:** ঠিক junction table-এর মতো। দুই দিকে index দিলে দুই প্রশ্নই দ্রুত। বড় আকারে এটাই নিরাপদ।
+
+শেষ পথটা দেখে বুঝতে পারছ: many-to-many-তে document model শেষ পর্যন্ত relational-এর আকারেই ফিরে আসে।
+
+### 5. Feature বাড়লে data জাল হয়ে যায়
+
+শুরুর দোকানে শুধু customer → order → item: একটা গাছ, document-এর জন্য আদর্শ। তারপর প্রতিটা feature একটা নতুন সম্পর্ক আনে। নিচের diagram-এ একটা একটা করে যোগ করো।
+
+<GrowthDiagram />
+
+এটা প্রায় সব app-এর গল্প। প্রথম version-এ data গাছের মতো দেখায়, তাই document model স্বাভাবিক মনে হয়। এক বছর পর seller page, review, recommendation, wishlist; প্রতিটা নতুন জিনিস পুরোনো জিনিসগুলোকে দেখায়। Database বাছার সময় শুধু আজকের data না, এক বছর পরের data-ও ভাবো।
+
+### 6. JOIN-এর দাম আর foreign key-র index
+
+Relational-এ id রাখার মানে পড়ার সময় JOIN। JOIN-এর দাম মূলত কয়টা row index দিয়ে খুঁজতে হলো, তার ওপর নির্ভর করে। Index থাকলে প্রতিটা খোঁজ ছোট আর দ্রুত; না থাকলে পুরো table পড়তে হয়।
+
+একটা প্রচলিত ফাঁদ: **PostgreSQL primary key-তে নিজে index বানায়, কিন্তু foreign key column-এ বানায় না।** `reviews.product_id`-তে index না দিলে "এই product-এর review" প্রতিবার পুরো reviews table পড়ে। MySQL-এর InnoDB engine foreign key-র column-এ নিজে index বানায়। তাই PostgreSQL-এ নিয়ম: যে foreign key দিয়ে খোঁজো বা JOIN করো, তাতে index দাও। Index ভেতরে কীভাবে কাজ করে, তা <LessonLink id="m05-l09-btree-index" />-এ।
+
+### 7. Schema: database যাচাই করবে, নাকি code
+
+আগের lesson-এর একটা দাবি বাকি: "MongoDB-তে schema নেই।" ঠিক কথা হলো, schema সবসময় আছে, প্রশ্ন হলো **কখন** যাচাই হয়।
+
+- <Term name="Schema-on-Write">Data-র আকার (কোন column, কী type) database আগে থেকে জানে আর লেখার সময়ই যাচাই করে; না মিললে লেখা ফিরিয়ে দেয়।</Term> Relational database এভাবে চলে। Code sample 3-এ `id`-তে লেখা "three" আর নামহীন user, দুটোই database ফিরিয়ে দিয়েছে।
+- <Term name="Schema-on-Read">Database যেকোনো আকারের document নেয়; data-র আকার কেমন, তা পড়ার সময় code বুঝে নেয়।</Term> MongoDB-র default। Schema আছে, কিন্তু লুকিয়ে আছে তোমার পড়ার code-এ।
+
+TypeScript developer হিসেবে তুমি এই তর্ক আগে থেকেই চেনো। Schema-on-write অনেকটা TypeScript-এর মতো: ভুল আকার আগেই ধরা পড়ে। Schema-on-read অনেকটা সাধারণ JavaScript-এর মতো: সব চলে, ভুল ধরা পড়ে চালানোর সময়।
+
+**পার্থক্যটা সবচেয়ে বেশি চোখে পড়ে আকার বদলানোর সময়।** ধরো `name` ভেঙে `firstName` আর `lastName` করবে।
+
+- **Schema-on-read:** নতুন document নতুন আকারে লেখো, আর পড়ার code-এ পুরোনো আকার সামলাও: `firstName` না থাকলে `name` ভেঙে নাও (code sample 3-এর প্রথম অংশ)। কোনো migration লাগে না, কিন্তু এই "পুরোনো আকার হলে" code চিরকাল থেকে যায়, যতক্ষণ না সব পুরোনো document নতুন করে লেখো।
+- **Schema-on-write:** একটা migration: `ALTER TABLE` দিয়ে নতুন column, তারপর `UPDATE` দিয়ে প্রতিটা row ভরাও। PostgreSQL-এ column যোগ প্রায় সাথে সাথে হয়, কারণ শুধু table-এর বিবরণ বদলায়। কিন্তু `UPDATE` প্রতিটা row নতুন করে লেখে; কয়েক কোটি row-তে সেটা দীর্ঘ কাজ, তাই বড় table-এ ভাগে ভাগে চালাতে হয়, বা পুরোনো row-গুলো পড়ার সময় ভরাতে হয়, ঠিক schema-on-read-এর মতো। আগে MySQL column যোগে পুরো table copy করত; MySQL 8.0 থেকে অনেক ক্ষেত্রে column যোগও instant।
+
+কখন কোনটা ভালো:
+
+- **Schema-on-read ভালো** যখন data সত্যিই নানা আকারের: অনেক ধরনের জিনিস, প্রতিটার আলাদা table বানানো অবাস্তব; বা data-র আকার ঠিক করে বাইরের কোনো system, যা যেকোনো সময় বদলাতে পারে (একটা payment gateway-র webhook-এর body, একটা third-party API-র উত্তর)।
+- **Schema-on-write ভালো** যখন সব record-এর আকার একই হওয়ার কথা। তখন schema একসাথে দুটো কাজ করে: data-র আকারের দলিল, আর ভুল data-র বিরুদ্ধে পাহারা।
+
+মাঝামাঝি পথও আছে। MongoDB-তে collection-এ `$jsonSchema` validation দেওয়া যায়, তখন database নিজেই আকার যাচাই করে। Mongoose-এর schema যাচাই করে app-এ, database-এ না: অন্য কোনো script সরাসরি লিখলে সেটা পাহারা পায় না। আর relational-এ JSONB column সেই অংশটুকু schema-on-read করে দেয় (আগের lesson-এর product attributes)। পুরোনো আর নতুন code, পুরোনো আর নতুন data একসাথে চালানোর নিয়ম <LessonLink id="m03-l05-schema-evolution" />-এ দেখেছ; database-এর data-তেও ঠিক সেই নিয়ম খাটে।
+
+### 8. নিজে design করে দেখো
+
+এখন তুমি দোকানটা MongoDB-তে বানালে প্রতিটা সম্পর্ক কোথায় রাখতে, নিচের lab-এ ঠিক করো। শুরুতে সব "ভেতরে রাখো", যেটা নতুনদের প্রথম স্বভাব। দোকান বড় হলে কোনটা ভাঙে দেখো।
+
+<SchemaDesignerLab />
+
+সারকথা:
+
+| সম্পর্ক | Relational | Document |
+|---|---|---|
+| One-to-many, অল্প আর একসাথে পড়া | অংশের table-এ মালিকের id | মালিকের ভেতরে |
+| One-to-many, সীমাহীন | অংশের table-এ মালিকের id, তাতে index | আলাদা collection, প্রতিটায় মালিকের id |
+| Many-to-one | id (foreign key) | id; তালিকা ছোট হলে app-এ রেখে জোড়া |
+| Many-to-many | Junction table, দুই দিকে index | আলাদা জোড়ার collection, বা ছোট হলে id-র array |
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা diagram আর একটা lab।
+
+1. Diagram-এর প্রথম step-এ কোন সম্পর্কগুলো? শেষ step-এ কয়টা table, আর কয়টা সম্পর্ক এখনো গাছের মতো?
+2. Lab-এ "বড় হচ্ছে" আকারে সব "ভেতরে রাখো" অবস্থায় কয়টা ঠিক? কোনগুলো লাল?
+3. Review "ভেতরে রাখো" রেখে আকার "নতুন দোকান" থেকে "সারা দেশে জনপ্রিয়" করো। কখন হলুদ, কখন লাল?
+4. Order-এর item "আলাদা রাখো" করলে কী হয়? কেন এটা ভুল না, কিন্তু বৃথা?
+5. পাঁচে পাঁচ করো। তোমার design উপরের সারকথার table-এর সাথে মেলে?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: review product-এর ভেতরে।** একটা product-এর 5,000 review, প্রতিটা গড়ে 500 byte। Product-এর নিজের অংশ 2 KB। Page-এ দেখাও প্রথম 10টা review।
+
+<Calc
+  title="Product page খুলতে কত byte পড়তে হয়"
+  steps={[
+    { label: 'ভেতরে: সব review', expression: '5,000 × 500', result: '2,500,000 byte ≈ 2.38 MB' },
+    { label: 'আলাদা: product + 10টা review', expression: '2,000 + 10 × 500', result: '7,000 byte' },
+    { label: 'কত গুণ বেশি পড়া', expression: '2,500,000 ÷ 7,000', result: '≈ 357 গুণ' },
+    { label: '50,000 review হলে ভেতরের আকার', expression: '50,000 × 500', result: '25,000,000 byte ≈ 23.8 MB > 16 MB' },
+  ]}
+/>
+
+5,000 review-তে document এখনো সীমার ভেতরে, কিন্তু প্রতিটা page 357 গুণ বেশি পড়ে, আর প্রতিটা নতুন review-তে 2.38 MB-র document নতুন করে লেখা। 50,000-এ আর লেখাই যায় না।
+
+**হিসাব 2: wishlist-এর junction table কত বড়।** 2,00,000 customer, প্রত্যেকে গড়ে 6টা product রাখে। একটা row (দুটো id, তারিখ আর database-এর নিজের বাড়তি তথ্য) প্রায় 60 byte (অনুমান)।
+
+<Calc
+  title="Junction table-এর আকার"
+  steps={[
+    { label: 'Row', expression: '2,00,000 × 6', result: '12,00,000 row' },
+    { label: 'Table', expression: '12,00,000 × 60 byte', result: '72,000,000 byte ≈ 69 MB' },
+    { label: 'Power Bank কতজনের? product_id-তে index থাকলে পড়ো', expression: 'শুধু সেই product-এর entry', result: '≈ 8,000 entry' },
+    { label: 'Index না থাকলে পড়ো', expression: 'পুরো table', result: '12,00,000 row' },
+    { label: 'পার্থক্য', expression: '12,00,000 ÷ 8,000', result: '150 গুণ' },
+  ]}
+/>
+
+69 MB একটা database-এর জন্য ছোট, পুরোটাই RAM-এ ধরে। আসল প্রশ্ন index: উল্টো দিকের index না দিলে seller-এর প্রতিটা "কতজন চায়" প্রশ্ন 150 গুণ বেশি পড়ে।
+
+**হিসাব 3: seller-এর তথ্য copy করলে।** "সারা দেশে জনপ্রিয়" আকারে একজন seller-এর তথ্য 30,000টা product আর order-এ copy। একটা document লেখা 0.2 ms (আগের lesson-এর অনুমান), round trip 0.5 ms।
+
+<Calc
+  title="Seller একবার ছবি বদলালে"
+  steps={[
+    { label: 'Copy থাকলে', expression: '0.5 + 30,000 × 0.2', result: '6,000.5 ms ≈ 6 s' },
+    { label: 'id থাকলে', expression: '0.5 + 1 × 0.2', result: '0.7 ms' },
+    { label: 'দিনে 200 seller ছবি বা নাম বদলালে, copy', expression: '200 × 6 s', result: '1,200 s = 20 মিনিট লেখা' },
+  ]}
+/>
+
+আর এই 20 মিনিটের যেকোনো মুহূর্তে কোনো কাজ থেমে গেলে কিছু page পুরোনো ছবি দেখাবে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Many-to-many: wishlist-এর junction table"
+  code={junctionCode}
+  input={junctionInput}
+  output={junctionOutput}
+  python={junctionPython}
+>
+
+- **Leon-এর wishlist:** junction থেকে Leon-এর row, JOIN করে product-এর নাম আর দাম।
+- **Power Bank কে কে চায়:** একই table, অন্য column দিয়ে; `wishlist_by_product` index এই দিকের জন্য।
+- **দাম কমানো:** products-এর এক row বদলাতেই Leon নতুন দাম (1350) দেখে, কারণ wishlist শুধু id রাখে।
+- **একই জোড়া আবার:** composite primary key ফিরিয়ে দেয়: `UNIQUE constraint failed`। App-এ এটাকে "ইতিমধ্যে wishlist-এ আছে" বার্তায় বদলাও।
+
+কোথায় লাগে: wishlist, product ↔ category, user ↔ role, post ↔ tag: সব many-to-many এই আকারে। Prisma-তে দুই model-এ list field দিলে Prisma নিজেই এমন একটা table বানায়; নিজের তথ্য (`added_at`) রাখতে চাইলে junction model নিজে লেখো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Many-to-one: জেলা লেখা হিসেবে, বনাম id হিসেবে"
+  code={districtCode}
+  input={districtInput}
+  output={districtOutput}
+  python={districtPython}
+>
+
+- **লেখা হিসেবে:** 9 জন, 8 রকম "জেলা"। Delivery charge-এর তালিকায় শুধু "Dhaka" আর "Chattogram", তাই 7 জনের charge পাওয়া যায়নি।
+- **"Mirpur":** দুজন লিখেছে, কিন্তু একজন ঢাকার, একজন কুষ্টিয়ার। লেখা দেখে বোঝার উপায় নেই।
+- **Id হিসেবে:** 3টা জেলা, প্রতিটার ইংরেজি আর বাংলা নাম, charge আর বিভাগ এক জায়গায়।
+
+কোথায় লাগে: জেলা, দেশ, category, brand, currency: যেকোনো ছোট নির্দিষ্ট তালিকা। Form-এ free text না রেখে drop-down বা autocomplete, আর database-এ id।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Schema-on-read বনাম schema-on-write: নাম ভেঙে দুই ভাগ"
+  code={schemaCode}
+  input={schemaInput}
+  output={schemaOutput}
+  python={schemaPython}
+>
+
+- **Schema-on-read:** পুরোনো document-এ শুধু `name`, নতুনটায় `firstName` আর `lastName`। পড়ার function দুটোই সামলায়, তাই output-এ দুজনই একই আকারে।
+- **Schema-on-write:** `ALTER TABLE` দিয়ে দুটো column, তারপর `UPDATE` 2টা row নতুন করে লিখেছে।
+- **ফিরিয়ে দেওয়া লেখা:** id-তে "three" (`datatype mismatch`), আর নামহীন user (`NOT NULL constraint failed`)। Schema-on-read-এ এই দুটোই চুপচাপ জমে যেত।
+
+কোথায় লাগে: MongoDB-তে field বদলালে পড়ার code-এ পুরোনো আকার সামলানো, বা একবার script চালিয়ে সব document নতুন করে লেখা। PostgreSQL-এ migration tool (Prisma Migrate, Knex, Alembic) দিয়ে `ALTER TABLE` আর বড় table-এ ভাগে ভাগে `UPDATE`।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="সম্পর্কিত data কোথায় রাখবে"
+  rows={[
+    {
+      option: 'ভেতরে রাখা (embed)',
+      benefits: 'এক lookup-এ পুরোটা; মালিকের সাথে একসাথে লেখা হয়, তাই একটা document-এর বদল সবসময় পুরো বা কিছুই না।',
+      costs: 'সীমাহীন অংশে document বিশাল; ভাগের জিনিস copy হলে বদল অনেক জায়গায়; অংশটাকে আলাদাভাবে খোঁজা কঠিন।',
+      chooseWhen: 'One-to-many, অংশ শুধু এই মালিকের, অল্প আর সীমিত, সবসময় একসাথে পড়া: order-এর item, customer-এর 2-3টা ঠিকানা।',
+    },
+    {
+      option: 'আলাদা রেখে id (reference / foreign key)',
+      benefits: 'প্রতিটা তথ্য এক জায়গায়; বদল একবারে; অংশ আলাদাভাবে পাতায় পাতায় পড়া যায়।',
+      costs: 'পড়তে JOIN বা বাড়তি query; document database-এ জোড়া app-এ চলে আসে।',
+      chooseWhen: 'Many-to-one, সীমাহীন one-to-many, ঘনঘন বদলানো ভাগের জিনিস: seller, product, review।',
+    },
+    {
+      option: 'Junction table বা জোড়ার collection',
+      benefits: 'দুই দিকের প্রশ্নই index দিয়ে দ্রুত; জোড়ার নিজের তথ্য (কবে যোগ) রাখা যায়; একই জোড়া দুবার আটকায়।',
+      costs: 'আরেকটা table আর দুটো index; পড়তে দুই দিকে JOIN।',
+      chooseWhen: 'Many-to-many: wishlist, category, tag, role।',
+    },
+    {
+      option: 'Schema-on-write',
+      benefits: 'ভুল আকারের data ঢুকতেই পারে না; schema নিজেই দলিল।',
+      costs: 'আকার বদলাতে migration; বড় table-এ সব row নতুন করে লেখা দীর্ঘ কাজ।',
+      chooseWhen: 'সব record একই আকারের: order, payment, user।',
+    },
+    {
+      option: 'Schema-on-read',
+      benefits: 'Migration ছাড়াই নতুন আকার; নানা আকারের data স্বাভাবিকভাবে ধরে।',
+      costs: 'যাচাই code-এর দায়িত্ব; পুরোনো আকার সামলানোর code জমতে থাকে; ভুল data চুপচাপ জমে।',
+      chooseWhen: 'Data সত্যিই নানা আকারের, বা বাইরের system আকার ঠিক করে: webhook body, product attributes।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **E-commerce:** order-এর ভেতরে item (প্রায়ই কেনার সময়ের নাম আর দাম সহ), product আর seller আলাদা, review আলাদা, wishlist আর category junction-এ।
+- **Social app:** follow সম্পর্ক many-to-many (একজন অনেককে follow করে, অনেকে একজনকে): ঠিক একটা junction table, `(follower_id, followee_id)`, দুই দিকে index।
+- **Admin panel আর permission:** user ↔ role, role ↔ permission: দুটো junction।
+- **MongoDB-র প্রকল্প:** প্রায় সব বড় MongoDB app-এ ছোট অংশ embed আর বাকি সব reference, এই lesson-এর নিয়মে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, প্রথম দিন থেকেই, কারণ data model পরে বদলানো দামি। প্রথম table বা collection লেখার আগে প্রতিটা সম্পর্কের পাশে লিখে রাখো: one-to-many, many-to-one, নাকি many-to-many, আর অংশগুলো কি সীমাহীন বাড়তে পারে।
+
+## সাধারণ ভুল
+
+1. **সীমাহীন জিনিস document-এর ভেতরে:** review, comment, log। শুরুতে চলে, জনপ্রিয় হলেই ভাঙে।
+2. **ছোট তালিকার জিনিস free text-এ:** জেলা, দেশ, category। বানানের বিশৃঙ্খলা, ভাঙা হিসাব।
+3. **Junction table-এ composite primary key না দেওয়া:** একই product wishlist-এ দুবার।
+4. **PostgreSQL-এ foreign key-র column-এ index না দেওয়া:** "এই product-এর review" প্রতিবার পুরো table পড়ে।
+5. **Many-to-many-এ শুধু এক দিকে array:** উল্টো দিকের প্রশ্ন এলে সব document ঘাঁটা।
+6. **"Schema নেই" ভেবে পুরোনো আকার না সামলানো:** নতুন code পুরোনো document পড়ে `undefined` পায়, page ভাঙে।
+7. **Mongoose-এর schema-কে database-এর পাহারা ভাবা:** অন্য script সরাসরি লিখলে যাচাই হয় না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'সম্পর্ক তিন রকম: one-to-many (একটা মালিক, অনেক অংশ), many-to-one (অনেকে একটা ভাগের জিনিস দেখায়), many-to-many (দুই দিকেই অনেক)।',
+    'Document-এ ভেতরে রাখো শুধু যখন অংশগুলো এই মালিকের, অল্প আর সীমিত, আর সবসময় একসাথে পড়া হয়; সীমাহীন কিছু কখনো ভেতরে না।',
+    'Many-to-one-এ নাম না, id: এক বানান, দ্ব্যর্থতা নেই, এক জায়গায় বদল, অনুবাদ আর ভালো খোঁজ; ছোট তালিকা app-এ রেখে জোড়া যায়।',
+    'Many-to-many-এ junction table, composite primary key আর উল্টো দিকে index; document-এও বড় আকারে সেই একই আকার।',
+    'Feature বাড়লে data গাছ থেকে জাল হয়: আজকের না, এক বছর পরের data দেখে database বাছো; PostgreSQL-এ foreign key-তে index নিজে দাও।',
+    'Schema সবসময় আছে: database লেখার সময় যাচাই করলে schema-on-write, code পড়ার সময় বুঝলে schema-on-read; সব record একই আকারের হলে প্রথমটা, সত্যিই নানা আকারের হলে দ্বিতীয়টা।',
+  ]}
+/>
+
+## এরপর কী
+
+আজ id দিয়ে copy সরানোর লাভ দেখলে। কিন্তু একটা প্রশ্ন ইচ্ছে করে এড়িয়ে গেছি: order-এর item-এ product-এর **নাম আর দাম** কি id দিয়ে আনবে, নাকি copy রাখবে? Product-এর দাম কাল বদলালে গত মাসের order-এর invoice-এ নতুন দাম দেখানো তো ভুল।
+
+তাহলে copy সবসময় খারাপ না। কখন copy সরানো (normalization) ঠিক, কখন ইচ্ছে করে copy রাখা (denormalization) ঠিক, আর copy রাখলে সেগুলো মিলিয়ে রাখার উপায় কী: পরের lesson-এ।
+
+পরের lesson: <LessonLink id="m05-l03-normalization-denormalization" />।

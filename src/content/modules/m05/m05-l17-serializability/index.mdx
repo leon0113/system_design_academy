@@ -1,0 +1,475 @@
+import { SerializableTimelineLab, WorkloadLab } from './diagrams';
+import { serialloopCode, serialloopInput, serialloopOutput, serialloopPython, twoplCode, twoplInput, twoplOutput, twoplPython, ssiCode, ssiInput, ssiOutput, ssiPython } from './code';
+
+## আজকের সমস্যা
+
+গত পাঁচটা lesson-এ race-এর একটা লম্বা তালিকা দেখেছ: dirty read, dirty write, read skew, lost update, write skew, phantom। প্রতিটার আলাদা ওষুধ: কোথাও atomic update, কোথাও `FOR UPDATE`, কোথাও constraint, কোথাও lock-এর table।
+
+সমস্যা হলো এই ওষুধগুলো তোমাকে **মনে রাখতে** হয়:
+
+- তোমার e-commerce app-এ এখন 40টা endpoint আর 5 জন developer। কোন endpoint-এর কোন query-তে `FOR UPDATE` লাগবে, সেটা কে খেয়াল রাখবে?
+- নতুন developer delivery slot-এর জন্য একটা admin endpoint বানাল, আর slot row-এর atomic counter-এর নিয়ম জানত না। Race ফিরে এল।
+- Race testing-এ প্রায় ধরা পড়ে না, কারণ timing-এর ওপর নির্ভর করে।
+
+গত lesson শেষ হয়েছিল একটা উত্তর দিয়ে: **serializable isolation**। Database নিশ্চয়তা দেয় যে কোনো race হবে না, তুমি কিছু মনে না রাখলেও। তাহলে সবাই এটা default-এ চালায় না কেন? উত্তর লুকিয়ে আছে database এটা **কীভাবে** করে তার ভেতরে। আজ তিনটা পদ্ধতি, আর প্রতিটার দাম।
+
+## এক লাইনে উত্তর
+
+Serializable মানে একসাথে চললেও ফল এমন যেন transaction-গুলো একটার পর একটা চলেছে। তিন পদ্ধতি: (1) সত্যিই একটা thread-এ একটার পর একটা চালাও (দ্রুত, কিন্তু এক core আর ছোট transaction-এ সীমিত); (2) two-phase locking: পড়া আর লেখা দুটোতেই lock, commit পর্যন্ত ধরে রাখো (নিরাপদ, কিন্তু সবাই সবার জন্য অপেক্ষা করে); (3) serializable snapshot isolation: কাউকে আটকিয়ো না, commit-এর সময় দেখো কেউ পুরোনো তথ্যের ওপর লিখেছে কিনা, লিখলে abort (দ্রুত, যদি ভিড় কম)।
+
+## সহজ উদাহরণ
+
+একটা ব্যাংকের তিনটা শাখা, তিন নিয়মে একই সমস্যা সামলায়: একটা account-এ একসাথে কয়েকজনের কাজ।
+
+- **শাখা 1 (serial):** একটাই counter, একজন teller। লাইনে একজন একজন করে। কেউ কারো কাজে নাক গলায় না, কিন্তু একজন ধীর customer পুরো লাইন আটকে দেয়। তাই নিয়ম: form আগে থেকে পুরো ভরে আসতে হবে, counter-এ দাঁড়িয়ে ভাবা যাবে না।
+- **শাখা 2 (2PL):** অনেক teller। কেউ একটা account-এর খাতা দেখছে মানে অন্য কেউ সেটায় লিখতে পারবে না, আর কেউ লিখছে মানে কেউ দেখতেও পারবে না, যতক্ষণ না প্রথমজনের পুরো কাজ শেষ।
+- **শাখা 3 (SSI):** অনেক teller, সবাই খাতার নিজের ছবি নিয়ে স্বাধীনভাবে কাজ করে। কাজ জমা দেওয়ার সময় একজন যাচাইকারী দেখে: তুমি যে তথ্য দেখে সিদ্ধান্ত নিয়েছিলে, এর মধ্যে কেউ কি সেটা বদলে জমা দিয়েছে? দিলে তোমার কাজ বাতিল, আবার করো।
+
+উদাহরণ কোথায় মেলে না: ব্যাংকে "দেখা" মানে একটা খাতা। Database-এ "দেখা" হতে পারে একটা খোঁজার শর্ত ("এই slot-এর সব order"), যার মধ্যে ভবিষ্যতের row-ও পড়ে। সেটা পাহারা দেওয়াই আসল কঠিন কাজ।
+
+## ধাপে ধাপে
+
+### 1. Serializable মানে ঠিক কী
+
+<Term name="Serializable Isolation">সবচেয়ে কড়া isolation level: transaction-গুলো একসাথে চললেও database নিশ্চয়তা দেয় যে ফল এমন হবে যেন সেগুলো কোনো এক ক্রমে একটার পর একটা চলেছে।</Term>
+
+এর শক্তিটা একটা বাক্যে: **প্রতিটা transaction একা চললে ঠিক থাকলে, একসাথে চললেও ঠিক থাকবে।** তোমাকে আর ভাবতে হয় না অন্য কোন request একসাথে চলতে পারে। Lost update, write skew, phantom: সবই অসম্ভব।
+
+দুটো খুঁটিনাটি:
+
+- "কোনো এক ক্রম": database ঠিক করে কোন ক্রম। A আগে commit করলেও ফল B-তারপর-A-এর মতো হতে পারে। বাস্তব সময়ের ক্রম মানার আরও কড়া নিশ্চয়তা আছে, সেটা <LessonLink id="m10-l06-linearizability" />-এ।
+- নিশ্চয়তাটা শুধু database-এর ভেতরে। Transaction-এর মাঝে তুমি email পাঠালে বা payment API ডাকলে, abort হলেও সেটা ফেরত আসে না।
+
+### 2. পদ্ধতি 1: সত্যিই একটার পর একটা
+
+সবচেয়ে সরাসরি উপায়: concurrency-ই বাদ দাও। একটা thread, একটা loop, একবারে একটা transaction, শুরু থেকে শেষ। Race অসম্ভব, কারণ দুটো transaction কখনো একসাথে চলে না।
+
+<Term name="Serial Execution">Database একটাই thread-এ একবারে একটা transaction পুরোটা চালায়, তারপর পরেরটা; কোনো lock বা সংঘাত খোঁজা লাগে না, কারণ কিছুই একসাথে চলে না।</Term>
+
+বহু বছর database-এর লোকেরা এটাকে অবাস্তব ভাবত। প্রায় 2007 সালের দিকে মত বদলায়, দুটো কারণে:
+
+- **RAM সস্তা হলো।** অনেক app-এর সক্রিয় data পুরোটাই memory-তে রাখা যায়। Disk থেকে পড়ার অপেক্ষা না থাকলে একটা transaction microsecond-এ শেষ।
+- **OLTP transaction ছোট।** একটা checkout কয়েকটা row পড়ে আর লেখে। লম্বা analytics query সাধারণত শুধু পড়ে, তাই সেটা loop-এর বাইরে একটা snapshot-এ চালানো যায়।
+
+এই পদ্ধতিতে চলে VoltDB, আর তুমি প্রতিদিন যেটা ব্যবহার করবে: **Redis**। Redis command চালায় একটা thread-এ, একটার পর একটা। তাই `INCR` কখনো race-এ পড়ে না।
+
+Lock-এর খরচ নেই বলে একটা thread অনেক সময় lock-ওয়ালা বহু-thread system-এর চেয়েও দ্রুত। কিন্তু সীমা স্পষ্ট: **throughput একটা CPU core-এর সমান।**
+
+### 3. Interactive transaction কেন চলবে না, আর stored procedure
+
+তোমার Node.js code-এ transaction এভাবে চলে:
+
+1. App পাঠায় `SELECT count(*) …`, network-এ যায়, database উত্তর দেয়, network-এ ফেরে।
+2. App ফল দেখে সিদ্ধান্ত নেয়।
+3. App পাঠায় `INSERT …`, আবার network।
+4. App পাঠায় `COMMIT`, আবার network।
+
+<Term name="Interactive Transaction">যে transaction-এ app একটা একটা করে query পাঠায়, প্রতিটার উত্তর দেখে পরেরটা ঠিক করে; প্রতিটা ধাপে app আর database-এর মাঝে একটা network round trip।</Term>
+
+প্রতিটা round trip ধরো 0.5 ms, আর database-এর আসল কাজ 0.05 ms। Serial loop-এ thread-টা পুরো সময় বসে থাকে app-এর পরের query-র অপেক্ষায়। 90% সময় নষ্ট, আর এর মধ্যে অন্য কেউ চলতে পারে না।
+
+তাই serial database interactive transaction দেয় না। পুরো transaction-এর logic আগেই database-কে দিয়ে দিতে হয়, একটা function হিসেবে:
+
+<Term name="Stored Procedure">Database-এর ভেতরে রাখা একটা function যা পুরো transaction-এর logic চালায়; app শুধু নাম আর parameter পাঠায়, মাঝে কোনো round trip হয় না।</Term>
+
+Redis-এ এটাই **Lua script** (`EVAL`) বা Redis Functions: পুরো script একবারে চলে, মাঝে অন্য কোনো command ঢোকে না।
+
+```lua
+-- KEYS[1] = slot counter key, ARGV[1] = capacity
+local booked = tonumber(redis.call('GET', KEYS[1]) or '0')
+if booked >= tonumber(ARGV[1]) then return 0 end
+redis.call('INCR', KEYS[1])
+return 1
+```
+
+```ts
+// ioredis: the whole check-then-increment runs as one unit inside Redis
+const ok = await redis.eval(script, 1, 'slot:fri-18:booked', 3);
+if (ok === 0) throw new Error('slot full');
+```
+
+Redis-এর `MULTI`/`EXEC` আলাদা: সেটা command-গুলো জমিয়ে একবারে চালায়, কিন্তু মাঝে কোনো মান **পড়ে সিদ্ধান্ত** নেওয়া যায় না। পড়ে সিদ্ধান্ত নিতে হলে `WATCH` (optimistic, বদলালে `EXEC` বাতিল) বা Lua।
+
+### 4. Stored procedure-এর ভালো আর খারাপ
+
+Stored procedure-এর বদনাম পুরোনো:
+
+- প্রতিটা database-এর নিজের ভাষা (PostgreSQL-এর PL/pgSQL, SQL Server-এর T-SQL, Oracle-এর PL/SQL), library কম, দেখতে পুরোনো।
+- Database-এর ভেতরের code debug, test, version control আর deploy করা কঠিন, monitoring-এ যুক্ত করাও।
+- Database অনেক app server-এর মধ্যে ভাগ করা। একটা খারাপ procedure (বেশি CPU বা memory) সবাইকে ভোগায়।
+
+নতুন system-গুলো এর কিছুটা সারিয়েছে: সাধারণ ভাষা ব্যবহার করে (VoltDB-তে Java, Redis-এ Lua)। আর serial loop-এ একটা শর্ত কঠোর: **একটা ধীর procedure পুরো database থামিয়ে দেয়।** Redis-এ 2 সেকেন্ডের একটা Lua script মানে সেই 2 সেকেন্ড আর কোনো client-এর কোনো command চলবে না।
+
+আরেকটা খুঁটিনাটি: কিছু serial database replica-তে লেখা copy না করে একই procedure আবার চালায়। তখন procedure-কে **deterministic** হতে হয়: একই input-এ একই ফল। ভেতরে `Date.now()` বা random চলবে না, database-এর দেওয়া বিশেষ উপায়ে নিতে হয়।
+
+### 5. এক core-এর বাইরে: partition করে serial
+
+এক core-এর সীমা ভাঙার উপায়: data ভাগ করো (partition, <LessonLink id="m05-l24-partitioning-sharding" />-এ বিস্তারিত), আর প্রতিটা ভাগের নিজস্ব serial loop, নিজস্ব core-এ।
+
+- প্রতিটা transaction যদি **একটা** ভাগের ভেতরেই থাকে, throughput core-এর সংখ্যার সাথে প্রায় সমানুপাতে বাড়ে। 8 core, 8 গুণ।
+- যে transaction **কয়েকটা** ভাগ ছোঁয়, সেটাকে সব ভাগে একসাথে তালে তাল মিলিয়ে চালাতে হয়। সেই সময় ঐ ভাগগুলোর loop থেমে থাকে। এগুলো অনেক গুণ ধীর, আর machine বাড়ালেও তাদের গতি বাড়ে না।
+
+তোমার e-commerce-এ: প্রতি user-এর cart আর order এক ভাগে রাখলে checkout এক ভাগের। কিন্তু stock product-এর ভাগে, user-এর ভাগে না। তাহলে প্রতিটা checkout দুটো ভাগ ছোঁয়। Data-র গঠন ঠিক করে দেয় serial পদ্ধতি বড় হতে পারবে কিনা। Key-value data ঝামেলা ছাড়াই ভাগ হয়; অনেক secondary index থাকলে প্রায় সব কাজ বহু-ভাগের হয়ে যায়।
+
+**সারাংশ: serial কখন খাটে**
+
+- প্রতিটা transaction ছোট আর দ্রুত, কারণ একটা ধীর transaction সবাইকে থামায়।
+- সক্রিয় data memory-তে আঁটে।
+- লেখার গতি এক core সামলাতে পারে, নয়তো data এমনভাবে ভাগ করা যায় যাতে প্রায় সব transaction এক ভাগের।
+- বহু-ভাগের transaction সম্ভব, কিন্তু খুব সীমিত পরিমাণে।
+
+### 6. পদ্ধতি 2: two-phase locking (2PL)
+
+প্রায় 30 বছর serializable-এর একমাত্র চালু পদ্ধতি ছিল এটা।
+
+<Term name="Two-Phase Locking (2PL)">Serializable অর্জনের lock-ভিত্তিক পদ্ধতি: পড়তে shared lock আর লিখতে exclusive lock নিতে হয়, আর সব lock transaction শেষ হওয়া পর্যন্ত ধরে রাখতে হয়; ফলে পাঠক লেখককে আর লেখক পাঠককে আটকায়।</Term>
+
+নাম শুনে <LessonLink id="m10-l14-two-phase-commit" />-এর সাথে গুলিয়ো না: 2PL হলো এক database-এর ভেতরের isolation, 2PC হলো কয়েকটা machine-এ একসাথে commit। সম্পূর্ণ আলাদা জিনিস।
+
+Dirty write আটকাতে <LessonLink id="m05-l13-read-committed" />-এ দেখেছিলে লেখক লেখককে আটকায়। 2PL নিয়মটা অনেক কড়া করে:
+
+- A একটা row **পড়েছে**, B সেটা **লিখতে** চায়: B অপেক্ষা করবে A শেষ হওয়া পর্যন্ত। (A-এর পেছনে row বদলানো চলবে না।)
+- A একটা row **লিখেছে**, B সেটা **পড়তে** চায়: B অপেক্ষা করবে। (পুরোনো version পড়ে চলে যাওয়া, যেটা snapshot isolation করে, 2PL-এ চলবে না।)
+
+Snapshot isolation-এর মূলমন্ত্র ছিল "পাঠক লেখককে আটকায় না, লেখক পাঠককে না"। 2PL ঠিক উল্টো। দাম অপেক্ষা, লাভ পুরো serializability।
+
+### 7. 2PL ভেতরে: shared, exclusive আর দুই ধাপ
+
+প্রতিটা row-এর একটা lock, দুই রকম mode-এ:
+
+<Term name="Shared Lock">পড়ার lock: একই row-এ একসাথে অনেকে shared lock রাখতে পারে, কিন্তু কেউ shared রাখলে অন্য কেউ exclusive পায় না।</Term> আর exclusive lock (লেখার জন্য, একবারে একজন, আর তখন কারো shared-ও না)।
+
+1. পড়তে চাইলে আগে shared lock। কেউ exclusive ধরে থাকলে অপেক্ষা।
+2. লিখতে চাইলে আগে exclusive lock। কেউ যেকোনো lock ধরে থাকলে অপেক্ষা।
+3. আগে পড়ে তারপর লিখলে shared থেকে exclusive-এ upgrade; নিয়ম একই।
+4. পাওয়া lock **transaction শেষ (commit বা abort) পর্যন্ত** ধরে রাখতে হয়।
+
+নামের "দুই ধাপ": প্রথম ধাপে (transaction চলাকালীন) শুধু lock নেওয়া, দ্বিতীয় ধাপে (শেষে) সব একসাথে ছাড়া। মাঝপথে কিছু ছেড়ে আবার নেওয়া চলবে না।
+
+এত lock থাকলে **deadlock** প্রায়ই হয়। গত lesson-এর slot-এর ঘটনা: A আর B দুজনেই গুনেছে (দুজনের shared lock), এখন দুজনেই insert করতে চায় (exclusive দরকার)। A অপেক্ষা করে B-এর shared ছাড়ার জন্য, B অপেক্ষা করে A-এর। Database deadlock ধরে একজনকে abort করে, আর app-কে retry করতে হয়। Read committed-এও deadlock হয়, কিন্তু 2PL-এ অনেক বেশি।
+
+**কোথায় চলে:** MySQL InnoDB আর SQL Server-এর serializable level। MySQL-এ serializable মানে, autocommit বন্ধ থাকলে, প্রতিটা সাধারণ `SELECT` নিজে থেকে `SELECT … FOR SHARE` হয়ে যায়।
+
+### 8. 2PL-এর দাম: অপেক্ষা আর অস্থির latency
+
+2PL কেন 1970-এর দশক থেকে সবাই ব্যবহার করে না? Performance।
+
+- **Lock নেওয়া-ছাড়ার খরচ** আছে, কিন্তু আসল খরচ **concurrency কমে যাওয়া**। যে দুটো transaction-এর মধ্যে race-এর সামান্য সম্ভাবনাও আছে, একজনকে অন্যজনের শেষ পর্যন্ত বসে থাকতে হয়।
+- Transaction-এর সময়ের কোনো সীমা নেই। একই row-এ কয়েকজন এলে লাইন হয়, শেষজন সবার জন্য অপেক্ষা করে।
+- **একটা লম্বা transaction সবাইকে থামায়।** একটা 3 সেকেন্ডের report সব order পড়ছে মানে পুরো সময় orders-এর ওপর shared lock। সেই 3 সেকেন্ড কোনো checkout লিখতে পারবে না।
+- তাই 2PL-এ latency অস্থির, p99 খুব খারাপ হতে পারে (<LessonLink id="m01-l05-latency-throughput-percentiles" />)। আর deadlock-এ abort হওয়া transaction পুরো কাজ আবার করে।
+
+অপেক্ষায় থাকা প্রতিটা transaction একটা database connection ধরে রাখে। Connection ফুরোলে যে request-এর lock-ই লাগে না, সেও দাঁড়িয়ে যায়। (Connection-এর হিসাব পরের lesson-এ।)
+
+### 9. Phantom-এর জন্য: predicate lock আর index-range lock
+
+Row-এর lock দিয়ে phantom আটকানো যায় না, গত lesson-এ দেখেছ: যে row নেই তাকে lock করা যায় না। Serializable database-কে phantom আটকাতেই হবে। ধারণাগতভাবে এর সমাধান:
+
+<Term name="Predicate Lock">একটা খোঁজার শর্তের ওপর lock (যেমন "slot = fri-18-এর সব order"), যা সেই শর্তে মেলে এমন সব row-কে ঢাকে, এখনো না থাকা ভবিষ্যতের row সহ।</Term>
+
+- A যদি `WHERE slot = 'fri-18'` দিয়ে পড়ে, A সেই শর্তে shared predicate lock নেয়।
+- B কোনো row insert, update বা delete করতে চাইলে দেখতে হয় পুরোনো বা নতুন মান কোনো predicate lock-এর শর্তে মেলে কিনা। মিললে অপেক্ষা।
+
+মূল কথা: predicate lock **ভবিষ্যতের row-কেও** ঢাকে। তাই 2PL আর predicate lock একসাথে মানে সব রকম write skew আর phantom বন্ধ।
+
+সমস্যা: অনেক সক্রিয় predicate lock থাকলে প্রতিটা লেখায় সবগুলোর সাথে শর্ত মেলানো ধীর। তাই আসল database একটা কাছাকাছি সরল রূপ ব্যবহার করে:
+
+<Term name="Index-Range Lock">Predicate lock-এর সরল কাছাকাছি রূপ: খোঁজার শর্তটাকে একটা index-এর এক অংশ বা range হিসেবে lock করা, যা মূল শর্তের চেয়ে বেশি জিনিস ঢাকতে পারে; একে next-key lock-ও বলে।</Term>
+
+যুক্তি: শর্তটা **বড়** করলে নিরাপদ, কারণ মূল শর্তে মেলা যেকোনো লেখা বড় শর্তেও মিলবে। "Room 101, 20-22 Dec"-এর বদলে "room 101, যেকোনো তারিখ" (room_id index-এর একটা entry lock), বা "যেকোনো room, 20-22 Dec" (তারিখের index-এর একটা range lock)। যে লেখা ঐ শর্তে মেলে, তাকে ঐ index-এর ঐ অংশই বদলাতে হবে, আর সেখানে গিয়ে lock-এ ধাক্কা খাবে।
+
+গত lesson-এর MySQL gap lock আসলে এটাই। আর উপযুক্ত index না থাকলে database পুরো table-এ shared lock নেয়: নিরাপদ, কিন্তু তখন ঐ table-এ আর কেউ লিখতে পারে না।
+
+### 10. পদ্ধতি 3: serializable snapshot isolation (SSI)
+
+এতক্ষণের ছবি হতাশার: serializable পদ্ধতিগুলো হয় ধীর (2PL), নয়তো বড় হয় না (serial)। দুর্বল level দ্রুত, কিন্তু race-এ ভরা। দুটো কি একসাথে পাওয়া অসম্ভব?
+
+2008 সালে বর্ণিত একটা পদ্ধতি বলে, হয়তো না:
+
+<Term name="Serializable Snapshot Isolation (SSI)">Snapshot isolation-এর ওপর বসানো একটা পদ্ধতি যা পুরো serializability দেয়: transaction-গুলো কাউকে আটকায় না, database শুধু নজর রাখে কে কী পড়ল আর লিখল, আর commit-এর সময় পুরোনো তথ্যের ওপর ভিত্তি করে লেখা transaction-কে abort করে।</Term>
+
+PostgreSQL-এর `SERIALIZABLE` level এটাই, version 9.1 থেকে। FoundationDB একই ধরনের পদ্ধতি একাধিক machine-এ চালায়।
+
+এখানে <LessonLink id="m05-l15-lost-updates-locking" />-এর দুটো শব্দ বড় আকারে ফেরে:
+
+- **Pessimistic concurrency control:** কিছু ভুল হতে পারলেই থামো আর অপেক্ষা করো। 2PL এটাই। Serial হলো চরম pessimistic: যেন প্রতিটা transaction পুরো database-এর exclusive lock নিয়েছে, আর সেটা পোষানো হয় transaction খুব ছোট রেখে।
+- **Optimistic concurrency control:** আটকিয়ো না, এগোতে দাও, আশা করো সব ঠিক থাকবে। Commit-এর সময় যাচাই করো; গোলমাল হলে abort আর retry। SSI এটাই।
+
+Optimistic-এর পুরোনো দুর্বলতা জানো: ভিড়ে প্রচুর abort, আর system যদি এমনিতেই সর্বোচ্চ গতির কাছে থাকে, retry-এর বাড়তি কাজ সবকিছু আরও খারাপ করে। কিন্তু হাতে বাড়তি ক্ষমতা আর ভিড় কম থাকলে optimistic সাধারণত pessimistic-এর চেয়ে দ্রুত। আর commutative atomic operation (যেমন counter-এ যোগ, যেখানে ক্রম গুরুত্বপূর্ণ না) সংঘাত আরও কমায়।
+
+SSI-এর বিশেষত্ব: সব পড়া হয় snapshot থেকে (<LessonLink id="m05-l14-snapshot-isolation" />-এর MVCC)। তার ওপর শুধু একটা যাচাই যোগ হয়।
+
+### 11. SSI ভেতরে: পুরোনো ভিত্তির ওপর সিদ্ধান্ত ধরা
+
+Write skew-এর ছক মনে করো: transaction পড়ে, ফল দেখে সিদ্ধান্ত নেয়, লেখে। সিদ্ধান্তটা একটা **ভিত্তির** ওপর ("slot-এ এখন 2টা order")। Commit-এর সময় সেই ভিত্তি আর সত্য না-ও থাকতে পারে।
+
+Database জানে না app পড়ার ফল দিয়ে কী করল। তাই নিরাপদ ধারণা: **পড়ার ফল বদলালে, সেই transaction-এর লেখা ভুল হতে পারে।** SSI দুই রকম ঘটনা ধরে:
+
+**(ক) Snapshot-এ যে লেখা উপেক্ষা করা হয়েছিল।** B যখন slot পড়ল, A-এর insert তখনো commit হয়নি, তাই MVCC-র নিয়মে B সেটা দেখেনি। Database টুকে রাখে: "B, A-এর অসমাপ্ত লেখা উপেক্ষা করে পড়েছে"। B commit করতে গেলে যাচাই: A কি এর মধ্যে commit করেছে? করলে B-এর ভিত্তি মিথ্যা, B abort।
+
+তাহলে পড়ার সময়েই abort নয় কেন? কারণ তখন database জানে না B পরে কিছু লিখবে কিনা। B শুধু পড়লে (read-only) কোনো write skew সম্ভব না, abort-এর দরকার নেই। আবার A হয়তো শেষে abort হবে, তখন B-এর পড়া আসলে ঠিকই ছিল। অপেক্ষা করে অকারণ abort এড়ানো যায়, আর লম্বা read-only query-র snapshot-সুবিধা টিকে থাকে।
+
+**(খ) পড়ার পরে আসা লেখা।** A আর B দুজনেই `slot = 'fri-18'` পড়েছে। Database index-এর ঐ entry-তে লিখে রাখে "A আর B এটা পড়েছে" (index না থাকলে table-এর স্তরে)। এটা lock-এর মতো, কিন্তু কাউকে আটকায় না: একটা **tripwire**। A যখন ঐ slot-এ insert করে, tripwire জানিয়ে দেয় "B-এর পড়া এখন পুরোনো হতে পারে"। A আগে commit করে, ঠিক আছে (B-এর লেখা তখনো commit হয়নি)। B commit করতে গেলে দেখা যায় সংঘাতের লেখা commit হয়ে গেছে, তাই B abort।
+
+PostgreSQL-এ এই tripwire-গুলো `pg_locks`-এ `SIReadLock` নামে দেখা যায়, আর abort-এর error:
+
+```text
+ERROR:  could not serialize access due to read/write dependencies among transactions
+SQLSTATE: 40001
+```
+
+কে কী পড়েছিল, সেই তথ্য বেশিক্ষণ রাখতে হয় না: transaction আর তার সাথে একসাথে চলা সবাই শেষ হলে মুছে ফেলা যায়।
+
+<SerializableTimelineLab />
+
+### 12. SSI-এর performance: granularity, read-only, ছোট transaction
+
+**Granularity:** database কতটা খুঁটিয়ে মনে রাখবে কে কী পড়ল? প্রতিটা row ধরে রাখলে abort শুধু যেখানে সত্যি দরকার, কিন্তু হিসাবের খরচ বেশি। পুরো table ধরে রাখলে হিসাব সস্তা, কিন্তু অন্য slot-এ booking করা নিরীহ transaction-ও abort হয়। PostgreSQL তত্ত্ব দিয়ে আরও কিছু অকারণ abort কমায়: কিছু ক্ষেত্রে পুরোনো তথ্য পড়লেও ফল serializable প্রমাণ করা যায়, তখন commit করতে দেয়।
+
+একটা ব্যবহারিক ফল: PostgreSQL-এ sequential scan পুরো table-এর স্তরে tripwire বসায়। তাই serializable-এ ভালো index থাকা শুধু গতির জন্য না, অকারণ abort কমানোর জন্যও।
+
+**2PL-এর তুলনায় বড় সুবিধা:** কেউ কারো lock-এর জন্য বসে থাকে না। পাঠক লেখককে আটকায় না, লেখক পাঠককে না। Latency অনেক স্থির। Read-only query কোনো lock ছাড়াই snapshot-এ চলে, যা বেশি-পড়া app-এর জন্য খুব আকর্ষণীয়।
+
+**Serial-এর তুলনায়:** এক core-এ আটকে নেই। FoundationDB সংঘাত খোঁজার কাজ কয়েকটা machine-এ ভাগ করে খুব বেশি গতি পায়, data কয়েকটা ভাগে থাকলেও।
+
+**শর্ত:** abort-এর হার সবকিছু ঠিক করে। যে transaction অনেকক্ষণ ধরে পড়ে আর লেখে, তার সংঘাতে পড়ার সম্ভাবনা বেশি। তাই read-write transaction ছোট রাখতে হয় (লম্বা read-only চলতে পারে)। তবু SSI ধীর transaction-এর প্রতি 2PL বা serial-এর চেয়ে কম সংবেদনশীল।
+
+PostgreSQL-এর docs থেকে কয়েকটা ব্যবহারিক পরামর্শ:
+
+- যে transaction শুধু পড়ে, তাকে `READ ONLY` ঘোষণা করো।
+- লম্বা report-এর জন্য `SERIALIZABLE READ ONLY DEFERRABLE`: শুরুতে একটু অপেক্ষা করে এমন snapshot নেয় যাতে কখনো abort না হয়।
+- Connection-কে "idle in transaction" অবস্থায় ফেলে রেখো না; খোলা transaction tripwire ধরে রাখে।
+- সব transaction-কে retry-এর জন্য তৈরি রাখো।
+
+### 13. App-এর দিক: retry ছাড়া serializable অর্ধেক
+
+তিন পদ্ধতির দুটোতে (2PL-এ deadlock, SSI-তে সংঘাত) database transaction abort করে। তোমার code-কে পুরো transaction আবার চালাতে হবে:
+
+```ts
+import type { Pool, PoolClient } from 'pg';
+
+// Retry the whole transaction on serialization failure (40001) or deadlock (40P01).
+export async function serializable<T>(pool: Pool, work: (c: PoolClient) => Promise<T>, tries = 5): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      const code = (err as { code?: string }).code;
+      if ((code === '40001' || code === '40P01') && attempt < tries) {
+        await new Promise((r) => setTimeout(r, 2 ** attempt * 5 + Math.random() * 10)); // backoff with jitter
+        continue;
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+}
+```
+
+Retry-এর পুরোনো সাবধানতা (<LessonLink id="m05-l12-transactions-acid" section="13. Abort হলে কী করবে: retry, কিন্তু সাবধানে" />) এখানেও: `work`-এর ভেতরে email বা payment API ডাকা যাবে না, কারণ retry-তে সেটা দুবার যাবে। Backoff আর jitter কেন, সেটা <LessonLink id="m12-l02-retry-backoff-jitter" />-এ।
+
+### 14. কোন database কোন পদ্ধতি
+
+| Database | `SERIALIZABLE` বললে আসলে | মন্তব্য |
+|---|---|---|
+| PostgreSQL | SSI | Default read committed; serializable বেছে নিতে হয়। |
+| MySQL InnoDB | 2PL (next-key lock) | Default repeatable read (snapshot, write skew আটকায় না)। |
+| SQL Server | 2PL (key-range lock) | আলাদা `SNAPSHOT` level-ও আছে, সেটা serializable না। |
+| Oracle | Snapshot isolation | নামে serializable, write skew আটকায় না। |
+| CockroachDB | নিজস্ব serializable | Default-ই serializable; retry error-ও 40001। |
+| Redis | Serial execution | Lua script আর Functions পুরোটা একবারে চলে। |
+| SQLite | কার্যত serial লেখা | একবারে একজনই লিখতে পারে। |
+
+<WorkloadLab />
+
+## নিজে চালিয়ে দেখো
+
+1. Timeline lab-এ "Slot-এর write skew"-এ তিনটা পদ্ধতি একে একে চালাও। কোনটায় কেউ কারো জন্য অপেক্ষা করল না? কোনটায় deadlock?
+2. "লম্বা report আর checkout"-এ 2PL আর SSI তুলনা করো। Checkout কত দেরিতে commit হলো?
+3. Workload lab-এ hot 0% করো। 2PL আর SSI-এর সময় কি সমান? Serial কেন পিছিয়ে?
+4. Stored procedure চালু করো। Serial-এর সময় কতটা কমল? এখন কে দ্রুততম?
+5. Hot 10% থেকে 60% করো। SSI-এর abort আর নষ্ট কাজ কত বাড়ল? 2PL-এর?
+6. Report চালু করো। কোন পদ্ধতির সময় হঠাৎ লাফাল, আর কেন?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Serial loop-এ round trip কত দামি।** ধরো (একটা **অনুমান**) একটা checkout-এ 4টা query, প্রতিটা round trip 0.5 ms, database-এর আসল কাজ মোট 0.05 ms।
+
+<Calc
+  title="এক core-এ interactive বনাম stored procedure"
+  steps={[
+    { label: 'Interactive: একটা transaction', expression: '4 × 0.5 + 0.05', result: '2.05 ms' },
+    { label: 'Interactive: প্রতি সেকেন্ডে', expression: '1,000 ÷ 2.05', result: '≈ 488 tx/s' },
+    { label: 'Stored procedure: একটা transaction', expression: 'শুধু কাজ', result: '0.05 ms' },
+    { label: 'Stored procedure: প্রতি সেকেন্ডে', expression: '1,000 ÷ 0.05', result: '20,000 tx/s' },
+  ]}
+/>
+
+একই core, একই কাজ, 41 গুণ পার্থক্য। Serial database-এ interactive transaction নিষেধ কেন, সংখ্যাতেই উত্তর।
+
+**হিসাব 2: Partition করলে, আর বহু-ভাগের transaction এলে।** 8 core, প্রতিটায় 20,000 tx/s। ধরো (**অনুমান**) বহু-ভাগের transaction পুরো system-এ সর্বোচ্চ 1,000/s চলতে পারে।
+
+<Calc
+  title="10% transaction দুটো ভাগ ছুঁলে"
+  steps={[
+    { label: 'সব এক ভাগের হলে', expression: '8 × 20,000', result: '1,60,000 tx/s' },
+    { label: 'মোট T-এর 10% বহু-ভাগের, সীমা 1,000/s', expression: '0.10 × T ≤ 1,000', result: 'T ≤ 10,000 tx/s' },
+    { label: 'পতন', expression: '1,60,000 ÷ 10,000', result: '16 গুণ কম' },
+  ]}
+/>
+
+মাত্র 10% transaction পুরো system-কে এক core-এর অর্ধেকে নামিয়ে আনল। তাই partition-এর নকশা এমন হতে হবে যাতে প্রায় সব transaction এক ভাগে থাকে।
+
+**হিসাব 3: 2PL-এ একটা লম্বা report।** প্রতি সেকেন্ডে 200টা checkout, আর একটা 3 সেকেন্ডের report orders-এ shared lock ধরে আছে। App-এর connection pool-এ 20টা connection।
+
+<Calc
+  title="Report চলাকালীন checkout"
+  steps={[
+    { label: 'অপেক্ষায় জমা checkout', expression: '200 × 3', result: '600টা' },
+    { label: 'গড় অপেক্ষা (সমানভাবে আসলে)', expression: '3 ÷ 2', result: '1.5 s' },
+    { label: 'Pool ফুরোতে সময়', expression: '20 ÷ 200', result: '0.1 s' },
+  ]}
+/>
+
+0.1 সেকেন্ডেই সব connection lock-এর অপেক্ষায় আটকা, বাকি 2.9 সেকেন্ড product page-এর সাধারণ read-ও connection পায় না। একটা report পুরো site থামিয়ে দিল। SSI-তে এই report কাউকে আটকাত না।
+
+**হিসাব 4: Hot slot-এ SSI বনাম 2PL।** 10 জন একসাথে একই slot-এ, প্রতি round-এ একজন commit করে।
+
+<Calc
+  title="একই 10টা transaction, মোট চেষ্টা"
+  steps={[
+    { label: '2PL: সবাই লাইনে, প্রত্যেকে একবার', expression: '10', result: '10 চেষ্টা, 0 abort' },
+    { label: 'SSI: 10 + 9 + … + 1', expression: '10 × 11 ÷ 2', result: '55 চেষ্টা, 45 abort' },
+    { label: 'Lab-এর 100 transaction, 10% hot, 10 connection', expression: '2PL বনাম SSI', result: '50 ms বনাম 75 ms' },
+  ]}
+/>
+
+শেষজনের অপেক্ষা দুটোতে প্রায় সমান, কিন্তু SSI 5.5 গুণ কাজ করে। ভিড়ের hot spot-এ গত lesson-এর slot row-এর atomic counter, বা 2PL-এর লাইন, SSI-এর চেয়ে ভালো।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Serial loop: await-এর ফাঁকে race, এক টানে চালালে নেই"
+  code={serialloopCode}
+  input={serialloopInput}
+  output={serialloopOutput}
+  python={serialloopPython}
+>
+
+- **Input:** slot-এ সীমা 3, আছে 2টা; 5 জন customer একসাথে।
+- **Interactive:** প্রত্যেকে গুনে তারপর `await` (network-এর মতো), তারপর লেখে। পাঁচজনই await-এর আগে গুনেছে (2), তাই পাঁচজনই book করল: slot-এ 7টা।
+- **Serial loop:** প্রতিটা transaction একটা sync function, loop একটা শেষ করে পরেরটা ধরে। c1 booked, বাকি চারজন "slot full"। Slot-এ 3টা।
+- এটা Node.js-এর নিজের event loop-এর শিক্ষাও: একটা sync block-এর মাঝে অন্য কিছু ঢোকে না, কিন্তু প্রতিটা `await` একটা দরজা (<LessonLink id="m09-l05-node-event-loop" />)।
+
+কোথায় লাগে: Redis-এ Lua script দিয়ে "পড়ো, যাচাই করো, লেখো" এক টানে; in-memory counter বা rate limiter একটা process-এর ভেতরে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. 2PL: shared থেকে exclusive-এ deadlock, আর report-এর পেছনে লাইন"
+  code={twoplCode}
+  input={twoplInput}
+  output={twoplOutput}
+  python={twoplPython}
+>
+
+- **Input:** একটা ছোট lock manager: প্রতিটা নামের ওপর কে কোন mode-এ lock ধরে আছে, আর কে কার জন্য অপেক্ষা করছে (wait-for graph)।
+- **ধাপ 1-2:** A আর B দুজনেই `S(slot:fri-18)` পায়, কারণ shared-এ shared চলে।
+- **ধাপ 3-4:** A-এর `X` লাগবে, B-এর shared আছে, তাই অপেক্ষা। B-এর `X` লাগবে, A-এর shared আছে। Graph-এ চক্র: deadlock, B abort।
+- **Report:** 3,000 ms shared lock। 0, 500, …, 2,000 ms-এ আসা checkout-এর অপেক্ষা 3,000 থেকে 1,000 ms, গড় 2,000।
+
+কোথায় লাগে: MySQL বা SQL Server-এ serializable চালালে ঠিক এই আচরণ; deadlock log পড়ার সময় এই ছবিটা মাথায় রাখো।
+
+</CodeSample>
+
+<CodeSample
+  title="3. SSI: কে কী পড়ল মনে রাখা, আর granularity-র দাম"
+  code={ssiCode}
+  input={ssiInput}
+  output={ssiOutput}
+  python={ssiPython}
+>
+
+- **Input:** চারটা transaction একসাথে শুরু: T1 আর T2 একই slot (fri-18) book করে, T3 অন্য slot (sat-10), R একটা read-only report।
+- **Per slot:** T1 commit; T2 abort, কারণ যে slot পড়েছিল T1 সেখানে লিখে commit করেছে; T3 commit (কেউ sat-10 ছোঁয়নি); R commit (read-only কখনো abort হয় না)।
+- **Per table:** একই, শুধু T3-ও abort: সবকিছু "orders table" হিসেবে মনে রাখায় T1-এর লেখা T3-এর পড়ার সাথে মিলে গেছে। অকারণ abort।
+
+কোথায় লাগে: PostgreSQL-এ serializable-এ অপ্রত্যাশিত 40001 বেশি দেখলে প্রথমে দেখো query index ব্যবহার করছে কিনা; sequential scan মানে table-স্তরের tripwire।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Serializable-এর তিন পদ্ধতি"
+  rows={[
+    {
+      option: 'Serial execution (Redis, VoltDB)',
+      benefits: 'Lock বা সংঘাত খোঁজার খরচ নেই; ছোট transaction-এ খুব দ্রুত; বোঝা আর ভাবা সবচেয়ে সরল।',
+      costs: 'এক core-এর গতি; একটা ধীর transaction সব থামায়; stored procedure লাগে; data memory-তে আঁটতে হয়; বহু-ভাগের transaction খুব ধীর।',
+      chooseWhen: 'ছোট, দ্রুত, memory-তে থাকা কাজ: counter, rate limiter, leaderboard, Redis-এ Lua।',
+    },
+    {
+      option: 'Two-phase locking (MySQL, SQL Server serializable)',
+      benefits: 'Abort কম (শুধু deadlock); ভিড়েও কাজ নষ্ট হয় না; বহু দশকের পরীক্ষিত।',
+      costs: 'পাঠক-লেখক দুজনই অপেক্ষা করে; লম্বা transaction সবাইকে থামায়; p99 অস্থির; deadlock বেশি।',
+      chooseWhen: 'লেখা বেশি, transaction ছোট আর অনুমানযোগ্য, লম্বা read পাশে কম।',
+    },
+    {
+      option: 'SSI (PostgreSQL serializable)',
+      benefits: 'কেউ কাউকে আটকায় না; read-only query lock ছাড়া; latency স্থির; বহু machine-এও চলে।',
+      costs: 'ভিড়ে প্রচুর abort আর নষ্ট কাজ; retry বাধ্যতামূলক; read-write transaction ছোট রাখতে হয়; tracking-এর খরচ।',
+      chooseWhen: 'পড়া বেশি, সংঘাত কম, অনেক জটিল নিয়ম যা আলাদা আলাদা lock দিয়ে মনে রাখা কঠিন।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Redis:** তুমি প্রতিদিন serial execution ব্যবহার করবে। Rate limiter-এর "গুনো আর বাড়াও" (<LessonLink id="m09-l04-distributed-rate-limiter" />), stock reservation, leaderboard: Lua script-এ এক টানে।
+- **PostgreSQL serializable:** payment, ledger, booking-এর মতো জায়গা যেখানে অনেক নিয়ম, আর একটা ভুল দামি। শুধু ঐ transaction-গুলো serializable, বাকি app read committed-এ, এমন মিশ্রণও চলে, তবে মনে রেখো serializable-এর নিশ্চয়তা পুরো খাটে যখন সংশ্লিষ্ট সব transaction serializable।
+- **MySQL:** serializable খুব কম ব্যবহার হয়, কারণ 2PL-এর অপেক্ষা; বরং repeatable read আর দরকারি জায়গায় `FOR UPDATE`।
+- **Distributed SQL (CockroachDB, FoundationDB-ভিত্তিক system):** default-ই serializable, তাই client library-তে retry loop থাকা স্বাভাবিক।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** পুরো app serializable করার দরকার নেই। কিন্তু টাকা বা সীমিত জিনিস (seat, slot, points) নিয়ে যে কয়েকটা transaction, সেগুলোয় PostgreSQL-এর serializable আর একটা retry helper খুব সস্তা বীমা। আর Redis-এ যেকোনো "পড়ে সিদ্ধান্ত নিয়ে লেখো" Lua script-এ রাখো।
+
+## সাধারণ ভুল
+
+1. **Serializable চালু করে retry না লেখা।** প্রথম ভিড়েই user 500 error দেখে।
+2. **Retry-এর ভেতরে বাইরের কাজ।** Email বা payment API transaction-এর ভেতরে থাকলে retry-তে দুবার।
+3. **Redis-এ লম্বা Lua script।** Script চলাকালীন পুরো Redis থামা; কয়েক ms-এর বেশি লাগলে নকশা বদলাও।
+4. **2PL-এ transaction-এর ভেতরে user বা network-এর অপেক্ষা।** Lock ধরে বসে থাকা মানে অন্যরাও বসে থাকে।
+5. **SSI-তে লম্বা read-write transaction।** যত লম্বা, তত সংঘাত; batch job-কে ছোট ছোট transaction-এ ভাঙো।
+6. **"Serializable" নাম দেখেই ভরসা।** Oracle-এ এটা snapshot isolation; আর 2PL (isolation) আর 2PC (distributed commit) গুলিয়ে ফেলা।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Serializable: একসাথে চললেও ফল এমন যেন একটার পর একটা চলেছে। একা ঠিক থাকলে একসাথেও ঠিক; সব race বন্ধ।',
+    'Serial execution: এক thread, এক loop। Memory-তে data আর stored procedure (Redis-এ Lua) লাগে; throughput এক core; partition করলে বাড়ে, কিন্তু বহু-ভাগের transaction খুব ধীর।',
+    '2PL: পড়তে shared, লিখতে exclusive, commit পর্যন্ত ধরে রাখা। পাঠক-লেখক একে অপরকে আটকায়; deadlock আর অস্থির p99। Phantom-এর জন্য predicate lock, বাস্তবে index-range (next-key) lock।',
+    'SSI: snapshot থেকে পড়ে, কাউকে আটকায় না; commit-এ দেখে পড়ার ভিত্তি বদলেছে কিনা (stale MVCC read আর পরের লেখার tripwire), বদলালে abort। ভিড় কম হলে দ্রুত, ভিড়ে অনেক নষ্ট কাজ।',
+    '2PL আর serial pessimistic, SSI optimistic। যেটাই হোক, app-এ 40001 আর 40P01-এ পুরো transaction retry লাগবে।',
+  ]}
+/>
+
+## এরপর কী
+
+হিসাব 3-এ একটা জিনিস চোখে পড়েছে: অপেক্ষায় থাকা প্রতিটা transaction একটা database connection ধরে রাখে, আর 20টা connection 0.1 সেকেন্ডে শেষ। Connection আসলে কী, একটা বানাতে কত খরচ, PostgreSQL কতগুলো সামলাতে পারে, আর তোমার 10টা Node.js server মিলে কয়টা খুলবে? ভুল হিসাবে transaction নিয়ে এত কাজ সব বৃথা, কারণ request database পর্যন্ত পৌঁছাতেই পারে না।
+
+পরের lesson: <LessonLink id="m05-l18-connection-pooling" />।

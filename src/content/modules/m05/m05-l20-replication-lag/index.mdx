@@ -1,0 +1,355 @@
+import { ReplicationLagLab } from './diagrams';
+import { rywCode, rywInput, rywOutput, rywPython, stickyCode, stickyInput, stickyOutput, stickyPython, prefixCode, prefixInput, prefixOutput, prefixPython } from './code';
+
+## আজকের সমস্যা
+
+গত lesson-এ তোমার e-commerce-এ চারটা async read replica বসেছে। Sale-এর ভিড় সামলানো গেল, leader হাঁপ ছেড়ে বাঁচল। তারপর support-এ অভিযোগ আসা শুরু:
+
+- "আমি review দিলাম, 'saved' দেখাল, কিন্তু product page-এ আমার review নেই। আবার দিলাম, এখন দুটো!"
+- "Order history-তে একবার নতুন order দেখলাম, refresh দিতেই উধাও, আরেকবার refresh দিলে আবার আছে।"
+- "Product-এর প্রশ্নোত্তরে seller-এর উত্তর দেখা যাচ্ছে, কিন্তু কী প্রশ্নের উত্তর সেটাই নেই।"
+
+Database-এ কোনো bug নেই। প্রতিটা replica ঠিক কাজ করছে। সমস্যা হলো replica-রা leader থেকে **একটু পিছিয়ে**, আর app সেটা ভুলে গিয়ে যেকোনো replica থেকে পড়ছে। আজ এই পিছিয়ে থাকার তিন রকম ফল, আর প্রতিটার প্রতিকার।
+
+## এক লাইনে উত্তর
+
+Async replica leader থেকে পিছিয়ে থাকে (replication lag); থামলে একসময় মিলে যায় (eventual consistency), কিন্তু কতক্ষণে, তার কোনো সীমা নেই। এতে তিনটা সমস্যা: নিজের লেখা নিজে না দেখা (প্রতিকার: read-your-writes, যেমন নিজের data leader থেকে বা LSN মিলিয়ে পড়া), reload-এ সময় পিছিয়ে যাওয়া (monotonic reads: user-কে এক replica-য় বাঁধা), আর ঘটনার ক্রম উল্টে দেখা (consistent prefix: সম্পর্কিত লেখা এক partition-এ)।
+
+## সহজ উদাহরণ
+
+তুমি একটা চিঠি post office-এ দিলে। Post office-এর তিনটা শাখা, প্রতিটায় একটা নোটিশ বোর্ড, প্রধান শাখার বোর্ড থেকে অন্যগুলোয় হাতে কপি করা হয়, একটু দেরিতে।
+
+- তুমি প্রধান শাখায় নোটিশ দিয়ে পাশের শাখায় গিয়ে দেখলে, তোমার নোটিশ নেই। (নিজের লেখা নেই।)
+- সকালে এক শাখায় নতুন নোটিশ দেখলে, বিকেলে আরেক শাখায় গিয়ে দেখলে নেই। (সময় পিছিয়ে গেল।)
+- এক শাখার বোর্ডে "হ্যাঁ, পাওয়া যাবে" দেখা যাচ্ছে, কিন্তু প্রশ্নটা অন্য বোর্ড থেকে এখনো কপি হয়নি। (ক্রম উল্টো।)
+
+উদাহরণ কোথায় মেলে না: শাখাগুলো আলাদা জায়গায়, তুমি জানো কোন শাখায় দাঁড়িয়ে আছ। App-এ load balancer প্রতিটা request কোন replica-য় পাঠাচ্ছে, user জানে না; তার কাছে সব একটাই website।
+
+## ধাপে ধাপে
+
+### 1. Read ভাগ করা মানে async replication
+
+বেশিরভাগ web app-এ read অনেক বেশি, write কম। তাই আকর্ষণীয় নকশা: অনেকগুলো follower, read তাদের মধ্যে ভাগ। Read-এর ক্ষমতা বাড়াতে শুধু follower যোগ করো।
+
+কিন্তু এটা কার্যত শুধু **async** replication-এ চলে। সব follower sync হলে যেকোনো একটা নষ্ট হলেই লেখা থামে, আর follower যত বেশি, কোনো একটা নষ্ট থাকার সম্ভাবনাও তত বেশি (<LessonLink id="m05-l19-leader-follower-replication" section="3. Sync বনাম async" />)।
+
+আর async মানেই: একই মুহূর্তে leader আর একটা follower-এ একই query দুই রকম ফল দিতে পারে।
+
+### 2. Replication lag আর eventual consistency
+
+<Term name="Replication Lag">একটা লেখা leader-এ হওয়া আর follower-এ দেখা দেওয়ার মাঝের দেরি।</Term>
+
+স্বাভাবিক অবস্থায় lag এক সেকেন্ডের ভগ্নাংশ, চোখেই পড়ে না। কিন্তু system পূর্ণ চাপে থাকলে, network সমস্যায়, বা follower নষ্ট থেকে ফিরলে lag কয়েক সেকেন্ড, এমনকি মিনিটে যায়। তখন এটা আর তত্ত্ব না, সত্যিকারের bug।
+
+<Term name="Eventual Consistency">লেখা থামিয়ে অপেক্ষা করলে একসময় সব copy একই অবস্থায় পৌঁছাবে, এই নিশ্চয়তা; কিন্তু কতক্ষণে পৌঁছাবে বা মাঝে কী দেখা যাবে, তা বলে না।</Term>
+
+"Eventually" শব্দটা ইচ্ছা করেই অস্পষ্ট: replica কতদূর পিছিয়ে থাকতে পারে, তার কোনো সীমা নেই। আর এটা শুধু NoSQL-এর ব্যাপার না; async replica-ওয়ালা PostgreSQL বা MySQL-ও ঠিক একই রকম আচরণ করে। (Consistency-র নানা স্তরের পুরো আলোচনা <LessonLink id="m10-l05-strong-eventual-consistency" />-এ।)
+
+এই অস্পষ্টতার তিনটা নির্দিষ্ট রূপ দেখি, আর প্রতিটার জন্য একটা নির্দিষ্ট, ছোট নিশ্চয়তা যা eventual-এর চেয়ে শক্ত কিন্তু পুরো strong consistency-র চেয়ে সস্তা।
+
+### 3. সমস্যা 1: নিজের লেখা নিজে দেখা যায় না
+
+User review লেখে। লেখাটা যায় leader-এ। তারপর app তাকে product page-এ পাঠায়, যেটা পড়া হয় একটা follower থেকে। Follower তখনো review পায়নি। User-এর মনে হয় তার review হারিয়ে গেছে, সে আবার দেয়, এখন duplicate।
+
+এই সমস্যা আটকানোর নিশ্চয়তার নাম:
+
+<Term name="Read-Your-Writes Consistency">একজন user নিজে যা লিখেছে, পরে পড়লে সবসময় সেটা দেখবে; অন্যদের লেখা দেরিতে দেখা গেলেও চলে। একে read-after-write consistency-ও বলে।</Term>
+
+লক্ষ করো এটা শুধু **নিজের** লেখার প্রতিশ্রুতি। অন্য user-দের review এক সেকেন্ড পরে দেখা গেলে কেউ টের পায় না।
+
+### 4. Read-your-writes কীভাবে
+
+**উপায় 1: যা user বদলাতে পারে, তা leader থেকে।** কোন data কার, app প্রায়ই query না করেই জানে। User-এর নিজের profile, নিজের cart, নিজের order history শুধু সে-ই বদলায়। নিয়ম: নিজের profile leader থেকে, অন্যদের profile replica থেকে।
+
+**উপায় 2: শেষ লেখার পর একটা সময়-জানালা।** যদি প্রায় সবকিছুই user বদলাতে পারে, উপায় 1-এ প্রায় সব read leader-এ যায়, replica-র লাভ শেষ। তখন: user-এর শেষ লেখার সময় মনে রাখো, তার পরের এক মিনিট তার সব read leader থেকে। সাথে replica-দের lag মাপো, যে replica এক মিনিটের বেশি পিছিয়ে তাকে read থেকে বাদ দাও।
+
+**উপায় 3: Client মনে রাখে তার শেষ লেখার অবস্থান।** লেখার পর leader জানায় সেটা log-এর কোন অবস্থানে (LSN, <LessonLink id="m05-l19-leader-follower-replication" section="4. নতুন follower যোগ করা" />)। পরের read-এ client সেই অবস্থান পাঠায়। যে replica সেখানে পৌঁছেছে সে উত্তর দেয়; না পৌঁছালে অন্য replica, একটু অপেক্ষা, বা leader।
+
+PostgreSQL-এ দুটো function দিয়ে:
+
+```ts
+// After the write, on the leader: remember where the log is
+const { rows } = await primary.query('SELECT pg_current_wal_lsn()::text AS lsn');
+req.session.lastWriteLsn = rows[0].lsn;
+
+// Before a read on a replica: has it replayed that far?
+const check = await replica.query(
+  "SELECT pg_last_wal_replay_lsn() >= $1::pg_lsn AS ready",
+  [req.session.lastWriteLsn ?? '0/0'],
+);
+const db = check.rows[0].ready ? replica : primary;
+```
+
+অবস্থানের বদলে সময়ও (timestamp) রাখা যায়, তবে তখন machine-গুলোর ঘড়ি মিলে থাকা জরুরি হয়ে যায়, যা নিজেই একটা সমস্যা (<LessonLink id="m10-l03-unreliable-clocks" />)। Log-এর অবস্থান ঘড়ির ওপর নির্ভর করে না, তাই বেশি ভরসার।
+
+**MongoDB-তে** এটা driver-এর ভেতরেই আছে: causal consistency-চালু session-এ, `majority` read আর write concern দিয়ে, session-এর ভেতরে নিজের লেখা পরের read-এ দেখা যাবে, secondary থেকে পড়লেও।
+
+```ts
+const session = client.startSession({ causalConsistency: true });
+const reviews = db.collection('reviews');
+await reviews.insertOne({ productId: 7, stars: 5 }, { session, writeConcern: { w: 'majority' } });
+const mine = await reviews.find({ productId: 7 }, { session, readPreference: 'secondary', readConcern: { level: 'majority' } }).toArray();
+```
+
+### 5. আরও দুটো জটিলতা: data center আর একাধিক device
+
+- **Replica কয়েকটা data center-এ:** "leader থেকে পড়ো" মানে request-টা leader যে data center-এ, সেখানে পাঠাতে হবে। দূরে হলে সেই read ধীর।
+- **একই user, কয়েকটা device:** user laptop-এ review দিয়ে phone-এ খুলল। Laptop-এর browser-এ মনে রাখা LSN phone জানে না। তাই শেষ লেখার অবস্থান বা সময় রাখতে হবে **কেন্দ্রীয়ভাবে**, যেমন user-এর server-side session-এ বা Redis-এ। আর বাসার wifi আর mobile data দুই আলাদা data center-এ যেতে পারে; leader থেকে পড়ার নিয়ম থাকলে আগে একই user-এর সব device-কে একই data center-এ পাঠাতে হতে পারে।
+
+### 6. সমস্যা 2: reload-এ সময় পিছিয়ে যাওয়া
+
+User order history খুলল। প্রথম request গেল কম-lag replica-তে: নতুন order আছে। Refresh দিল, এবার request গেল বেশি-lag replica-তে: নতুন order নেই। User-এর চোখে data **পিছনের দিকে** গেল।
+
+প্রথমবার না দেখালে এত খারাপ হতো না; user জানতই না। একবার দেখিয়ে তারপর উধাও করাটাই বিভ্রান্তিকর।
+
+<Term name="Monotonic Reads">একজন user পরপর কয়েকবার পড়লে কখনো আগে দেখা নতুন data-র পরে আবার পুরোনো data দেখবে না; পুরোনো দেখতে পারে, কিন্তু সময় পিছিয়ে যাবে না।</Term>
+
+এটা strong consistency-র চেয়ে দুর্বল, eventual-এর চেয়ে শক্ত।
+
+**কীভাবে:** প্রতিটা user সবসময় **একই replica** থেকে পড়বে (ভিন্ন user ভিন্ন replica থেকে পড়তে পারে)। Replica এলোমেলোভাবে না বেছে user id-র hash দিয়ে: `replicas[hash(userId) % replicas.length]`। <LessonLink id="m04-l05-sticky-sessions" />-এর মতো ধারণা, শুধু database-এর স্তরে।
+
+দুটো সাবধানতা:
+
+- সেই replica নষ্ট হলে user-কে অন্য replica-য় সরাতে হবে, আর তখন সে আবার পিছনের data দেখতে পারে। এড়াতে client-এর দেখা সবচেয়ে বড় LSN মনে রেখে নতুন replica-কে সেটা পর্যন্ত পৌঁছানোর শর্ত দাও।
+- `% replicas.length` দিয়ে বাঁধলে replica সংখ্যা বদলালে (3 থেকে 2) প্রায় দুই-তৃতীয়াংশ user নতুন replica পায়। এটা কমানোর কৌশল consistent hashing (<LessonLink id="m10-l11-consistent-hashing" />)।
+
+লক্ষ করো: এক replica-য় বাঁধা monotonic reads দেয়, কিন্তু read-your-writes দেয় না। বাঁধা replica-টাই পিছিয়ে থাকলে user নিজের review দেখবে না, শুধু দেখার পর হারাবে না। দুটো আলাদা নিশ্চয়তা, দরকার হলে দুটোই আলাদাভাবে।
+
+### 7. সমস্যা 3: উত্তর আগে, প্রশ্ন পরে
+
+তোমার product-এর প্রশ্নোত্তর বড় হয়ে গেছে, তাই data কয়েকটা partition-এ ভাগ করা (partitioning আসছে <LessonLink id="m05-l24-partitioning-sharding" />-এ)। Customer প্রশ্ন করল "এই charger কি 65W?", সেটা গেল partition 1-এ। Seller উত্তর দিল "হ্যাঁ, 65W", সেটা গেল partition 2-এ।
+
+একজন পাঠক page খুলল। Partition 2-এর replica দ্রুত, partition 1-এর replica পিছিয়ে। পাঠক দেখে: "হ্যাঁ, 65W।" কিসের হ্যাঁ? প্রশ্নটা তখনো আসেনি।
+
+উত্তরটা প্রশ্নের **কারণে** লেখা; দুটোর মধ্যে একটা কার্যকারণ সম্পর্ক আছে। Replication lag সেই ক্রম উল্টে দিল।
+
+<Term name="Consistent Prefix Reads">কয়েকটা লেখা একটা নির্দিষ্ট ক্রমে হলে, যে-ই পড়ুক, সেগুলো সেই ক্রমেই দেখা দেবে; পরেরটা দেখা গেলে আগেরটাও দেখা যাবে।</Term>
+
+একটা database সব লেখা একই ক্রমে বসালে এটা আপনা থেকেই থাকে: যেকোনো মুহূর্তে replica-য় থাকে log-এর একটা শুরুর অংশ (prefix)। সমস্যা হয় partition-এ ভাগ করা database-এ, যেখানে প্রতিটা partition স্বাধীনভাবে চলে, সব লেখার একক কোনো ক্রম নেই। তখন পাঠক এক partition-এর নতুন অবস্থা আর আরেকটার পুরোনো অবস্থা একসাথে দেখে।
+
+**কীভাবে:** কার্যকারণে যুক্ত লেখাগুলো **একই partition-এ** রাখো। প্রশ্নোত্তরে partition বেছে নাও message id দিয়ে না, প্রশ্নের (thread-এর) id দিয়ে; তাহলে প্রশ্ন আর তার সব উত্তর এক partition-এ, এক ক্রমে। সব app-এ এটা দক্ষভাবে করা যায় না; তখন এমন পদ্ধতি লাগে যা কোন লেখা কোনটার ওপর নির্ভর করে তা ধরে রাখে (<LessonLink id="m10-l08-causality" />)।
+
+<ReplicationLagLab />
+
+<LessonVideo title="Video: Replication lag, নিজের review হারানো থেকে উল্টো ক্রম" />
+
+### 8. Lag মাপো, সীমা ঠিক করো
+
+যা মাপো না, তা সামলাতে পারো না। প্রতিটা database lag দেখায়:
+
+- **PostgreSQL:** leader-এ `pg_stat_replication` view-এ প্রতিটা standby-র `replay_lag` (সময়) আর LSN-এর পার্থক্য; standby-তে `now() - pg_last_xact_replay_timestamp()` দিয়ে মোটামুটি হিসাব।
+- **MySQL:** replica-তে `SHOW REPLICA STATUS`-এর `Seconds_Behind_Source`।
+- **MongoDB:** `rs.printSecondaryReplicationInfo()`, বা replica set status-এ প্রতিটা member-এর optime।
+
+তারপর নিয়ম:
+
+- একটা সীমা ঠিক করো (ধরো 5 সেকেন্ড)। কোনো replica তার বেশি পিছিয়ে গেলে read pool থেকে বাদ, ধরলে আবার যোগ।
+- Lag-এর alert, যাতে ভিড়ে lag বাড়তে থাকলে জানো (হিসাব 3)।
+- নিজেকে প্রশ্ন করো: **lag যদি কয়েক মিনিট বা কয়েক ঘণ্টা হয়, app কেমন আচরণ করবে?** উত্তর "কিছু হবে না" হলে চমৎকার। নইলে উপরের কোনো নিশ্চয়তা লাগবে।
+
+### 9. কেন এসব app-এ সামলানো কঠিন
+
+উপরের প্রতিটা সমাধান app-এর code-এ: কোন read কোথায় যাবে, LSN কোথায় রাখবে, কোন user কোন replica। একটা জায়গায় ভুলে গেলেই bug, আর ভুলটা testing-এ ধরা পড়ে না, কারণ test-এ lag প্রায় শূন্য।
+
+সবচেয়ে বড় ভুল: **async-কে sync ভেবে code লেখা।** "লেখার পরেই পড়লে পাবো", এই ধারণা নিয়ে লেখা code-এ পরে অদ্ভুত bug আসে।
+
+ভালো হতো যদি database নিজেই "ঠিক কাজটা" করত, যেমন transaction single-node-এ app-কে সরল রাখে। অনেক distributed database এক সময় বলেছিল "scale করতে হলে eventual consistency মেনে নিতেই হবে"। কথাটায় কিছু সত্য আছে, কিন্তু পুরোটা না; M10-এ দেখবে কোন নিশ্চয়তা কোন দামে পাওয়া যায়।
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এর default-এ ("Replica পালাক্রমে") কোন কোন read-এ নিজের review নেই? কোনটায় একবার দেখা review আবার হারাল?
+2. দুই replica-র lag 0 করো। সব ঠিক? এবার শুধু replica 2-এর lag 3,000 ms করো।
+3. "User-কে এক replica-য় বাঁধা" বেছে নাও। সময় কি আর পিছিয়ে যায়? নিজের review কখন প্রথম দেখা গেল?
+4. "নিজের data leader থেকে"। সমস্যা নেই, কিন্তু leader-এ কয়টা read গেল? সব user এমন করলে কী হবে?
+5. "LSN মিলিয়ে পড়া"। কোন read-এ অপেক্ষা করতে হলো, কোনটা leader-এ গেল? Replica 2-এর lag 300 ms করলে leader-এ যাওয়া কমে কি?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: কতজন user নিজের review দেখতে পায় না।** ধরো (**অনুমান**) review লেখার পর প্রথম 2 সেকেন্ডের মধ্যে user product page খোলে, সময়টা সমানভাবে ছড়ানো; replica lag 200 ms; দিনে 10,000 review।
+
+<Calc
+  title="Replica থেকে পড়লে পুরোনো data পাওয়ার ভাগ"
+  steps={[
+    { label: 'যে read lag-এর ভেতরে পড়ে', expression: '200 ms ÷ 2,000 ms', result: '10%' },
+    { label: 'দিনে বিভ্রান্ত user', expression: '10,000 × 0.10', result: '1,000' },
+    { label: 'Lag 1 s হলে', expression: '1,000 ÷ 2,000', result: '50%, দিনে 5,000' },
+  ]}
+/>
+
+Lag মাত্র 200 ms, তবু দিনে হাজারজন ভাবছে তার review হারিয়েছে, আর কেউ কেউ duplicate দিচ্ছে।
+
+**হিসাব 2: সমাধানের দাম, leader-এ কত read ফেরে।** Sale-এ 300 user/s কিছু লেখে, আর প্রত্যেকে পরের 60 সেকেন্ডে গড়ে 10টা read করে। মোট read 7,200/s।
+
+<Calc
+  title="Time window বনাম LSN মিলিয়ে পড়া"
+  steps={[
+    { label: '60 s জানালা: leader-এ read', expression: '300 × 10', result: '3,000/s' },
+    { label: 'মোট read-এর ভাগ', expression: '3,000 ÷ 7,200', result: '≈ 42%' },
+    { label: 'LSN: replica পিছিয়ে এমন read (lag 0.2 s)', expression: '3,000 × (0.2 ÷ 60)', result: '≈ 10/s' },
+  ]}
+/>
+
+সময়-জানালায় replica-র প্রায় অর্ধেক লাভ চলে যায়, leader আবার চাপে। LSN মিলিয়ে পড়লে শুধু সত্যিই পিছিয়ে থাকা read (প্রায় 10/s) leader-এ যায়। দাম: code বেশি, আর LSN কোথাও (session) রাখতে হয়।
+
+**হিসাব 3: ভিড়ে lag কীভাবে বাড়ে।** ধরো (**অনুমান**) একটা replica সর্বোচ্চ 1,000 change/s বসাতে পারে। Sale-এর 10 মিনিট leader-এ 1,200 change/s, তারপর 300/s।
+
+<Calc
+  title="Replica-র জমা কাজ আর lag"
+  steps={[
+    { label: 'প্রতি সেকেন্ডে জমা বাড়ে', expression: '1,200 − 1,000', result: '200 change' },
+    { label: '10 মিনিটে জমা', expression: '200 × 600', result: '1,20,000 change' },
+    { label: 'তখন lag', expression: '1,20,000 ÷ 1,000', result: '120 s' },
+    { label: 'Sale শেষে ধরতে লাগে', expression: '1,20,000 ÷ (1,000 − 300)', result: '≈ 171 s' },
+  ]}
+/>
+
+স্বাভাবিক দিনে lag millisecond, কিন্তু ঠিক sale-এর সময়, যখন সবচেয়ে বেশি মানুষ order দিচ্ছে, lag 2 মিনিট। "Order দিলাম, order history-তে নেই" অভিযোগ ঠিক তখনই। Lag-এর সীমা পার হলে replica বাদ দেওয়ার নিয়ম এজন্যই।
+
+**হিসাব 4: Replica নষ্ট হলে বাঁধা user কতজন সরে।** 3টা replica, user বাঁধা `hash % 3` দিয়ে। একটা replica বাদ দিয়ে `hash % 2` করলে:
+
+<Calc
+  title="hash % 3 থেকে hash % 2"
+  steps={[
+    { label: '0 থেকে 5 পর্যন্ত hash-এ একই replica থাকে', expression: 'h % 3 = h % 2: শুধু h = 0, 1', result: '6-এর মধ্যে 2' },
+    { label: 'যাদের replica বদলায়', expression: '4 ÷ 6', result: '≈ 67% user' },
+    { label: 'শুধু নষ্ট replica-র user সরালে', expression: '1 ÷ 3', result: '≈ 33% user' },
+  ]}
+/>
+
+সব user-এর তালিকা নতুন করে ভাগ করলে দুই-তৃতীয়াংশ user replica বদলায়, আর তাদের অনেকে এক মুহূর্তের জন্য পিছনের data দেখতে পারে। শুধু নষ্ট replica-র user-দের অন্যত্র পাঠানো ভালো, আর আরও ভালো সমাধান consistent hashing।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Read-your-writes: LSN মিলিয়ে replica বা leader"
+  code={rywCode}
+  input={rywInput}
+  output={rywOutput}
+  python={rywPython}
+>
+
+- **Input:** leader-এর log-এ দুটো লেখা; দ্বিতীয়টা (LSN 2) user-এর review, 1,000 ms-এ। Replica 800 ms পিছিয়ে।
+- **সরাসরি replica থেকে (1,200 ms):** শুধু পুরোনো review, user-এর নিজেরটা নেই।
+- **LSN মিলিয়ে, 1,200 ms:** replica এখনো LSN 1-এ, দরকার 2, আর 600 ms বাকি: অপেক্ষার সীমা 100 ms ছাড়ায়, তাই leader।
+- **1,700 ms:** 100 ms অপেক্ষায় replica পৌঁছাবে, তাই অপেক্ষা করে replica। **1,900 ms:** replica আগেই পৌঁছেছে।
+
+কোথায় লাগে: "সফল" দেখানোর পরের page (order confirmation, profile save, review)। LSN রাখো server-side session-এ, যাতে অন্য device থেকেও কাজ করে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Monotonic reads: user-কে hash দিয়ে এক replica-য় বাঁধা"
+  code={stickyCode}
+  input={stickyInput}
+  output={stickyOutput}
+  python={stickyPython}
+>
+
+- **Input:** 3টা replica, তিনজন user; replica-2 অনেক পিছিয়ে (comment 3টা, বাকিদের 5টা)।
+- **Hash দিয়ে বাছাই:** একই user প্রতিবার একই replica পায় (user-17 সবসময় replica-3)।
+- **Round robin reload:** 5, 3, 5, 3: একবার দেখা comment বারবার উধাও।
+- **বাঁধা (user-42 → replica-1):** 5, 5, 5, 5। আর বাঁধা replica-টা পিছিয়ে থাকলেও সংখ্যা শুধু বাড়ত, কমত না।
+
+কোথায় লাগে: feed, comment, order history-র মতো page যেখানে user বারবার refresh করে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Consistent prefix: প্রশ্ন আর উত্তর কোন partition-এ"
+  code={prefixCode}
+  input={prefixInput}
+  output={prefixOutput}
+  python={prefixPython}
+>
+
+- **Input:** প্রশ্ন 0 ms-এ, উত্তর 400 ms-এ। Partition P1-এর replica 1,500 ms পিছিয়ে, P2-এর 100 ms।
+- **Message id দিয়ে ভাগ (প্রশ্ন P1, উত্তর P2):** 600 ms-এ শুধু উত্তর দেখা যায়; 1,600 ms-এ দুটোই, কিন্তু উত্তর আগে।
+- **Thread id দিয়ে ভাগ (দুটোই P1):** 600 ms-এ কিছুই নেই (দেরি, কিন্তু বিভ্রান্তি নেই); 1,950 ms-এ প্রশ্ন, তারপর উত্তর।
+- শিক্ষা: দেরি মেনে নেওয়া যায়, উল্টো ক্রম না।
+
+কোথায় লাগে: chat, comment-এর reply, order আর তার payment-এর event: যেখানে পরের লেখা আগেরটার ওপর নির্ভর করে, সেগুলো এক key-তে রাখো।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Replication lag সামলানোর উপায়"
+  rows={[
+    {
+      option: 'নিজের data leader থেকে',
+      benefits: 'Code সরল; read-your-writes নিশ্চিত।',
+      costs: 'যত data user বদলাতে পারে, তত read leader-এ; leader-এর data center দূরে হলে ধীর।',
+      chooseWhen: 'User-এর নিজের অল্প data: profile, cart, settings।',
+    },
+    {
+      option: 'শেষ লেখার পর সময়-জানালা',
+      benefits: 'App জানে না কোন data কার, তবু চলে।',
+      costs: 'জানালায় সব read leader-এ (হিসাব 2-এ 42%); lag জানালার চেয়ে বেশি হলে আবার সমস্যা।',
+      chooseWhen: 'লেখা কম আর জানালা ছোট; lag-এর সীমা দিয়ে replica বাদ দেওয়ার সাথে।',
+    },
+    {
+      option: 'LSN বা timestamp মিলিয়ে পড়া',
+      benefits: 'শুধু সত্যিই পিছিয়ে থাকা read leader-এ; replica-র লাভ প্রায় পুরো থাকে।',
+      costs: 'LSN রাখা আর পাঠানো, বহু device-এ কেন্দ্রীয় session; code জটিল।',
+      chooseWhen: 'অনেক read, অনেক লেখা, আর read-your-writes জরুরি।',
+    },
+    {
+      option: 'User-কে এক replica-য় বাঁধা',
+      benefits: 'Monotonic reads; সস্তা, শুধু একটা hash।',
+      costs: 'Read-your-writes দেয় না; replica নষ্ট বা সংখ্যা বদলালে user সরে।',
+      chooseWhen: 'বারবার refresh করা page: feed, comment, history।',
+    },
+    {
+      option: 'সম্পর্কিত লেখা এক partition-এ',
+      benefits: 'Consistent prefix; কোনো বাড়তি যাচাই লাগে না।',
+      costs: 'Partition-এর key সেই অনুযায়ী বাছতে হয়; একটা বড় thread hot partition হতে পারে।',
+      chooseWhen: 'প্রশ্নোত্তর, chat, একটা order-এর সব event।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **E-commerce:** checkout-এর পরের "order confirmed" page আর "My orders" leader থেকে বা LSN মিলিয়ে; product list, search, অন্যদের review replica থেকে।
+- **Social আর comment:** feed-এ user-কে এক replica-য় বাঁধা; নিজের post-এর পর কয়েক সেকেন্ড নিজের timeline leader থেকে।
+- **MongoDB:** causal consistency session; `readPreference: 'secondaryPreferred'` দিলে মাথায় রাখো যে পুরোনো data আসতে পারে, আর `maxStalenessSeconds` দিয়ে খুব পিছিয়ে থাকা secondary বাদ দেওয়া যায়।
+- **Cache-ও একই রোগ:** cache-ও এক রকম পিছিয়ে থাকা copy (<LessonLink id="m06-l04-cache-aside" />), আর নিজের লেখা না দেখার সমস্যা সেখানেও আসে।
+- **CQRS আর আলাদা read model:** লেখা এক জায়গায়, পড়া আরেক জায়গায়, মাঝে lag; একই প্রশ্নগুলো সেখানে (<LessonLink id="m11-l07-cqrs" />)।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Replica নেই তো সমস্যাও নেই। Replica যোগ করার দিনই তালিকা বানাও: কোন read লেখার পরপরই হয় (সেগুলো leader বা LSN), কোন page বারবার refresh হয় (এক replica-য় বাঁধা), আর lag-এর সীমা কত।
+
+## সাধারণ ভুল
+
+1. **লেখার পরপরই replica থেকে পড়া।** Test-এ lag শূন্য বলে ধরা পড়ে না, production-এ ভিড়ের সময় পড়ে।
+2. **সব read leader-এ পাঠিয়ে সমস্যা "সমাধান"।** Replica-র লাভ শেষ, leader আবার চাপে।
+3. **Lag না মাপা।** Sale-এ 2 মিনিট lag-এর replica থেকে order history দেখানো।
+4. **Timestamp দিয়ে read-your-writes, ঘড়ি না মিলিয়ে।** App server-এর ঘড়ি আর database-এর ঘড়ি আলাদা হলে নিয়ম চুপচাপ ভাঙে।
+5. **LSN browser-এর memory-তে রাখা।** অন্য device বা অন্য tab জানে না; server-side session-এ রাখো।
+6. **এক replica-য় বাঁধাকে read-your-writes ভাবা।** বাঁধা replica পিছিয়ে থাকলে নিজের লেখা তবুও নেই।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Read ভাগ করা মানে কার্যত async replica; replica পিছিয়ে থাকে (replication lag), একসময় মেলে (eventual consistency), কিন্তু কতক্ষণে তার সীমা নেই।',
+    'Read-your-writes: নিজের লেখা নিজে দেখবে। উপায়: নিজের data leader থেকে, শেষ লেখার পর সময়-জানালা, বা LSN মিলিয়ে replica নয়তো leader। বহু device-এ কেন্দ্রীয় session।',
+    'Monotonic reads: reload-এ সময় পিছিয়ে যাবে না। উপায়: hash(userId) দিয়ে এক replica-য় বাঁধা; replica নষ্ট হলে সাবধান।',
+    'Consistent prefix: ক্রম উল্টাবে না (উত্তর প্রশ্নের আগে না)। উপায়: সম্পর্কিত লেখা এক partition-এ।',
+    'Lag মাপো, সীমা ছাড়ালে replica বাদ দাও; আর ভাবো lag কয়েক মিনিট হলে app কী করবে। Async-কে sync ভেবে code লিখো না।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ সব লেখা যেত একটা leader-এ। কিন্তু তোমার app-এর একটা copy যদি Singapore-এ আর আরেকটা Frankfurt-এ থাকে, ইউরোপের customer-এর প্রতিটা লেখা কি Singapore ঘুরে আসবে? আর leader-এর data center-এর সাথে যোগাযোগ কাটা গেলে কি পুরো ইউরোপে লেখা বন্ধ? সমাধান হিসেবে একাধিক leader, আর তার সাথে আসে নতুন সমস্যা: দুজন একই জিনিস দুই জায়গায় একসাথে বদলালে কার কথা টিকবে?
+
+পরের lesson: <LessonLink id="m05-l21-multi-leader-replication" />।

@@ -1,0 +1,65 @@
+{
+  "lessonId": "m05-l20-replication-lag",
+  "scenes": [
+    {
+      "id": "intro",
+      "file": "intro.mp3",
+      "textHash": "3209e58916fbea9b",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 13.87,
+      "generatedAt": "2026-12-25T17:46:24.184Z"
+    },
+    {
+      "id": "own",
+      "file": "own.mp3",
+      "textHash": "03c572c3809fc4d0",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 12.25,
+      "generatedAt": "2026-12-25T17:46:35.191Z"
+    },
+    {
+      "id": "backward",
+      "file": "backward.mp3",
+      "textHash": "926dedafd45e8d1d",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 12.12,
+      "generatedAt": "2026-12-25T17:46:45.169Z"
+    },
+    {
+      "id": "prefix",
+      "file": "prefix.mp3",
+      "textHash": "a7cb93a36e52e5e5",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 9.56,
+      "generatedAt": "2026-12-25T17:46:53.853Z"
+    },
+    {
+      "id": "fix",
+      "file": "fix.mp3",
+      "textHash": "dc6e44afeefdb70b",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 18.42,
+      "generatedAt": "2026-12-25T17:47:07.199Z"
+    },
+    {
+      "id": "recap",
+      "file": "recap.mp3",
+      "textHash": "dca607721da0fea1",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 12.9,
+      "generatedAt": "2026-12-25T17:47:18.773Z"
+    }
+  ]
+}

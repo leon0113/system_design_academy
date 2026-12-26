@@ -238,7 +238,7 @@ The term itself stays in English in lesson text. Add a row when a lesson introdu
 | Pagination | লম্বা তালিকাকে ছোট ছোট page-এ ভাগ করে দেওয়া, সাথে পরের page আনার উপায়। | `m03-l06-pagination` |
 | Offset Pagination | কতগুলো item বাদ দিয়ে কতগুলো দিতে হবে বলে page চাওয়া, যেমন LIMIT 20 OFFSET 40; page নম্বর থেকে offset হিসাব হয়। | `m03-l06-pagination` |
 | Cursor Pagination | শেষ দেখা item-এর sort key মনে রেখে পরের page চাওয়া ("এর পর থেকে 20টা"); একে keyset pagination-ও বলে। | `m03-l06-pagination` |
-| Index | Database-এর ভেতরে একটা সাজানো তালিকা, যা দিয়ে পুরো table না পড়েই নির্দিষ্ট মান বা ক্রমের row খুঁজে পাওয়া যায়। | `m03-l06-pagination` |
+| Index | Database-এর ভেতরে মূল data থেকে বানানো একটা আলাদা খোঁজার গঠন (প্রায়ই একটা সাজানো তালিকা), যা দিয়ে পুরো table না পড়েই নির্দিষ্ট মান বা ক্রমের row খুঁজে পাওয়া যায়। | `m03-l06-pagination` |
 | Tie-breaker | Sort-এর শেষে যোগ করা একটা unique column, যাতে একই মানের row-গুলোরও একটা স্থির ক্রম থাকে। | `m03-l06-pagination` |
 | API Versioning | একই API-র একাধিক আকার পাশাপাশি চালু রাখা, যাতে প্রতিটা client নিজের জানা আকার পায় আর নিজের সময়ে নতুনটায় যায়। | `m03-l07-api-versioning` |
 | Breaking Change | API-র এমন বদল যার পরে আগে ঠিকমতো চলা কোনো client ভুল ফল পায় বা ভাঙে, তার code না বদলালে। | `m03-l07-api-versioning` |
@@ -280,3 +280,197 @@ The term itself stays in English in lesson text. Add a row when a lesson introdu
 | Split Brain | দুটো node একে অপরকে মৃত ভেবে দুজনই নিজেকে প্রধান ঘোষণা করে, ফলে একই কাজ বা একই ঠিকানা দুজনের কাছে থাকে। | `m04-l04-health-checks-failover` |
 | Hard Affinity | একই server-এ যাওয়ার ওপর ঠিক থাকা নির্ভর করে: অন্য server-এ গেলে কিছু ভাঙে, যেমন session হারায়। | `m04-l05-sticky-sessions` |
 | Soft Affinity | একই server-এ যাওয়া শুধু গতির জন্য পছন্দ; অন্য server-এ গেলেও ঠিক উত্তর আসে, শুধু একটু ধীর। | `m04-l05-sticky-sessions` |
+| Relational Database | যে database data রাখে table-এ (row আর column), table-গুলোর সম্পর্ক রাখে id দিয়ে, আর SQL দিয়ে query করা যায়; যেমন PostgreSQL, MySQL। | `m05-l01-sql-vs-nosql` |
+| Document Database | যে database একটা জিনিসের সব তথ্য একটা JSON-এর মতো document-এ একসাথে রাখে; যেমন MongoDB। | `m05-l01-sql-vs-nosql` |
+| Data Model | Data কী আকারে সাজিয়ে রাখা হয় আর কীভাবে তার মধ্যে সম্পর্ক বোঝানো হয়: table আর row, JSON document, নাকি node আর edge। | `m05-l01-sql-vs-nosql` |
+| Table | Relational database-এ একই ধরনের জিনিসের তালিকা; প্রতিটা row একটা জিনিস, প্রতিটা column একটা তথ্য, আর সব row-এর column একই। | `m05-l01-sql-vs-nosql` |
+| Primary Key | Table-এর যে column (বা column-এর জোড়া) প্রতিটা row-কে আলাদা করে চেনায়; দুটো row-এর একই মান হতে পারে না। | `m05-l01-sql-vs-nosql` |
+| Foreign Key | একটা table-এর column, যার মান আরেকটা table-এর primary key; দুই table-এর row-কে জোড়ে, আর database চাইলে নিশ্চিত করে যে সেই row আসলেই আছে। | `m05-l01-sql-vs-nosql` |
+| SQL | Structured Query Language: relational database-এ data চাওয়া, লেখা আর table বানানোর ভাষা; তুমি বলো কী চাও, database ঠিক করে কীভাবে আনবে। | `m05-l01-sql-vs-nosql` |
+| JOIN | SQL-এর যে কাজ দুই বা বেশি table-এর row মিলিয়ে একটা ফলাফল বানায়, সাধারণত foreign key আর primary key মিলিয়ে। | `m05-l01-sql-vs-nosql` |
+| Collection | Document database-এ একই ধরনের document-এর দল, relational-এর table-এর মতো; তবে সব document-এর field এক হওয়ার বাধ্যবাধকতা নেই। | `m05-l01-sql-vs-nosql` |
+| Object-Relational Mismatch | App-এর code-এ data থাকে nested object হিসেবে, relational database-এ সমতল table আর row হিসেবে; দুইয়ের মাঝে অনুবাদের যে বাড়তি কাজ আর ঝামেলা। | `m05-l01-sql-vs-nosql` |
+| ORM | Object-Relational Mapper: যে library table-এর row-কে code-এর object-এ আর object-কে row-এ অনুবাদ করে, যাতে প্রতিটা query হাতে লিখতে না হয়; যেমন Prisma, TypeORM, Sequelize। | `m05-l01-sql-vs-nosql` |
+| Data Locality | একসাথে যে data পড়া হয়, তা disk বা memory-তে পাশাপাশি রাখা, যাতে কম জায়গা থেকে পড়ে কাজ শেষ হয়। | `m05-l01-sql-vs-nosql` |
+| Query Optimizer | Database-এর যে অংশ একটা query দেখে ঠিক করে কোন table আগে পড়বে, কোন index ব্যবহার করবে আর কীভাবে জোড়া দেবে, যাতে কাজটা সবচেয়ে কম খরচে হয়। | `m05-l01-sql-vs-nosql` |
+| NoSQL | Relational না এমন database-গুলোর ছাতা নাম; document, key-value, wide-column আর graph database সবাই এর ভেতরে, আর তাদের মধ্যে মিলের চেয়ে অমিল বেশি। | `m05-l01-sql-vs-nosql` |
+| Polyglot Persistence | একটা system-এ কাজ অনুযায়ী একাধিক ধরনের database ব্যবহার করা, যাতে প্রতিটা কাজ তার উপযুক্ত database পায়। | `m05-l01-sql-vs-nosql` |
+| JSONB | PostgreSQL-এর column type, যা JSON-কে binary আকারে রাখে, ফলে ভেতরের field দিয়ে দ্রুত query আর index করা যায়। | `m05-l01-sql-vs-nosql` |
+| One-to-Many | একটা জিনিসের অধীনে অনেকগুলো জিনিস, আর প্রতিটার মালিক ঠিক একজন; যেমন একটা order-এর অনেক item। | `m05-l02-data-relationships` |
+| Many-to-One | অনেক জিনিস একই একটা ভাগের জিনিসকে দেখায়; যেমন অনেক customer একই জেলায়, অনেক product একই seller-এর। | `m05-l02-data-relationships` |
+| Many-to-Many | দুই দিকেই অনেক: একটা জিনিস অনেকের সাথে যুক্ত, আর ওপাশের প্রতিটাও অনেকের সাথে; যেমন customer আর তাদের wishlist-এর product। | `m05-l02-data-relationships` |
+| Document Embedding | Document database-এ সম্পর্কিত data আলাদা না রেখে মালিক document-এর ভেতরেই nested object বা array হিসেবে রাখা। | `m05-l02-data-relationships` |
+| Referencing | Document database-এ সম্পর্কিত data আলাদা document-এ রেখে শুধু তার id দিয়ে দেখানো, relational-এর foreign key-র মতো। | `m05-l02-data-relationships` |
+| Junction Table | Many-to-many সম্পর্ক রাখার জন্য মাঝের একটা table, যার প্রতিটা row দুই পাশের দুটো id-র একটা জোড়া; যেমন wishlist(customer_id, product_id)। | `m05-l02-data-relationships` |
+| Schema-on-Write | Data-র আকার (কোন column, কী type) database আগে থেকে জানে আর লেখার সময়ই যাচাই করে; না মিললে লেখা ফিরিয়ে দেয়। | `m05-l02-data-relationships` |
+| Schema-on-Read | Database যেকোনো আকারের document নেয়; data-র আকার কেমন, তা পড়ার সময় code বুঝে নেয়। | `m05-l02-data-relationships` |
+| Normalization | Data এমনভাবে সাজানো যাতে প্রতিটা তথ্য ঠিক এক জায়গায় থাকে, আর বাকিরা id দিয়ে সেখানে দেখায়; ফলে বদল একবারে হয়, আর data নিজের সাথে বিরোধে যায় না। | `m05-l03-normalization-denormalization` |
+| Denormalization | পড়া দ্রুত করার জন্য ইচ্ছে করে তথ্যের copy বা আগে থেকে হিসাব করা ফলাফল রাখা, এই দায়িত্ব মেনে নিয়ে যে মূল তথ্য বদলালে copy-গুলোও মিলিয়ে বদলাতে হবে। | `m05-l03-normalization-denormalization` |
+| Anomaly | Data-তে copy থাকার কারণে একটা সাধারণ লেখা, বদল বা মোছার পর data নিজের সাথে বিরোধে যাওয়া, বা কোনো তথ্য হারিয়ে যাওয়া। | `m05-l03-normalization-denormalization` |
+| Materialized View | একটা query-র ফলাফল table-এর মতো disk-এ জমা রাখা, যাতে প্রতিবার query না চালিয়ে সরাসরি পড়া যায়; মূল data বদলালে নতুন করে হিসাব (refresh) করতে হয়। | `m05-l03-normalization-denormalization` |
+| Snapshot | কোনো একটা মুহূর্তে data যেমন ছিল তার স্থির ছবি, যা পরে মূল data বদলালেও বদলানো হয় না; যেমন order-এ কেনার সময়ের দাম। | `m05-l03-normalization-denormalization` |
+| System of Record | যে data-কে সত্যি ধরা হয়; প্রতিটা তথ্য সেখানে একবার, normalized আকারে; অন্য সব কিছুর সাথে বিরোধ হলে এটাই জেতে। | `m05-l03-normalization-denormalization` |
+| Derived Data | System of record থেকে হিসাব বা রূপান্তর করে বানানো data, যা হারালেও আবার বানানো যায়; যেমন counter, cache, search index, materialized view। | `m05-l03-normalization-denormalization` |
+| Imperative | Computer-কে ধাপে ধাপে বলে দেওয়া কীভাবে কাজ করবে: কোন ক্রমে কোন data পড়বে, কোন শর্ত দেখবে, কোথায় loop করবে। | `m05-l04-query-languages` |
+| Declarative Query | যে query শুধু বলে কী ফলাফল চাই (কোন শর্ত, কীভাবে সাজানো বা দলে ভাগ করা), কিন্তু কীভাবে বের করবে তা database-এর ওপর ছেড়ে দেয়। | `m05-l04-query-languages` |
+| MapReduce | বিশাল data অনেক machine-এ ভাগ করে প্রক্রিয়া করার একটা পদ্ধতি: map function প্রতিটা record থেকে (key, value) জোড়া বের করে, reduce function একই key-র সব value মিলিয়ে একটা ফল দেয়। | `m05-l04-query-languages` |
+| Aggregation Pipeline | MongoDB-র declarative query পদ্ধতি: document-গুলো কয়েকটা stage-এর ভেতর দিয়ে যায়, প্রতিটা stage আগেরটার output নিয়ে filter, দলে ভাগ, সাজানো বা রূপান্তর করে। | `m05-l04-query-languages` |
+| Graph | জিনিস আর তাদের মধ্যের সম্পর্কের একটা জাল: প্রতিটা জিনিস একটা vertex, আর দুটো জিনিসের সম্পর্ক একটা edge। | `m05-l05-graph-databases` |
+| Graph Database | যে database data রাখে vertex আর edge হিসেবে, আর query-তে সম্পর্ক ধরে হাঁটা (traversal) সরাসরি লেখা যায়, যত ধাপই হোক। | `m05-l05-graph-databases` |
+| Vertex | Graph-এর একটা জিনিস: একজন মানুষ, একটা product, একটা phone নম্বর, একটা শহর। একে node-ও বলে। | `m05-l05-graph-databases` |
+| Edge | Graph-এর দুটো vertex-এর মধ্যের একটা সম্পর্ক, যেমন "বন্ধু", "কিনেছে", "ব্যবহার করে"। একটা edge এক vertex থেকে আরেকটায় যায়। | `m05-l05-graph-databases` |
+| Property Graph | যে graph model-এ প্রতিটা vertex আর edge-এর একটা id, একটা label (কী ধরনের জিনিস বা সম্পর্ক) আর key-value properties থাকে; প্রতিটা edge-এর একটা শুরুর vertex (tail) আর একটা শেষের vertex (head) থাকে। | `m05-l05-graph-databases` |
+| Cypher | Property graph-এর একটা declarative query language, যেখানে vertex লেখা হয় গোল বন্ধনীতে আর edge তীর দিয়ে, যেমন (a)-[:BOUGHT]->(p); Neo4j থেকে এসেছে, এখন ISO-র GQL standard-এর ভিত্তি। | `m05-l05-graph-databases` |
+| Recursive CTE | SQL-এর WITH RECURSIVE দিয়ে লেখা query, যার একটা শুরুর অংশ থাকে আর একটা অংশ যেটা নিজের আগের ফলাফলের ওপর বারবার চলে, যতক্ষণ নতুন row আসে; graph বা গাছে যত ধাপই হোক হাঁটা যায়। | `m05-l05-graph-databases` |
+| Traversal | Graph-এ একটা vertex থেকে শুরু করে edge ধরে ধরে অন্য vertex-এ যাওয়া; প্রতিটা edge পার হওয়া একটা hop। | `m05-l05-graph-databases` |
+| Supernode | যে vertex-এর edge সাধারণের চেয়ে অনেক অনেক বেশি, যেমন লাখো follower-ওয়ালা celebrity বা হাজারো মানুষের ব্যবহার করা public Wi-Fi; traversal এখানে পৌঁছালে হঠাৎ বিশাল হয়ে যায়। | `m05-l05-graph-databases` |
+| Triple-store | যে database সব তথ্য রাখে তিন অংশের বাক্যে: (subject, predicate, object), যেমন (rahim, bought, bat) বা (rahim, city, "Dhaka")। | `m05-l05-graph-databases` |
+| Key-Value Store | যে database শুধু একটা key দিয়ে একটা মান রাখে, ফেরত দেয় আর মোছে; মানের ভেতরে কী আছে তা দেখে না, তাই মানের ভেতরের কিছু দিয়ে খোঁজা যায় না। | `m05-l06-kv-widecolumn-timeseries` |
+| Wide-Column Database | যে database row-গুলোকে একটা partition key দিয়ে দলে ভাগ করে, আর প্রতিটা দলের ভেতরে row-গুলো clustering key-র ক্রমে সাজিয়ে পাশাপাশি রাখে; যেমন Cassandra, HBase, Bigtable। | `m05-l06-kv-widecolumn-timeseries` |
+| Partition Key | Row-এর যে অংশ ঠিক করে row কোন দলে (partition) যাবে; একই partition key-র সব row একসাথে, সাধারণত একই machine-এ থাকে। | `m05-l06-kv-widecolumn-timeseries` |
+| Clustering Key | Primary key-র যে অংশ একটা partition-এর ভেতরে row-গুলোর ক্রম ঠিক করে; এই ক্রমে row disk-এ পাশাপাশি থাকে, তাই এর ওপর range পড়া দ্রুত। | `m05-l06-kv-widecolumn-timeseries` |
+| Time-Series Database | সময়ের সাথে আসা মাপ (metric) রাখার জন্য তৈরি database; data সময় ধরে ভাগ করে রাখে, পুরোনো data গড়ে ছোট করে (roll-up), মেয়াদ শেষে মোছে আর খুব ঘন করে compress করে। | `m05-l06-kv-widecolumn-timeseries` |
+| Cardinality | একটা field-এ কতগুলো আলাদা মান আছে; time-series-এ মোট কতগুলো আলাদা series তৈরি হয়, যা tag-গুলোর আলাদা মানের গুণফল পর্যন্ত যেতে পারে। | `m05-l06-kv-widecolumn-timeseries` |
+| Roll-up | অনেকগুলো ঘন point থেকে একটা কম ঘন সারাংশ বানানো, যেমন প্রতি 10 সেকেন্ডের 360টা reading থেকে এক ঘণ্টার avg, min, max আর count; একে downsampling-ও বলে। | `m05-l06-kv-widecolumn-timeseries` |
+| Retention Policy | কোন data কত দিন রাখা হবে তার নিয়ম; মেয়াদ শেষে database নিজে মুছে দেয়। | `m05-l06-kv-widecolumn-timeseries` |
+| Log | শুধু শেষে যোগ হয় এমন record-এর ধারা (append-only); পুরোনো record কখনো বদলায় না। Server-এর লেখা "application log"-এর চেয়ে বড় অর্থে: machine-এর পড়ার জন্য যেকোনো record-এর ক্রম। | `m05-l07-log-and-hash-index` |
+| Hash Index | Memory-তে রাখা একটা hash map, যেখানে প্রতিটা key-র পাশে লেখা থাকে data file-এর কোন byte থেকে তার শেষ record শুরু (byte offset); খুঁজতে hash map দেখে সোজা সেই জায়গায় গিয়ে একটা record পড়া হয়। | `m05-l07-log-and-hash-index` |
+| Segment | Log-এর একটা নির্দিষ্ট মাপের টুকরো, একটা আলাদা file; ভরে গেলে বন্ধ (frozen) করে আর কখনো বদলানো হয় না, নতুন লেখা যায় পরের segment-এ। | `m05-l07-log-and-hash-index` |
+| Compaction | পুরোনো segment থেকে বাতিল record (একই key-র আগের মান, মুছে ফেলা key) ফেলে দিয়ে শুধু প্রতিটা key-র শেষ মান রেখে নতুন, ছোট segment বানানো। | `m05-l07-log-and-hash-index` |
+| Tombstone | একটা key মুছে ফেলা হয়েছে বোঝাতে log-এ যোগ করা বিশেষ record; খুঁজলে আগে এটা পাওয়া যায় তাই উত্তর "নেই", আর compaction এটা দেখে ওই key-র সব পুরোনো মান ফেলে দেয়। | `m05-l07-log-and-hash-index` |
+| Checksum | Data থেকে হিসাব করা একটা ছোট সংখ্যা (যেমন CRC32), যা data-র সাথে রাখা হয়; পরে আবার হিসাব করে না মিললে বোঝা যায় data ভাঙা বা অসম্পূর্ণ। | `m05-l07-log-and-hash-index` |
+| SSTable | Sorted String Table: disk-এর একটা অপরিবর্তনীয় file, যার record-গুলো key ধরে সাজানো আর প্রতিটা key একবারই আছে; LSM-tree-র মূল উপাদান। | `m05-l08-lsm-tree` |
+| Sparse Index | প্রতিটা key না, শুধু কিছু দূরে দূরে key (যেমন প্রতি কয়েক KB-র block-এর প্রথম key) আর তাদের byte offset রাখা index; সাজানো file-এ বাকি key এদের মাঝে খুঁজে নেওয়া যায়। | `m05-l08-lsm-tree` |
+| Memtable | LSM-tree-তে সাম্প্রতিক লেখাগুলো রাখার memory-র একটা সবসময় সাজানো গঠন (যেমন balanced tree বা skip list); ভরে গেলে পুরোটা একটা SSTable হিসেবে disk-এ লেখা হয়। | `m05-l08-lsm-tree` |
+| Write-Ahead Log | Data-র আসল জায়গায় কোনো বদল করার আগে সেই বদলের কথা disk-এর একটা append-only file-এ লিখে রাখা; crash-এর পর এই log আবার চালিয়ে হারানো কাজ ফিরিয়ে আনা যায়। সংক্ষেপে WAL। | `m05-l08-lsm-tree` |
+| Bloom Filter | অল্প memory-তে একটা set-এর আনুমানিক ছবি: একটা bit array আর কয়েকটা hash function; কোনো key-র জন্য "নিশ্চিত নেই" বা "হয়তো আছে" বলে। "নেই" সবসময় ঠিক, "হয়তো" মাঝে মাঝে ভুল। | `m05-l08-lsm-tree` |
+| LSM-Tree | Log-Structured Merge-Tree: লেখা memory-তে সাজানো রেখে ভরলে সাজানো file (SSTable) হিসেবে disk-এ একটানা লেখা, আর background-এ সেই file-গুলো মিলিয়ে ছোট রাখার storage engine নকশা। | `m05-l08-lsm-tree` |
+| Full Table Scan | কোনো index ব্যবহার না করে table-এর প্রথম থেকে শেষ পর্যন্ত প্রতিটা row পড়ে শর্ত মেলানো; row যত বেশি, খোঁজা তত ধীর। | `m05-l09-btree-index` |
+| Page | Disk-এর সমান মাপের একটা block (সাধারণত 4, 8 বা 16 KB), যেটা database এক বারে পুরোটা পড়ে বা লেখে; B-tree-র প্রতিটা node একটা page। | `m05-l09-btree-index` |
+| B-Tree | সমান মাপের page দিয়ে বানানো একটা সাজানো, সবসময় balanced tree: উপরের page-গুলো key-র range ভাগ করে কোন child-এ নামতে হবে বলে, নিচের leaf page-এ আসল key থাকে; key খুঁজতে root থেকে leaf পর্যন্ত কয়েকটা page পড়লেই হয়। | `m05-l09-btree-index` |
+| Branching Factor | B-tree-র একটা page-এ কয়টা child page-এর ঠিকানা ধরে; এটা যত বড়, tree তত কম গভীর আর খোঁজায় তত কম page পড়তে হয়। | `m05-l09-btree-index` |
+| Page Split | ভরা page-এ নতুন key ঢোকাতে গিয়ে page-টাকে দুটো প্রায় অর্ধেক-ভরা page-এ ভাগ করা আর parent page-এ নতুন সীমানা যোগ করা; এভাবেই B-tree বড় হয়। | `m05-l09-btree-index` |
+| Latch | Database-এর ভেতরের একটা হালকা, কয়েক microsecond-এর lock, যা একসাথে অনেক thread একই page পড়া-বদলানোর সময় page-কে অর্ধেক-বদলানো অবস্থায় দেখা থেকে বাঁচায়; transaction-এর lock থেকে আলাদা। | `m05-l09-btree-index` |
+| Copy-on-Write | কোনো data জায়গায় বদলানোর বদলে বদলানো রূপটা নতুন জায়গায় লেখা আর পুরোনোটা অক্ষত রাখা; B-tree-তে এতে crash-এর পর পুরোনো tree সবসময় ঠিক থাকে আর পাঠকরা পুরোনো রূপ পড়তে পারে। | `m05-l09-btree-index` |
+| Write Amplification | Database-এ একবার লেখা data সারা জীবনে disk-এ মোট যতবার বা যত byte লেখা হয়, আর আসল লেখার অনুপাত; যেমন 100 byte লিখলে disk-এ 2,000 byte গেলে amplification 20x। | `m05-l10-index-types` |
+| Secondary Index | Primary key ছাড়া অন্য column-এর ওপর বানানো index; এর key unique না-ও হতে পারে, যেমন একই user_id-তে অনেক order। | `m05-l10-index-types` |
+| Heap File | Table-এর row-গুলো কোনো বিশেষ ক্রম ছাড়া যেখানে রাখা হয় সেই file; index-গুলো row-এর মান না রেখে এই file-এ row-এর ঠিকানা রাখে। | `m05-l10-index-types` |
+| Clustered Index | যে index-এর leaf-এ row-এর পুরো data থাকে, তাই table-এর row-গুলো সেই index-এর key ধরে সাজানো; এক table-এ এমন index একটাই হতে পারে। | `m05-l10-index-types` |
+| Covering Index | যে index-এ খোঁজার key ছাড়াও query-র দরকারি বাকি column-গুলো রাখা থাকে, তাই database table-এ না গিয়ে শুধু index পড়েই উত্তর দিতে পারে। | `m05-l10-index-types` |
+| Composite Index | কয়েকটা column-কে ক্রমে জুড়ে একটা key বানানো index (concatenated index), যেমন (user_id, created_at): আগে প্রথম column ধরে সাজানো, প্রথমটা সমান হলে দ্বিতীয়টা ধরে। | `m05-l10-index-types` |
+| Query Planner | Database-এর যে অংশ একটা query কীভাবে চালাবে ঠিক করে: কোন index ব্যবহার করবে, কোন table আগে পড়বে, কীভাবে join করবে; সম্ভাব্য উপায়গুলোর খরচ অনুমান করে সবচেয়ে সস্তাটা বেছে নেয় (optimizer-ও বলে)। | `m05-l11-query-optimization` |
+| Selectivity | একটা শর্ত table-এর কত ভাগ row-কে মেলায়; যেমন 10 লাখের মধ্যে 100টা মিললে 0.01%। কম ভাগ মিললে (বেশি selective) index লাভজনক, বেশি ভাগ মিললে পুরো table পড়া সস্তা। | `m05-l11-query-optimization` |
+| Execution Plan | একটা query চালাতে database যে ধাপগুলো নেবে তার গাছ: কোন table কীভাবে পড়বে (পুরো, index দিয়ে), কীভাবে join করবে, কোথায় sort; প্রতিটা ধাপের অনুমিত খরচ আর row সহ। EXPLAIN দিয়ে দেখা যায়। | `m05-l11-query-optimization` |
+| Expression Index | একটা column-এর মান না, তার ওপর একটা হিসাবের ফলের ওপর বানানো index, যেমন LOWER(email); query-তে ঠিক একই expression থাকলে database এটা ব্যবহার করতে পারে। | `m05-l11-query-optimization` |
+| N+1 Query | একটা query দিয়ে N-টা row আনার পর প্রতিটা row-এর সম্পর্কিত data আনতে আরও N-টা আলাদা query চালানো; প্রতিটা query দ্রুত হলেও N-বার database-এ যাওয়া-আসার অপেক্ষা জমে page ধীর হয়। | `m05-l11-query-optimization` |
+| Commit | Transaction-এর শেষে database-কে বলা "সব লেখা পাকা করো"; commit-এর উত্তর পাওয়ার পর থেকে সবগুলো বদল একসাথে দেখা যায় আর হারায় না। | `m05-l12-transactions-acid` |
+| Rollback | Transaction-এর সব বদল বাতিল করে database-কে transaction শুরুর আগের অবস্থায় ফেরানো। | `m05-l12-transactions-acid` |
+| ACID | Transaction-এর চারটা নিশ্চয়তার আদ্যক্ষর: Atomicity, Consistency, Isolation, Durability; তবে প্রতিটা database এগুলোর মানে একটু আলাদাভাবে ধরে। | `m05-l12-transactions-acid` |
+| Atomicity | একটা transaction-এর লেখাগুলোর হয় সবগুলো থাকে, নয় একটাও না; মাঝপথে কিছু ভাঙলে database অর্ধেক কাজ নিজেই মুছে ফেলে। | `m05-l12-transactions-acid` |
+| Abort | Transaction মাঝপথে থামিয়ে তার সব লেখা বাতিল করা, ইচ্ছায় (ROLLBACK) বা বাধ্য হয়ে (error, crash, deadlock)। | `m05-l12-transactions-acid` |
+| Invariant | Data সম্পর্কে এমন একটা কথা যা সবসময় সত্য থাকার কথা, যেমন "stock কখনো ঋণাত্মক না" বা "প্রতিটা order-এর একটা payment"। | `m05-l12-transactions-acid` |
+| Consistency (ACID) | Transaction শুরুর আগে app-এর সব invariant সত্য থাকলে শেষেও সত্য থাকবে; এটা মূলত app-এর দায়িত্ব, database শুধু constraint দিয়ে কিছুটা পাহারা দেয়। | `m05-l12-transactions-acid` |
+| Lost Update | দুটো transaction একই মান পড়ে, দুজনেই পুরোনো মান থেকে নতুন মান হিসাব করে লেখে; পরের লেখাটা আগেরটাকে মুছে দেয়, যেন আগের update কখনো হয়নি। | `m05-l12-transactions-acid` |
+| Isolation | একসাথে চলা transaction-গুলো একে অপরের অসমাপ্ত কাজ দেখে না বা নষ্ট করে না; সবচেয়ে কড়া রূপে ফল এমন হয় যেন তারা একটার পর একটা চলেছে। | `m05-l12-transactions-acid` |
+| BASE | Basically Available, Soft state, Eventual consistency: ACID-এর পুরো নিশ্চয়তা না দেওয়া system-গুলোর ঢিলেঢালা বর্ণনা; মূল কথা হলো সব সময় উত্তর দেওয়া, আর data কিছুক্ষণ পর মিলে যাওয়া। | `m05-l12-transactions-acid` |
+| Atomic Operation | একটা ধাপে পড়া, হিসাব আর লেখা, যার মাঝে অন্য কেউ ঢুকতে পারে না; যেমন stock = stock - 1 বা MongoDB-র $inc। | `m05-l12-transactions-acid` |
+| Compare-and-Set | একটা মান শুধু তখনই লেখা যখন সেটা এখনো আগে পড়া মানের সমান; মাঝে কেউ বদলে থাকলে লেখা হয় না, তখন আবার পড়ে চেষ্টা করতে হয়। | `m05-l12-transactions-acid` |
+| Deadlock | দুটো transaction একে অপরের ধরে রাখা lock-এর জন্য অপেক্ষা করছে, কেউ এগোতে পারছে না; database একটাকে abort করে আরেকটাকে চলতে দেয়। | `m05-l12-transactions-acid` |
+| Exponential Backoff | প্রতিবার ব্যর্থ হলে পরের চেষ্টার আগে আগের চেয়ে দ্বিগুণ (বা কয়েক গুণ) সময় অপেক্ষা করা, যাতে চাপে থাকা system সামলে নেওয়ার সময় পায়। | `m05-l12-transactions-acid` |
+| Read Committed | সবচেয়ে প্রচলিত isolation level, যা দুটো জিনিস নিশ্চিত করে: পড়ার সময় শুধু commit হওয়া data দেখবে (dirty read নেই), আর লেখার সময় শুধু commit হওয়া data-র ওপর লিখবে (dirty write নেই)। | `m05-l13-read-committed` |
+| Isolation Level | একসাথে চলা transaction-গুলো একে অপরের কাজ কতটা দেখতে বা নষ্ট করতে পারবে তার নির্দিষ্ট মাত্রা; কড়া level বেশি সমস্যা আটকায়, কিন্তু বেশি অপেক্ষা বা abort ঘটায়। | `m05-l13-read-committed` |
+| Dirty Read | একটা transaction আরেকটা transaction-এর এমন লেখা পড়ে ফেলে, যেটা এখনো commit হয়নি; পরে সেটা বাতিলও হতে পারে। | `m05-l13-read-committed` |
+| Dirty Write | একটা transaction এমন row-এ লিখে ফেলে, যেখানে আরেকটা transaction-এর লেখা এখনো commit হয়নি; দুই transaction-এর কয়েকটা লেখা তখন মিশে যেতে পারে। | `m05-l13-read-committed` |
+| Row Lock | একটা নির্দিষ্ট row-এর ওপর একটা transaction-এর দাবি; যতক্ষণ সে ধরে রাখে, অন্য transaction সেই row বদলাতে পারে না, অপেক্ষা করে। | `m05-l13-read-committed` |
+| Wait-for Graph | কোন transaction কোন transaction-এর lock-এর জন্য অপেক্ষা করছে তার তালিকা; এতে একটা চক্র (A অপেক্ষা করছে B-এর জন্য, B অপেক্ষা করছে A-এর জন্য) মানে deadlock। | `m05-l13-read-committed` |
+| Read Uncommitted | সবচেয়ে দুর্বল isolation level: lock দিয়ে dirty write আটকায়, কিন্তু অন্য transaction-এর commit না হওয়া লেখা পড়তে দেয় (dirty read হয়)। | `m05-l13-read-committed` |
+| Snapshot Isolation | যে isolation level-এ একটা transaction শুরুতে database-এর একটা স্থির ছবি পায়, আর পুরো সময় শুধু সেই মুহূর্তের আগে commit হওয়া data দেখে; পরে অন্যরা যা commit করে তা তার চোখে পড়ে না। | `m05-l14-snapshot-isolation` |
+| Read Skew | একটা transaction দুটো ভিন্ন মুহূর্তের commit হওয়া data মিশিয়ে দেখে, ফলে এমন অবস্থা দেখে যা database-এ কখনো ছিল না; একে nonrepeatable read-ও বলে। | `m05-l14-snapshot-isolation` |
+| Readers Don't Block Writers | MVCC-র মূল সুবিধা: পড়ার জন্য কোনো lock লাগে না, তাই লম্বা পড়া চলাকালীন লেখা স্বাভাবিকভাবে চলে, আর লেখা চলাকালীন পড়াও অপেক্ষা করে না। | `m05-l14-snapshot-isolation` |
+| MVCC | Multi-Version Concurrency Control: database একই row-এর কয়েকটা version পাশাপাশি রাখে, প্রতিটায় লেখা থাকে কোন transaction বানিয়েছে আর মুছেছে; প্রতিটা transaction নিজের snapshot অনুযায়ী ঠিক version দেখে। | `m05-l14-snapshot-isolation` |
+| Transaction ID | Database প্রতিটা transaction-কে যে ক্রমবর্ধমান নম্বর দেয় (txid); কে আগে শুরু হয়েছে আর কোন version কে বানিয়েছে, তা এই নম্বর দিয়ে বোঝা যায়। | `m05-l14-snapshot-isolation` |
+| VACUUM | PostgreSQL-এর যে প্রক্রিয়া এমন পুরোনো row version খুঁজে তাদের জায়গা আবার ব্যবহারযোগ্য করে, যেগুলো আর কোনো transaction দেখতে পারবে না; autovacuum এটা নিজে থেকে চালায়। | `m05-l14-snapshot-isolation` |
+| Bloat | মুছে ফেলার যোগ্য কিন্তু এখনো না মোছা পুরোনো version-এ table আর index-এর অপ্রয়োজনীয়ভাবে বড় হয়ে যাওয়া; query ধীর করে আর disk খায়। | `m05-l14-snapshot-isolation` |
+| Undo Log | InnoDB-তে প্রতিটা বদলের আগের মানের রেকর্ড; rollback করতে আর পুরোনো snapshot-কে আগের version দেখাতে ব্যবহার হয়। | `m05-l14-snapshot-isolation` |
+| HOT Update | Heap-Only Tuple update: PostgreSQL-এ যদি কোনো indexed column না বদলায় আর নতুন version একই page-এ জায়গা পায়, তাহলে কোনো index-এ নতুন entry লাগে না; পুরোনো version থেকে নতুনটায় একটা সংযোগ রাখা হয়। | `m05-l14-snapshot-isolation` |
+| Read-Modify-Write | Database থেকে একটা মান পড়া, app-এ সেটা বদলানো, তারপর নতুন মান লিখে দেওয়া; দুজন একসাথে করলে পরের লেখা আগের বদল মুছে দিতে পারে। | `m05-l15-lost-updates-locking` |
+| Pessimistic Locking | ধরে নেওয়া যে সংঘাত হবে, তাই data পড়ার সময়ই lock নিয়ে নেওয়া; অন্যরা সেই data বদলাতে বা lock করে পড়তে চাইলে অপেক্ষা করে। | `m05-l15-lost-updates-locking` |
+| Optimistic Locking | ধরে নেওয়া যে সংঘাত কম হবে, তাই পড়ার সময় কোনো lock না নিয়ে লেখার সময় যাচাই করা যে data পড়ার পর থেকে বদলায়নি; বদলে থাকলে লেখা বাতিল, আবার পড়ে চেষ্টা। | `m05-l15-lost-updates-locking` |
+| Write Skew | দুটো transaction একই data পড়ে একটা নিয়ম যাচাই করে, তারপর আলাদা আলাদা row লেখে; প্রত্যেকটা একা চললে নিয়ম ঠিক থাকত, কিন্তু একসাথে চলায় নিয়ম ভেঙে যায়। | `m05-l16-write-skew-phantoms` |
+| Phantom | একটা transaction যে খোঁজার শর্তে row খুঁজেছিল, অন্য transaction-এর নতুন লেখা সেই শর্তে মেলে এমন row যোগ বা বাদ দিয়ে খোঁজার ফল বদলে দেয়; খোঁজার সময় row-টা ছিল না, তাই lock করার উপায়ও ছিল না। | `m05-l16-write-skew-phantoms` |
+| Partial Unique Index | শুধু একটা শর্ত মানা row-গুলোর ওপর বসানো unique index; যেমন শুধু active row-এ, যাতে পুরোনো বা বাতিল row যত খুশি থাকতে পারে। | `m05-l16-write-skew-phantoms` |
+| Exclusion Constraint | PostgreSQL-এর constraint যা বলে দুটো row-এর নির্দিষ্ট column-গুলো একটা operator-এ একসাথে মিলতে পারবে না; যেমন একই room আর তারিখের range overlap করবে না। | `m05-l16-write-skew-phantoms` |
+| Materializing Conflicts | যে phantom-এর ঝুঁকি lock করার মতো row না থাকায়, তার জন্য আগে থেকে row বানিয়ে রাখা (যেমন প্রতিটা slot বা প্রতি রাতের একটা row), যাতে সংঘাত একটা সাধারণ row lock-এ পরিণত হয়। | `m05-l16-write-skew-phantoms` |
+| Advisory Lock | Database-এর দেওয়া এমন একটা lock যা কোনো row বা table-এর সাথে বাঁধা না, শুধু app-এর ঠিক করা একটা নাম বা সংখ্যার; database নিজে এর অর্থ জানে না, সব code path-কে মেনে চলতে হয়। | `m05-l16-write-skew-phantoms` |
+| Gap Lock | MySQL InnoDB-তে index-এর দুটো মানের মাঝের ফাঁকে বসানো lock, যাতে অন্য transaction সেই ফাঁকে নতুন row insert করতে না পারে; phantom আটকানোর একটা উপায়। | `m05-l16-write-skew-phantoms` |
+| Serializable Isolation | সবচেয়ে কড়া isolation level: transaction-গুলো একসাথে চললেও database নিশ্চয়তা দেয় যে ফল এমন হবে যেন সেগুলো কোনো এক ক্রমে একটার পর একটা চলেছে। | `m05-l17-serializability` |
+| Serial Execution | Database একটাই thread-এ একবারে একটা transaction পুরোটা চালায়, তারপর পরেরটা; কোনো lock বা সংঘাত খোঁজা লাগে না, কারণ কিছুই একসাথে চলে না। | `m05-l17-serializability` |
+| Interactive Transaction | যে transaction-এ app একটা একটা করে query পাঠায়, প্রতিটার উত্তর দেখে পরেরটা ঠিক করে; প্রতিটা ধাপে app আর database-এর মাঝে একটা network round trip। | `m05-l17-serializability` |
+| Stored Procedure | Database-এর ভেতরে রাখা একটা function যা পুরো transaction-এর logic চালায়; app শুধু নাম আর parameter পাঠায়, মাঝে কোনো round trip হয় না। | `m05-l17-serializability` |
+| Two-Phase Locking (2PL) | Serializable অর্জনের lock-ভিত্তিক পদ্ধতি: পড়তে shared lock আর লিখতে exclusive lock নিতে হয়, আর সব lock transaction শেষ হওয়া পর্যন্ত ধরে রাখতে হয়; ফলে পাঠক লেখককে আর লেখক পাঠককে আটকায়। | `m05-l17-serializability` |
+| Shared Lock | পড়ার lock: একই row-এ একসাথে অনেকে shared lock রাখতে পারে, কিন্তু কেউ shared রাখলে অন্য কেউ exclusive পায় না। | `m05-l17-serializability` |
+| Predicate Lock | একটা খোঁজার শর্তের ওপর lock (যেমন "slot = fri-18-এর সব order"), যা সেই শর্তে মেলে এমন সব row-কে ঢাকে, এখনো না থাকা ভবিষ্যতের row সহ। | `m05-l17-serializability` |
+| Index-Range Lock | Predicate lock-এর সরল কাছাকাছি রূপ: খোঁজার শর্তটাকে একটা index-এর এক অংশ বা range হিসেবে lock করা, যা মূল শর্তের চেয়ে বেশি জিনিস ঢাকতে পারে; একে next-key lock-ও বলে। | `m05-l17-serializability` |
+| Serializable Snapshot Isolation (SSI) | Snapshot isolation-এর ওপর বসানো একটা পদ্ধতি যা পুরো serializability দেয়: transaction-গুলো কাউকে আটকায় না, database শুধু নজর রাখে কে কী পড়ল আর লিখল, আর commit-এর সময় পুরোনো তথ্যের ওপর ভিত্তি করে লেখা transaction-কে abort করে। | `m05-l17-serializability` |
+| Database Connection | App আর database-এর মধ্যে একটা খোলা আলাপের লাইন: একটা TCP connection, তার ওপর TLS, login করা একটা user, আর database-এর দিকে সেই client-এর জন্য রাখা memory ও অবস্থা (চলমান transaction, setting)। | `m05-l18-connection-pooling` |
+| Connection Pool | App-এর ভেতরে খুলে রাখা কয়েকটা database connection-এর সংগ্রহ; প্রতিটা request একটা ধার নেয়, কাজ শেষে ফেরত দেয়, আর সব ব্যস্ত থাকলে পরের request queue-তে অপেক্ষা করে। | `m05-l18-connection-pooling` |
+| Idle in Transaction | PostgreSQL-এ একটা connection যেখানে `BEGIN` হয়েছে কিন্তু `COMMIT` বা `ROLLBACK` হয়নি, আর এখন কোনো query-ও চলছে না; connection, lock আর পুরোনো row version সব আটকে রাখে। | `m05-l18-connection-pooling` |
+| Connection Leak | Code একটা connection ধার নিয়ে কোনো পথে (প্রায়ই error-এর পথে) ফেরত দেয় না; pool-এর সংখ্যা ধীরে ধীরে কমে, একসময় শূন্য হয়ে সব request আটকে যায়। | `m05-l18-connection-pooling` |
+| PgBouncer | PostgreSQL-এর জন্য একটা হালকা আলাদা connection pooler; app-গুলো এর সাথে connect করে, আর এটা database-এর অল্প কয়েকটা আসল connection ঘুরিয়ে ফিরিয়ে ব্যবহার করে। | `m05-l18-connection-pooling` |
+| Replication | একই data-র copy network-এ যুক্ত কয়েকটা machine-এ রাখা, যাতে একটা নষ্ট হলেও data থাকে, read ভাগ করা যায়, আর ব্যবহারকারীর কাছের machine থেকে উত্তর দেওয়া যায়। | `m05-l19-leader-follower-replication` |
+| Leader (Primary) | Replication-এ যে copy একমাত্র লেখা গ্রহণ করে; প্রতিটা লেখা আগে নিজে বসিয়ে তারপর follower-দের পাঠায়। | `m05-l19-leader-follower-replication` |
+| Follower (Replica) | Leader-এর পাঠানো change একই ক্রমে নিজের copy-তে বসানো machine; client-দের কাছে শুধু পড়ার জন্য খোলা। | `m05-l19-leader-follower-replication` |
+| Replication Log | Leader-এর প্রতিটা লেখার ক্রমানুসারে সাজানো বিবরণ, যা follower-রা পড়ে নিজেদের copy-তে একই ক্রমে বসায়। | `m05-l19-leader-follower-replication` |
+| Synchronous Replication | Leader লেখা নিজে বসিয়ে follower-এর কাছে পাঠায়, আর follower নিশ্চিত না করা পর্যন্ত client-কে "সফল" বলে না। | `m05-l19-leader-follower-replication` |
+| Asynchronous Replication | Leader লেখা নিজে বসিয়েই client-কে "সফল" বলে, follower-এর কাছে পাঠায় কিন্তু তার উত্তরের অপেক্ষা করে না। | `m05-l19-leader-follower-replication` |
+| Semi-synchronous Replication | একটা follower sync আর বাকিরা async রাখা, যাতে প্রতিটা "সফল" লেখা অন্তত দুটো machine-এ থাকে কিন্তু একটা follower নষ্ট হলে সব লেখা না থামে। | `m05-l19-leader-follower-replication` |
+| Log Sequence Number (LSN) | Replication log বা WAL-এর ভেতরে একটা নির্দিষ্ট অবস্থান চিহ্নিত করা ক্রমিক নম্বর; snapshot কোন মুহূর্তের, আর follower কতদূর এগিয়েছে, তা এটা দিয়ে বোঝা যায়। | `m05-l19-leader-follower-replication` |
+| Logical Replication | Storage engine-এর ভেতরের byte-এর বদলে row-স্তরের change (কোন table-এ কোন row যোগ, বদল বা মোছা হলো) পাঠানো replication; তাই leader আর follower-এ আলাদা version, এমনকি আলাদা database-ও চলতে পারে। | `m05-l19-leader-follower-replication` |
+| Replication Lag | একটা লেখা leader-এ হওয়া আর follower-এ দেখা দেওয়ার মাঝের দেরি। | `m05-l20-replication-lag` |
+| Eventual Consistency | লেখা থামিয়ে অপেক্ষা করলে একসময় সব copy একই অবস্থায় পৌঁছাবে, এই নিশ্চয়তা; কিন্তু কতক্ষণে পৌঁছাবে বা মাঝে কী দেখা যাবে, তা বলে না। | `m05-l20-replication-lag` |
+| Read-Your-Writes Consistency | একজন user নিজে যা লিখেছে, পরে পড়লে সবসময় সেটা দেখবে; অন্যদের লেখা দেরিতে দেখা গেলেও চলে। একে read-after-write consistency-ও বলে। | `m05-l20-replication-lag` |
+| Monotonic Reads | একজন user পরপর কয়েকবার পড়লে কখনো আগে দেখা নতুন data-র পরে আবার পুরোনো data দেখবে না; পুরোনো দেখতে পারে, কিন্তু সময় পিছিয়ে যাবে না। | `m05-l20-replication-lag` |
+| Consistent Prefix Reads | কয়েকটা লেখা একটা নির্দিষ্ট ক্রমে হলে, যে-ই পড়ুক, সেগুলো সেই ক্রমেই দেখা দেবে; পরেরটা দেখা গেলে আগেরটাও দেখা যাবে। | `m05-l20-replication-lag` |
+| Multi-Leader Replication | একাধিক node লেখা নেয়, আর প্রতিটা leader নিজের লেখা অন্য leader-দের পাঠায়; প্রতিটা leader একই সাথে অন্যদের follower। একে master-master বা active-active-ও বলে। | `m05-l21-multi-leader-replication` |
+| Write Conflict | দুই leader-এ একই data একসাথে (একে অপরের লেখা না জেনে) আলাদাভাবে বদলানো, যা replication-এর সময় ধরা পড়ে আর মেলাতে হয়। | `m05-l21-multi-leader-replication` |
+| Conflict Avoidance | একটা record-এর সব লেখা সবসময় একই leader-এ পাঠানো, যাতে multi-leader থাকলেও সেই record-এর জন্য কার্যত single-leader থাকে আর conflict হয় না। | `m05-l21-multi-leader-replication` |
+| Convergent Conflict Resolution | Conflict এমনভাবে মেটানো যাতে সব বদল সবখানে পৌঁছানোর পর প্রতিটা replica একই শেষ মানে পৌঁছায়। | `m05-l21-multi-leader-replication` |
+| Last Write Wins | Conflict হলে যে লেখার timestamp সবচেয়ে বড় সেটা রেখে বাকিগুলো ফেলে দেওয়ার নিয়ম; সবাই মেলে, কিন্তু হারা লেখা চুপচাপ হারায়। | `m05-l21-multi-leader-replication` |
+| Replication Topology | লেখা এক node থেকে আরেক node-এ কোন পথে ছড়ায় তার নকশা, যেমন circular, star বা all-to-all। | `m05-l21-multi-leader-replication` |
+| Leaderless Replication | যে replication-এ কোনো leader নেই: যেকোনো replica সরাসরি লেখা নেয়, client বা coordinator লেখা আর পড়া কয়েকটা replica-তে একসাথে পাঠায়, আর লেখার কোনো নির্দিষ্ট ক্রম কেউ চাপিয়ে দেয় না। | `m05-l22-leaderless-quorum` |
+| Read Repair | পড়ার সময় কয়েকটা replica-র উত্তর মিলিয়ে কোনটা পুরোনো ধরা পড়লে, সেই replica-তে নতুন মানটা লিখে দেওয়া। | `m05-l22-leaderless-quorum` |
+| Anti-Entropy | একটা background process যা সারাক্ষণ replica-দের data তুলনা করে আর একজনের কাছে নেই এমন data অন্যজনের কাছ থেকে copy করে দেয়। | `m05-l22-leaderless-quorum` |
+| Merkle Tree | একটা hash-এর গাছ: নিচে data-র টুকরা (bucket) প্রতিটার hash, তার ওপরে প্রতি জোড়া hash-এর hash, এভাবে একটা root পর্যন্ত; দুই গাছের root মিললে সব data এক, না মিললে নিচে নেমে কোন bucket আলাদা তা খুঁজে বের করা যায়। | `m05-l22-leaderless-quorum` |
+| Quorum | একটা কাজ সফল ধরতে ন্যূনতম কয়টা replica-র সম্মতি লাগে: n-টা replica-র মধ্যে লেখায় w-টা ack আর পড়ায় r-টা উত্তর; w + r > n হলে লেখা আর পড়ার দলে অন্তত একটা replica মিলবে। | `m05-l22-leaderless-quorum` |
+| Sloppy Quorum | নিজের n-টা replica-র যথেষ্ট সংখ্যক নাগালের বাইরে থাকলে, নাগালের অন্য node-দের ack দিয়ে w বা r পূরণ করা; লেখা টিকে থাকে, কিন্তু পড়ার দলের সাথে overlap-এর নিশ্চয়তা থাকে না। | `m05-l22-leaderless-quorum` |
+| Hinted Handoff | যে node অন্যের হয়ে সাময়িকভাবে লেখা রেখেছিল, আসল replica আবার নাগালে এলে সেই লেখা তাকে পাঠিয়ে দেওয়া; লেখার সাথে রাখা "কার জন্য" নোটটাই hint। | `m05-l22-leaderless-quorum` |
+| Happens-Before | A, B-এর আগে ঘটেছে বলা হয় যদি B, A-র কথা জানে, A-র ওপর নির্ভর করে বা A-র ওপর দাঁড়িয়ে তৈরি; তখন B দিয়ে A-কে নিরাপদে overwrite করা যায়। | `m05-l23-concurrent-writes` |
+| Concurrent Writes | দুটো লেখার কোনোটাই অন্যটার আগে ঘটেনি, মানে কেউ কাউকে জানে না; সময়ে কাছাকাছি হওয়া জরুরি না। | `m05-l23-concurrent-writes` |
+| Sibling | একই key-এর কয়েকটা concurrent মান, যেগুলো database একসাথে রেখে দেয় কারণ কোনোটা অন্যটাকে দেখে লেখা হয়নি; পরের পড়ায় app সবগুলো পায় আর মেলায়। | `m05-l23-concurrent-writes` |
+| CRDT | Conflict-free replicated data type: এমন data structure (counter, set, map, list) যার প্রতিটা copy আলাদাভাবে বদলানো যায়, আর যেকোনো ক্রমে মেলালেও সব copy একই ফলে পৌঁছায়, কিছু না হারিয়ে। | `m05-l23-concurrent-writes` |
+| Version Vector | একটা key-এর প্রতিটা replica-র জন্য একটা counter-এর তালিকা; প্রতিটা replica লেখা নিলে নিজের counter বাড়ায় আর অন্যদের কাছ থেকে দেখা counter মনে রাখে, যাতে দুটো version-এর মধ্যে কোনটা পরে আর কোনগুলো concurrent তা বলা যায়। | `m05-l23-concurrent-writes` |
+| Partitioning | বড় dataset-কে কয়েকটা টুকরোয় (partition বা shard) ভাগ করা, যাতে প্রতিটা record ঠিক একটা টুকরোয় থাকে আর টুকরোগুলো আলাদা machine-এ রাখা যায়; একে sharding-ও বলে। | `m05-l24-partitioning-sharding` |
+| Skew | Partition-গুলোর মধ্যে data বা চাপ অসমভাবে ভাগ হওয়া, যাতে কিছু partition অন্যদের চেয়ে অনেক বেশি কাজ পায়। | `m05-l24-partitioning-sharding` |
+| Hot Spot | যে partition-এ অন্যদের তুলনায় অস্বাভাবিক বেশি চাপ; বাকি node অলস থাকলেও পুরো system তার গতিতে আটকে যায়। | `m05-l24-partitioning-sharding` |
+| Key Range Partitioning | প্রতিটা partition-কে key-এর একটা টানা পরিসর দেওয়া (যেমন তারিখ 1 থেকে 8, 9 থেকে 16); partition-এর ভেতরে key সাজানো থাকে, তাই পরিসরের query দ্রুত। | `m05-l24-partitioning-sharding` |
+| Hash Partitioning | Key-এর hash হিসাব করে, প্রতিটা partition-কে hash-মানের একটা পরিসর দেওয়া; পাশাপাশি key-ও ছড়িয়ে যায়, তাই চাপ সমান হয়, কিন্তু key-এর ক্রম হারায়। | `m05-l24-partitioning-sharding` |
+| Scatter-Gather | যে query কোনো একটা partition-এ সীমিত না, সেটা সব partition-এ একসাথে পাঠিয়ে উত্তরগুলো এনে মেলানো; সবচেয়ে ধীর partition-এর অপেক্ষা করতে হয়। | `m05-l24-partitioning-sharding` |
+| Index Term | Secondary index-এ যে মান ধরে খোঁজা হয়, যেমন color:red বা category:shoe; full-text index-এ document-এর প্রতিটা শব্দ একেকটা term। | `m05-l25-partition-secondary-indexes` |
+| Local Index | প্রতিটা partition শুধু নিজের document-গুলোর secondary index রাখে, অন্য partition-এর খবর রাখে না; একে document-partitioned index-ও বলে। | `m05-l25-partition-secondary-indexes` |
+| Global Index | সব partition-এর data ধরে এমন secondary index, যা term অনুযায়ী আলাদাভাবে ভাগ করা; এক term-এর সব entry এক partition-এ থাকে, তাই একে term-partitioned index-ও বলে। | `m05-l25-partition-secondary-indexes` |
+| Dual Write | App একই তথ্য নিজে দুটো আলাদা জায়গায় (দুটো table, database আর cache, database আর search index) লেখে; একটা সফল আর অন্যটা ব্যর্থ হলে, বা দুই লেখা দুই জায়গায় আলাদা ক্রমে পৌঁছালে, দুই জায়গা চিরকাল অমিল থাকতে পারে। | `m05-l25-partition-secondary-indexes` |
+| Rebalancing | Node যোগ, বাদ বা নষ্ট হলে partition আর তার request এক node থেকে আরেক node-এ সরিয়ে আবার ন্যায্য ভাগ করা। | `m05-l26-rebalancing-routing` |
+| Dynamic Partitioning | Partition একটা নির্দিষ্ট আকার ছাড়ালে database নিজেই সেটাকে দুই ভাগ করে, আর খুব ছোট হলে পাশেরটার সাথে জোড়া দেয়; ফলে partition-এর সংখ্যা data-র আকারের সাথে বাড়ে-কমে। | `m05-l26-rebalancing-routing` |
+| Pre-splitting | খালি database-এ শুরুতেই কয়েকটা partition বানিয়ে রাখা, যাতে প্রথম দিন থেকেই লেখা কয়েকটা node-এ ছড়ায়; key range-এ এর জন্য key কেমন ছড়াবে আগে থেকে জানতে হয়। | `m05-l26-rebalancing-routing` |
+| Virtual Node | একটা physical node hash-এর ring-এ একটা না, কয়েকটা এলোমেলো জায়গায় (token) বসে, প্রতিটা একটা ছোট পরিসরের মালিক; সংক্ষেপে vnode। | `m05-l26-rebalancing-routing` |
+| Coordination Service | ছোট কিন্তু গুরুত্বপূর্ণ cluster metadata (কোন partition কোন node-এ, কে leader) নির্ভরযোগ্যভাবে রাখা আর বদল হলে সবাইকে জানানোর আলাদা system, যেমন ZooKeeper বা etcd; ভেতরে consensus দিয়ে নিজের কয়েকটা copy একমত রাখে। | `m05-l26-rebalancing-routing` |
+| Gossip Protocol | প্রতিটা node নিয়মিত কয়েকটা এলোমেলো node-এর সাথে নিজের জানা cluster-এর খবর বিনিময় করে, ফলে কোনো কেন্দ্রীয় service ছাড়াই খবর অল্প সময়ে সবার কাছে ছড়িয়ে যায়। | `m05-l26-rebalancing-routing` |
+| MPP | Massively Parallel Processing: একটা বড় বিশ্লেষণী query-কে কয়েকটা ধাপ আর টুকরোয় ভেঙে cluster-এর অনেক node-এ একসাথে চালানো, তারপর আংশিক ফল জোড়া দেওয়া; data warehouse-এ এভাবে query চলে। | `m05-l26-rebalancing-routing` |
+| Temporal Locality | যে data এইমাত্র পড়া হয়েছে, সেটাই খুব শিগগির আবার পড়া হওয়ার প্রবণতা; এই কারণেই সম্প্রতি পড়া জিনিস cache-এ রাখলে কাজ দেয়। | `m06-l01-why-cache` |
+| Miss Ratio | মোট request-এর যে ভাগ cache-এ পাওয়া যায়নি আর মূল উৎসে যেতে হয়েছে; 1 থেকে hit ratio বাদ দিলে পাওয়া যায়। | `m06-l01-why-cache` |
+| Buffer Pool | Database-এর নিজের RAM-এর যে অংশে সে সম্প্রতি পড়া table আর index-এর page রাখে, যাতে পরের query disk-এ না গিয়ে উত্তর পায়। | `m06-l01-why-cache` |
+| Page Cache | Operating system-এর খালি RAM-এ রাখা সম্প্রতি পড়া file-এর অংশ; একই file আবার পড়লে disk-এ যেতে হয় না। | `m06-l01-why-cache` |
+| In-process Cache | App-এর নিজের process-এর memory-তে রাখা cache, যেমন Node.js-এর একটা Map; network ছাড়াই সবচেয়ে দ্রুত পড়া, কিন্তু প্রতিটা server-এর আলাদা copy আর restart হলে খালি। | `m06-l01-why-cache` |
+| Shared Cache | সব app server-এর ভাগের একটা আলাদা cache server, যেমন Redis বা Memcached; প্রতিটা key-এর একটাই copy, সব server একই জিনিস দেখে। | `m06-l01-why-cache` |
+| Stale Data | যে copy মূল data-র বদল এখনো পায়নি, তাই পুরোনো মান দেখায়; cache আর replica দুই জায়গাতেই হয়। | `m06-l01-why-cache` |
+| Cold Cache | যে cache সবে চালু হয়েছে বা খালি হয়ে গেছে, তাই প্রায় সব request miss হয়ে মূল উৎসে যায়, যতক্ষণ না আবার ভরে। | `m06-l01-why-cache` |

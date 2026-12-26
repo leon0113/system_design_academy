@@ -1,0 +1,425 @@
+import { WriteSkewLab } from './diagrams';
+import { sicheckCode, sicheckInput, sicheckOutput, sicheckPython, slotsCode, slotsInput, slotsOutput, slotsPython, constraintsCode, constraintsInput, constraintsOutput, constraintsPython } from './code';
+
+## আজকের সমস্যা
+
+গত lesson-এর শেষে একটা প্রশ্ন খোলা ছিল। তোমার e-commerce app-এ delivery-র নিয়ম: "একটা time slot-এ সর্বোচ্চ 3টা delivery"। শুক্রবার সন্ধ্যা 6টার slot-এ এখন 2টা order।
+
+দুজন customer একই মুহূর্তে checkout করল। দুজনের transaction-ই করল:
+
+1. `SELECT count(*) FROM orders WHERE slot = 'fri-18'` → 2
+2. 2 < 3, তাই জায়গা আছে।
+3. `INSERT INTO orders (…, slot) VALUES (…, 'fri-18')`
+4. `COMMIT`
+
+দুটো commit-ই সফল। Slot-এ এখন 4টা order, delivery-র লোক একজন।
+
+গত lesson-এর কোনো উপায় এখানে খাটে না। দুজন **একই row বদলায়নি**: প্রত্যেকে নিজের **নতুন** row লিখেছে। Atomic update করার মতো একটা row নেই, version মেলানোর মতো row নেই, আর snapshot isolation-এর "একই row-এ দুটো লেখা" ধরার নিয়মও জাগে না।
+
+আজ এই race-এর নাম, ছক আর সব সমাধান।
+
+## এক লাইনে উত্তর
+
+**Write skew:** দুটো transaction একই data পড়ে একটা নিয়ম যাচাই করে, তারপর **আলাদা** row লেখে, আর দুটো লেখা মিলে নিয়মটা ভেঙে যায়। যখন যাচাইটা একটা খোঁজার ফল ("এমন row আছে কি?"), আর অন্যজনের নতুন row সেই ফল বদলে দেয়, সেই নতুন row-কে বলে **phantom**। Snapshot isolation এটা ধরে না; সমাধান হলো constraint, যে row পড়েছ তা lock করা, lock করার row বানিয়ে নেওয়া, নয়তো serializable isolation।
+
+## সহজ উদাহরণ
+
+একটা ছোট দোকান, নিয়ম "সবসময় অন্তত একজন counter-এ থাকবে"। দুপুরে দুজন কর্মী counter-এ। দুজনেই একসাথে ভাবল "চা খেতে যাই"। দুজনেই পাশে তাকিয়ে দেখল, "আরেকজন তো আছে", তারপর বেরিয়ে গেল। দুজনেই নিয়ম মেনে সিদ্ধান্ত নিয়েছে, তবু counter খালি।
+
+সমাধানও বাস্তব জীবনে আছে: counter-এ একটা চাবি রাখো। বের হওয়ার আগে চাবিটা হাতে নিতে হবে, আর চাবি একটাই। একজন চাবি নিলে অন্যজন অপেক্ষা করে, ফিরে এসে আবার দেখে কে আছে। এটাই পরে আসা "lock-এর row বানানো" কৌশল।
+
+উদাহরণ কোথায় মেলে না: মানুষ বের হওয়ার সময় দরজায় একে অপরকে দেখে ফেলে। Database-এ দুটো transaction একে অপরের অসমাপ্ত লেখা দেখে না (snapshot isolation-এ প্রত্যেকে শুরুর ছবি দেখে), তাই ধাক্কা লাগার কোনো মুহূর্তই আসে না।
+
+## ধাপে ধাপে
+
+### 1. দোকানের শেষ owner: write skew-এর সবচেয়ে ছোট রূপ
+
+তোমার app-এ এখন seller-রাও দোকান খুলতে পারে। একটা দোকানে কয়েকজন owner থাকে, আর নিয়ম: **অন্তত একজন active owner থাকতেই হবে**, নইলে দোকানটা কেউ চালাতে পারবে না।
+
+দোকানে owner দুজন: Alice আর Bob। দুজনেই একই সময় settings-এ গিয়ে "আমাকে owner থেকে সরাও" চাপল। Code:
+
+```ts
+await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+const { rows } = await client.query(
+  'SELECT count(*)::int AS n FROM shop_owners WHERE shop_id = $1 AND active',
+  [shopId],
+);
+if (rows[0].n < 2) throw new Error('You are the last owner');
+await client.query(
+  'UPDATE shop_owners SET active = false WHERE shop_id = $1 AND user_id = $2',
+  [shopId, userId],
+);
+await client.query('COMMIT');
+```
+
+দুটো transaction একই snapshot থেকে গোনে: 2 জন। দুজনেই নিজের row-এ `active = false` লেখে। Alice লেখে Alice-এর row, Bob লেখে Bob-এর row। আলাদা row, তাই কেউ কারো lock-এ আটকায় না, কোনো error নেই। দোকানে active owner এখন **0 জন**।
+
+<Term name="Write Skew">দুটো transaction একই data পড়ে একটা নিয়ম যাচাই করে, তারপর আলাদা আলাদা row লেখে; প্রত্যেকটা একা চললে নিয়ম ঠিক থাকত, কিন্তু একসাথে চলায় নিয়ম ভেঙে যায়।</Term>
+
+এটা dirty write না (কেউ অন্যের অসমাপ্ত লেখা মোছেনি), lost update-ও না (কারো লেখা হারায়নি; দুটো লেখাই টিকে আছে)। দুটো লেখাই ঠিক, শুধু একসাথে ভুল।
+
+### 2. Lost update-এর বড় ভাই
+
+Lost update-এ দুজন একই row পড়ে **একই row** লিখত। Write skew-এ দুজন একই data পড়ে **আলাদা row** লেখে। অর্থাৎ lost update হলো write skew-এর বিশেষ রূপ, যেখানে দুজনের লেখার row ঘটনাক্রমে একই।
+
+এই পার্থক্যটাই বলে দেয় কোন সমাধান খাটবে না:
+
+| গত lesson-এর উপায় | Write skew-এ কেন কাজ করে না |
+|---|---|
+| Atomic operation | নিয়মটা কয়েকটা row জুড়ে ("কতজন active")। এক row-এর এক statement-এ সেটা লেখা যায় না। |
+| Automatic detection | PostgreSQL আর MySQL-এর repeatable read, Oracle-এর serializable, SQL Server-এর snapshot level: সবাই শুধু দেখে **একই row** দুজন লিখল কিনা। এখানে row আলাদা। |
+| Version column | প্রত্যেকে নিজের row-এর version মেলায়, আর সেটা মিলেও যায়, কারণ নিজের row কেউ বদলায়নি। |
+
+তাহলে snapshot isolation-এ (<LessonLink id="m05-l14-snapshot-isolation" />) কেন হলো? কারণ snapshot isolation-এর কাজ ছিল প্রত্যেককে একটা স্থির ছবি দেখানো। দুজনেই ছবিতে "2 জন active" দেখেছে, যা ছবি তোলার মুহূর্তে সত্য ছিল। কিন্তু commit-এর সময় আর সত্য না, আর database সেটা যাচাই করে না।
+
+### 3. আরও কয়েকটা চেনা ঘটনা
+
+একবার চিনলে এটা সব জায়গায় দেখবে:
+
+- **Delivery slot:** "slot-এ সর্বোচ্চ 3টা"। দুজনেই 2 গুনে নতুন order লিখল, slot-এ 4টা।
+- **Hotel room:** "একই room একই রাতে দুজনকে না"। Guest A চায় 20-22 Dec, Guest B চায় 21-23 Dec। দুজনেই খুঁজল "এই তারিখে room 101-এর কোনো booking আছে?", দুজনেই পেল 0টা, দুজনেই booking লিখল। 21 Dec রাতে room 101 দুজনের।
+- **Username দাবি:** signup-এ app আগে দেখে `leon` নেওয়া কিনা, তারপর নতুন user লেখে। দুজন একসাথে `leon` চাইলে দুজনেই "খালি" দেখে।
+- **Wallet points দুবার খরচ:** তোমার loyalty points একটা ledger, প্রতিটা আয় আর খরচ আলাদা row, balance = সবগুলোর যোগফল। Leon-এর আছে 500 point। দুটো tab থেকে দুটো 300 point-এর order একসাথে: দুজনেই যোগ করে 500 পায়, 500 ≥ 300, দুজনেই নতুন খরচের row লেখে। Balance −100।
+- **শেষ stock-এর reservation:** stock একটা সংখ্যা না রেখে reservation row গুনে হিসাব করলে, একই কাণ্ড।
+
+### 4. ছকটা: খোঁজো, সিদ্ধান্ত নাও, লেখো
+
+সবগুলো ঘটনা একই তিন ধাপে চলে:
+
+1. **খোঁজো:** একটা `SELECT` দিয়ে দেখো কোনো শর্ত মানছে কিনা (অন্তত 2 জন owner আছে? slot-এ 3-এর কম? এই রাতে booking নেই? username খালি?)।
+2. **সিদ্ধান্ত নাও:** খোঁজার ফল দেখে app ঠিক করে এগোবে কিনা।
+3. **লেখো:** এগোলে একটা `INSERT`, `UPDATE` বা `DELETE`, আর commit।
+
+বিপদটা হলো: **ধাপ 3-এর লেখা ধাপ 1-এর খোঁজার ফল বদলে দেয়।** Alice-এর `active = false` লেখার পর "কতজন active" আর 2 না। A-এর booking লেখার পর "এই রাতে booking নেই" আর সত্য না।
+
+একজন একা চললে সমস্যা নেই, কারণ পরেরজন খোঁজার সময় আগেরজনের লেখা দেখে। দুজন একসাথে চললে দুজনেই পুরোনো ফল দেখে সিদ্ধান্ত নেয়।
+
+খেয়াল করো ধাপের ক্রম উল্টোও হতে পারে: আগে লেখো, তারপর খুঁজে দেখো নিয়ম ভাঙল কিনা, ভাঙলে rollback। একই সমস্যা: দুজনের অসমাপ্ত লেখা কেউ দেখে না, দুজনেই "ঠিক আছে" পায়।
+
+### 5. Phantom: যে row তখনো নেই, তাকে lock করা যায় না
+
+দোকানের owner ঘটনায় একটা সমাধান আছে, গত lesson-এর `SELECT … FOR UPDATE`। খোঁজার query-তেই lock নাও:
+
+```sql
+SELECT user_id FROM shop_owners
+WHERE shop_id = 7 AND active
+FOR UPDATE;
+```
+
+এখন Alice দুটো owner row-ই lock করল। Bob একই query চালাতে গেলে অপেক্ষা করে। Alice commit করলে Bob-এর query আবার চলে আর দেখে active এখন 1 জন, তাই সে থামে। কাজ হলো, কারণ খোঁজার ফল ছিল **আগে থেকে থাকা row**, আর সেগুলো lock করা গেছে।
+
+Hotel room-এ একই চেষ্টা:
+
+```sql
+SELECT id FROM bookings
+WHERE room_id = 101 AND check_in < '2026-12-22' AND check_out > '2026-12-20'
+FOR UPDATE;
+```
+
+ফল: 0টা row। `FOR UPDATE` শুধু **যে row পাওয়া গেছে** সেগুলো lock করে। কিছুই পাওয়া যায়নি, তাই কিছুই lock হয়নি। Guest B-এর একই query-ও 0টা পায়, কোনো অপেক্ষা ছাড়াই। দুজনেই insert করে।
+
+<Term name="Phantom">একটা transaction যে খোঁজার শর্তে row খুঁজেছিল, অন্য transaction-এর নতুন লেখা সেই শর্তে মেলে এমন row যোগ বা বাদ দিয়ে খোঁজার ফল বদলে দেয়; খোঁজার সময় row-টা ছিল না, তাই lock করার উপায়ও ছিল না।</Term>
+
+পার্থক্যটা মনে রাখো:
+
+- খোঁজার ফল **"এমন row আছে কি"** আর উত্তর "হ্যাঁ" হলে (owner ঘটনা): পাওয়া row lock করলেই চলে।
+- উত্তর **"নেই"** হলে, আর অন্যজন সেই "নেই"-কে "আছে" বানায় (hotel, slot, username, ledger): lock করার কিছু নেই। এটাই phantom।
+
+Snapshot isolation repeatable read-এর read-only query-তে phantom আটকায়: তোমার snapshot-এ নতুন row দেখাই যায় না। কিন্তু যখন পড়ার ফলের ওপর ভিত্তি করে **লেখা** হয়, তখন snapshot-এর স্থির ছবিই সমস্যা, কারণ ছবিটা আর বাস্তব না।
+
+### 6. সমাধান 1: নিয়মটা database-এর constraint বানাও
+
+সবচেয়ে ভরসার সমাধান: নিয়মটা app-এর `if` না রেখে database-এর **constraint** বানাও। Database সব লেখায় নিয়মটা পাহারা দেয়, আর একসাথে চলা লেখাতেও সঠিকভাবে।
+
+**Username:** `UNIQUE` constraint। দুজন একসাথে `leon` লিখলে দ্বিতীয়জন অপেক্ষা করে, প্রথমজন commit করলে দ্বিতীয়জন error পায় (PostgreSQL-এ `23505`)। App error ধরে বলে "username নেওয়া হয়ে গেছে"। আগের `SELECT` রাখতে পারো সুন্দর UX-এর জন্য (form-এ আগেই বলে দেওয়া), কিন্তু শেষ পাহারা constraint।
+
+**"একজন user-এর একটাই active cart":** <Term name="Partial Unique Index">শুধু একটা শর্ত মানা row-গুলোর ওপর বসানো unique index; যেমন শুধু active row-এ, যাতে পুরোনো বা বাতিল row যত খুশি থাকতে পারে।</Term> দিয়ে:
+
+```sql
+CREATE UNIQUE INDEX one_active_cart ON carts (user_id) WHERE status = 'active';
+```
+
+**Hotel room:** "রাত মিলে যাওয়া" unique দিয়ে বলা যায় না, কারণ দুটো booking-এর তারিখ আলাদা কিন্তু মিলে যায়। PostgreSQL-এ এর জন্য আছে <Term name="Exclusion Constraint">PostgreSQL-এর constraint যা বলে দুটো row-এর নির্দিষ্ট column-গুলো একটা operator-এ একসাথে মিলতে পারবে না; যেমন একই room আর তারিখের range overlap করবে না।</Term>:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+ALTER TABLE bookings ADD CONSTRAINT no_double_booking
+  EXCLUDE USING gist (room_id WITH =, daterange(check_in, check_out) WITH &&);
+```
+
+অর্থ: একই `room_id` (`=`) আর তারিখের range overlap (`&&`), এমন দুটো row থাকতে পারবে না। `btree_gist` extension লাগে কারণ সাধারণ সংখ্যা (`room_id`) আর range একই gist index-এ রাখতে হয়। দ্বিতীয় booking পায় error `23P01`। `daterange(check_in, check_out)` default-এ শুরুর দিন ধরে আর শেষের দিন বাদ দেয়, তাই 22 Dec-এ checkout আর 22 Dec-এ check-in মেলে না, যেটাই চাই।
+
+**Constraint-এর সীমা:** "slot-এ সর্বোচ্চ 3টা" বা "অন্তত একজন owner" কোনো সাধারণ constraint দিয়ে বলা যায় না। এগুলো গোনার নিয়ম। কেউ কেউ trigger দিয়ে গোনে, কিন্তু সাবধান: **trigger-এর ভেতরের `SELECT count(*)` একই snapshot দেখে, তাই lock ছাড়া trigger-ও একই write skew-এ পড়ে।** Trigger কাজ করে শুধু যদি ভেতরে নিচের কোনো lock-এর কৌশল থাকে।
+
+### 7. সমাধান 2: যে row-এর ওপর সিদ্ধান্ত, সেটা lock করো
+
+যখন খোঁজার ফল আগে থেকে থাকা row (owner ঘটনা), তখন `SELECT … FOR UPDATE` যথেষ্ট, যেমন ধাপ 5-এ দেখলে। শর্ত দুটো:
+
+- যে **সব** code path এই নিয়মটা মানে, সবগুলোতে একই `FOR UPDATE`।
+- Lock করতে হবে সিদ্ধান্তে যত row লাগে সব, শুধু নিজের row না। Alice যদি শুধু নিজের row lock করে, Bob শুধু নিজেরটা, তাহলে কেউ কাউকে আটকায় না।
+
+### 8. সমাধান 3: lock করার row বানিয়ে নাও (conflict materialize)
+
+যখন lock করার row নেই, তখন বানিয়ে নাও। এর নাম <Term name="Materializing Conflicts">যে phantom-এর ঝুঁকি lock করার মতো row না থাকায়, তার জন্য আগে থেকে row বানিয়ে রাখা (যেমন প্রতিটা slot বা প্রতি রাতের একটা row), যাতে সংঘাত একটা সাধারণ row lock-এ পরিণত হয়।</Term>
+
+**Delivery slot:** একটা `delivery_slots` table, প্রতি slot-এ একটা row, তাতে `booked` আর `capacity`। Order-এর সময় আগে slot row-এ atomic update:
+
+```sql
+UPDATE delivery_slots
+SET booked = booked + 1
+WHERE slot = 'fri-18' AND booked < capacity;
+-- rowCount = 1: seat পেয়েছ, এবার order INSERT করো
+-- rowCount = 0: slot full
+```
+
+এখন দুজন একই row-এ লিখছে, তাই এটা আর write skew না, সাধারণ lost update, যা গত lesson-এর atomic update সমাধান করে। দ্বিতীয়জন প্রথমজনের lock-এ অপেক্ষা করে, প্রথমজন commit করলে দ্বিতীয়জনের `WHERE booked < capacity` নতুন মান (3) দেখে, তাই 0 row বদলায়।
+
+একই transaction-এ order-এর `INSERT`। Order বাতিল হলে `booked = booked - 1`।
+
+**Hotel room (constraint ছাড়া database-এ):** একটা `room_nights` table, প্রতি room-এর প্রতি রাতের একটা row। Booking-এর আগে যে রাতগুলো লাগবে সেগুলোর row `FOR UPDATE` করো, তারপর খোঁজো আর লেখো। Guest A নেয় (101, 20 Dec) আর (101, 21 Dec)। Guest B চায় (101, 21 Dec) আর (101, 22 Dec), আর 21 Dec-এ এসে আটকায়।
+
+এটা কাজ করে, কিন্তু খরচ আছে: এই table-এর data-র কোনো ব্যবসায়িক অর্থ নেই, শুধু lock-এর জন্য। তার ওপর table আগে থেকে ভরে রাখতে হয় (প্রতি রাতে নতুন রাতের row), আর সব code path-কে জানতে হয় যে এখানে lock নিতে হবে। Concurrency-র কৌশল data model-এ ঢুকে যায়। তাই এটা শেষ উপায়গুলোর একটা; constraint বা serializable পাওয়া গেলে সেটা আগে।
+
+**Advisory lock:** row বানানোর বদলে PostgreSQL একটা সংখ্যার নামে lock দেয়:
+
+```sql
+SELECT pg_advisory_xact_lock(hashtext('slot:fri-18'));
+-- now count and insert; the lock is released at COMMIT or ROLLBACK
+```
+
+<Term name="Advisory Lock">Database-এর দেওয়া এমন একটা lock যা কোনো row বা table-এর সাথে বাঁধা না, শুধু app-এর ঠিক করা একটা নাম বা সংখ্যার; database নিজে এর অর্থ জানে না, সব code path-কে মেনে চলতে হয়।</Term> এতে table বানাতে হয় না, কিন্তু একই শর্ত: যে code path lock নিতে ভুলবে, সে race-এ পড়বে।
+
+### 9. MySQL-এর আলাদা পথ: gap lock
+
+MySQL InnoDB-র repeatable read-এ `FOR UPDATE` আর `UPDATE`/`DELETE` index-এর ওপর **range**-ও lock করে: পাওয়া row-এর সাথে তাদের মাঝের আর পাশের ফাঁকগুলোও। একে বলে <Term name="Gap Lock">MySQL InnoDB-তে index-এর দুটো মানের মাঝের ফাঁকে বসানো lock, যাতে অন্য transaction সেই ফাঁকে নতুন row insert করতে না পারে; phantom আটকানোর একটা উপায়।</Term> (row lock আর gap lock মিলে "next-key lock")।
+
+তাই MySQL-এ hotel-এর `SELECT … FOR UPDATE`, যদি `room_id`-তে index থাকে, room 101-এর ফাঁক lock করে, আর Guest B-এর insert অপেক্ষা করে। কিন্তু:
+
+- Index না থাকলে বা query index ব্যবহার না করলে অনেক বড় অংশ lock হয়, throughput পড়ে।
+- Gap lock-এ deadlock বেশি হয় (দুজন একই ফাঁক lock করে, তারপর দুজনেই insert করতে চায়)।
+- Plain `SELECT` (FOR UPDATE ছাড়া) snapshot থেকে পড়ে, কোনো lock নেয় না। তাই `FOR UPDATE` ভুলে গেলে MySQL-এও write skew।
+- Read committed level-এ MySQL বেশিরভাগ gap lock বন্ধ করে দেয়।
+
+PostgreSQL-এ gap lock নেই। সেখানে phantom আটকানোর পথ constraint, materialize বা serializable।
+
+### 10. সমাধান 4: serializable isolation
+
+শেষ আর সবচেয়ে সাধারণ সমাধান: transaction-কে `SERIALIZABLE` level-এ চালাও। Database নিশ্চয়তা দেয় যে ফল এমন হবে যেন transaction-গুলো **একটার পর একটা** চলেছে। একটার পর একটা চললে দ্বিতীয়জন সবসময় প্রথমজনের লেখা দেখে, তাই write skew অসম্ভব।
+
+PostgreSQL-এ serializable শুধু row না, **খোঁজার শর্তও** নজরে রাখে। Guest B যে "room 101, 21-23 Dec" খুঁজেছিল আর 0 পেয়েছিল, Guest A-এর insert সেই শর্তে মেলে। দুজনের একজন `40001` পায়, আর retry-তে নতুন করে খুঁজে দেখে room নেই।
+
+```ts
+await client.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
+// same SELECT count + INSERT as before, no extra locks
+await client.query('COMMIT'); // may throw 40001: retry the whole transaction
+```
+
+খরচ: abort আর retry, তাই পুরো transaction retry করার code লাগবে (<LessonLink id="m05-l12-transactions-acid" section="13. Abort হলে কী করবে: retry, কিন্তু সাবধানে" />)। এটা কীভাবে ভেতরে কাজ করে (একটার পর একটা চালানো, two-phase locking, আর PostgreSQL-এর পদ্ধতি), কোনটা কত ধীর, সেটা পরের lesson-এর পুরো বিষয়।
+
+**সাবধান, নাম দেখে ভরসা কোরো না:** Oracle-এর "serializable" আসলে snapshot isolation, তাই write skew আটকায় না। MySQL-এর serializable সব plain `SELECT`-কে lock-সহ পড়ায় বদলে দেয় (তাই gap lock দিয়ে আটকায়)। কোন database-এ নামের পেছনে কী, <LessonLink id="m05-l14-snapshot-isolation" />-এ দেখেছ।
+
+### 11. কোনটা কখন
+
+1. নিয়মটা কি unique বা overlap? **Constraint** (unique, partial unique index, exclusion)।
+2. সিদ্ধান্ত কি আগে থেকে থাকা row-এর ওপর? সেগুলো **`FOR UPDATE`**।
+3. গোনার নিয়ম, আর একটা স্বাভাবিক "পাত্র" আছে (slot, event, coupon)? সেই পাত্রের row-এ **atomic counter**।
+4. অনেক রকম জটিল নিয়ম, বা ভুলে যাওয়ার ঝুঁকি বেশি? **Serializable** আর retry।
+5. কিছুই মেলে না? **Advisory lock** বা lock-এর table।
+
+<WriteSkewLab />
+
+<LessonVideo title="Video: Write skew আর phantom, delivery slot-এ চারটা order" />
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এ "দোকানের owner" আর "Snapshot isolation"। Next চেপে দেখো: কোন ধাপে দুজনেই একই সংখ্যা দেখল? শেষে কয়জন owner?
+2. একই ঘটনায় "SELECT … FOR UPDATE"। Bob কখন অপেক্ষা শুরু করল, আর lock পাওয়ার পর কী দেখল?
+3. এবার "Hotel room" আর "SELECT … FOR UPDATE"। একই কৌশল এখানে কেন কিছু আটকাল না?
+4. "Hotel room"-এ "Lock-এর row বানানো"। Guest B কোন রাতের row-এ আটকাল?
+5. "Exclusion constraint" আর "Serializable" তুলনা করো: কোনটায় error আসে INSERT-এর সময়, কোনটায় COMMIT-এর সময়? কোনটায় app-এর SELECT-ই লাগে না?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Hotel-এর sale-এ double booking কত?** একটা hotel-এর 50টা room, Eid sale-এর এক ঘণ্টায় প্রতি room-এ গড়ে 120টা booking চেষ্টা। খোঁজা থেকে commit পর্যন্ত 0.1 s। চেষ্টা এলোমেলো সময়ে আসে (Poisson, একটা **অনুমান**), আর সরলতার জন্য ধরছি একই room-এর সব চেষ্টার রাত মিলে যায়:
+
+<Calc
+  title="এক চেষ্টার 0.1 s জানালায় একই room-এর আরেকটা চেষ্টা"
+  steps={[
+    { label: 'জানালায় গড় আগমন', expression: '(120 ÷ 3,600) × 0.1', result: '≈ 0.00333' },
+    { label: 'অন্তত একটা আসার সম্ভাবনা', expression: '1 − e^(−0.00333)', result: '≈ 0.33%' },
+    { label: 'এক ঘণ্টায় মোট চেষ্টা', expression: '50 × 120', result: '6,000' },
+    { label: 'সম্ভাব্য double booking', expression: '6,000 × 0.00333', result: '≈ 20' },
+  ]}
+/>
+
+এক ঘণ্টায় প্রায় 20টা guest-কে check-in-এ গিয়ে শুনতে হবে "room-এ আরেকজন আছে"। 0.33% শুনতে ছোট, কিন্তু sale-এর ঘণ্টায় সেটাই ঘটে।
+
+**হিসাব 2: Lock-এর table কত বড়?** Materialize করলে আগে থেকে row বানাতে হয়।
+
+<Calc
+  title="Delivery slot আর hotel-এর রাত"
+  steps={[
+    { label: 'Slot: 30 দিন × 12 slot × 5 zone', expression: '30 × 12 × 5', result: '1,800 row' },
+    { label: 'Hotel: 200 room × 365 রাত', expression: '200 × 365', result: '73,000 row' },
+    { label: 'প্রতি row ≈ 100 byte হলে', expression: '73,000 × 100 B', result: '7.3 MB' },
+  ]}
+/>
+
+Storage কোনো সমস্যা না। আসল খরচ হলো row-গুলো সময়মতো বানানোর কাজ (একটা রাতের job), আর প্রতিটা নতুন feature-এ মনে রাখা যে এই lock নিতে হবে।
+
+**হিসাব 3: Serializable-এর retry কত বাড়তি কাজ?** একটা transaction abort হওয়ার সম্ভাবনা p হলে, গড়ে চেষ্টা লাগে 1 ÷ (1 − p)।
+
+<Calc
+  title="Abort-এর হার বনাম বাড়তি কাজ"
+  steps={[
+    { label: 'সাধারণ দিনে, 5% abort', expression: '1 ÷ (1 − 0.05)', result: '≈ 1.053 গুণ' },
+    { label: 'Flash sale-এর hot slot-এ, 30% abort', expression: '1 ÷ (1 − 0.30)', result: '≈ 1.43 গুণ' },
+  ]}
+/>
+
+সাধারণ ভিড়ে 5% বাড়তি কাজ, যা প্রায় চোখে পড়ে না। কিন্তু একটা slot-এ সবাই ঝাঁপালে 43% বাড়তি, আর retry-গুলো নিজেরাই আরও সংঘাত বাড়ায়। সেখানে slot row-এর atomic counter ভালো।
+
+**হিসাব 4: Ledger-এ points দুবার খরচ।** Leon-এর 500 point, দুটো tab-এ 300 করে।
+
+<Calc
+  title="দুজনেই একই snapshot-এ balance দেখল"
+  steps={[
+    { label: 'দুজনের দেখা balance', expression: 'SUM(points)', result: '500' },
+    { label: 'যাচাই', expression: '500 ≥ 300', result: 'দুজনেই পাস' },
+    { label: 'দুটো খরচের row-এর পর', expression: '500 − 300 − 300', result: '−100' },
+  ]}
+/>
+
+এখানে কোনো row বদলায়নি, দুটো নতুন row যোগ হয়েছে: phantom। সমাধান: প্রতি user-এর একটা `wallets` row রাখো, খরচের আগে সেটা `FOR UPDATE` করো (বা তাতে `balance` রেখে `WHERE balance >= 300` দিয়ে atomic update), তারপর ledger row।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Snapshot কী ধরে আর কী ধরে না: একটা ছোট মডেল"
+  code={sicheckCode}
+  input={sicheckInput}
+  output={sicheckOutput}
+  python={sicheckPython}
+>
+
+- **Input:** তিনটা ঘটনা। প্রত্যেক transaction কী পড়ল আর কী লিখল তার তালিকা রাখে; commit-এ নিয়ম যাচাই হয়।
+- **Snapshot, lost update:** দুজনেই `stock:7` লিখেছে, তাই দ্বিতীয়জন abort। এটাই "first committer wins"।
+- **Snapshot, write skew:** একজন লিখেছে `owner:alice`, আরেকজন `owner:bob`। লেখার row আলাদা, তাই দুটো commit-ই সফল।
+- **Serializable:** এবার যাচাই হয় "আমি যা পড়েছিলাম, অন্য কেউ কি সেটা বদলে commit করেছে?" B পড়েছিল `owner:alice`, A সেটা বদলেছে, তাই B abort।
+
+কোথায় লাগে: interview-এ "snapshot isolation কেন write skew ধরে না" বোঝাতে। Database-এর আসল পদ্ধতি এর চেয়ে বিস্তারিত (পরের lesson), কিন্তু মূল পার্থক্য এটাই: write-write বনাম read-write সংঘাত।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Delivery slot: গুনে insert বনাম slot row-এ atomic update"
+  code={slotsCode}
+  input={slotsInput}
+  output={slotsOutput}
+  python={slotsPython}
+>
+
+- **Input:** SQLite in-memory database। Slot `fri-18`-এ সীমা 3, আগে থেকে 2টা order; `delivery_slots`-এ একই slot-এর row, `booked = 2`।
+- **গুনে insert:** race-এর ক্রমটা হাতে সাজানো: A আর B দুজনেই আগে গোনে (2), তারপর দুজনেই insert করে। ফল 4টা order। বাস্তবে দুটো আলাদা connection-এ snapshot isolation ঠিক এই ক্রমই তৈরি করে, কারণ কেউ কারো অসমাপ্ত insert দেখে না।
+- **Slot row + UPDATE:** প্রথমে `UPDATE delivery_slots SET booked = booked + 1 WHERE … AND booked < capacity`। A পায় 1 row (`changes = 1`), B পায় 0 row, তাই "slot full"। ফল 3টা order।
+- দুটো আলাদা connection হলে B-এর `UPDATE` A-এর row lock-এ অপেক্ষা করত, আর A commit করার পর `booked < capacity` নতুন মান (3) দেখে 0 row বদলাত: একই ফল।
+
+কোথায় লাগে: delivery slot, event-এর seat, coupon-এর সীমা, প্রতি user-এর দৈনিক সীমা: যেকোনো "সর্বোচ্চ N"।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Constraint: username আর একটাই active cart"
+  code={constraintsCode}
+  input={constraintsInput}
+  output={constraintsOutput}
+  python={constraintsPython}
+>
+
+- **Input:** `users` table-এ `username UNIQUE`; `carts` table-এ partial unique index `WHERE status = 'active'`।
+- **দুজনেই আগে দেখে "নেওয়া না":** `SELECT` দুজনকেই `false` দেয়।
+- **Insert:** প্রথমটা সফল, দ্বিতীয়টা `UNIQUE constraint failed`। App এই error ধরে সুন্দর বার্তা দেখায়।
+- **Active cart:** দ্বিতীয় tab-এর active cart আটকায়; checkout-এর পর পুরোনোটা আর active না, তাই নতুন active cart সম্ভব।
+
+কোথায় লাগে: signup, slug, coupon code, "একজনের একটাই active subscription"। PostgreSQL-এ error code `23505`, MySQL-এ `1062`, MongoDB-তে unique index-এ `E11000`।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Write skew আর phantom আটকানোর উপায়"
+  rows={[
+    {
+      option: 'Constraint (unique, partial unique, exclusion)',
+      benefits: 'Database নিজে পাহারা দেয়; app-এর কোনো code path ভুলে গেলেও কাজ করে; দ্রুত।',
+      costs: 'শুধু unique আর overlap ধরনের নিয়মে; exclusion constraint শুধু PostgreSQL-এ।',
+      chooseWhen: 'Username, slug, একটাই active জিনিস, room বা resource-এর সময় মিলে যাওয়া।',
+    },
+    {
+      option: 'SELECT … FOR UPDATE',
+      benefits: 'গত lesson-এর চেনা কৌশল; retry লাগে না।',
+      costs: 'শুধু আগে থেকে থাকা row-এ কাজ করে, phantom-এ না; সব code path-এ লাগাতে হয়।',
+      chooseWhen: 'সিদ্ধান্তের row আগে থেকে আছে (শেষ owner, শেষ admin)।',
+    },
+    {
+      option: 'Conflict materialize (slot row, atomic counter, advisory lock)',
+      benefits: 'Phantom-কে সাধারণ row lock বানায়; সব database-এ চলে; ভিড়েও retry নেই।',
+      costs: 'Lock-এর জন্য বাড়তি table আর তা ভরার কাজ; concurrency-র কৌশল data model-এ ঢোকে।',
+      chooseWhen: '"সর্বোচ্চ N" নিয়ম যার একটা স্বাভাবিক পাত্র আছে, আর hot spot-এ।',
+    },
+    {
+      option: 'Serializable isolation',
+      benefits: 'সব রকম নিয়ম একবারে; বাড়তি lock বা table মনে রাখতে হয় না।',
+      costs: 'Abort আর পুরো transaction retry; ভিড়ে অনেক বাতিল কাজ; নামের গোলমাল (Oracle)।',
+      chooseWhen: 'অনেক জটিল নিয়ম, কম ভিড়, আর retry লেখার প্রস্তুতি আছে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **E-commerce:** username আর coupon code-এ unique; delivery slot আর flash sale-এর সীমায় slot row-এর atomic counter; একটাই active cart-এ partial unique index।
+- **Booking (hotel, doctor-এর appointment, meeting room, ride):** PostgreSQL-এ exclusion constraint সবচেয়ে পরিষ্কার; MySQL-এ room-night বা seat row lock।
+- **Team আর permission:** "শেষ admin নিজেকে সরাতে পারবে না": admin row-গুলো `FOR UPDATE`।
+- **Payment আর points:** ledger-এর পাশে প্রতি user-এর একটা balance row, খরচের আগে lock।
+- **Multiplayer game:** দুজন একই সময় একই grid-এর ঘরে যাওয়া; unique constraint (game_id, x, y)।
+- **MongoDB:** unique index (partial-ও হয়, `partialFilterExpression`)। গোনার নিয়মে সমাধান একই: একটা "পাত্র" document-এ শর্তসহ `$inc` (`{ booked: { $lt: 3 } }` filter দিয়ে)।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** দুটো অভ্যাস এখনই: যেকোনো "এই নাম বা code নেওয়া কিনা দেখে insert" জায়গায় unique constraint, আর যেকোনো "গুনে দেখে insert" জায়গায় সন্দেহ। হিসাব 1 দেখায় কম traffic-এও এটা ঘটে।
+
+## সাধারণ ভুল
+
+1. **"Transaction-এ রেখেছি, তাই নিরাপদ।"** Default isolation (read committed, বা snapshot) write skew আটকায় না।
+2. **Phantom-এর জায়গায় `FOR UPDATE`।** খোঁজায় 0 row এলে কিছুই lock হয় না, PostgreSQL-এ কোনো warning-ও নেই।
+3. **শুধু app-এর `SELECT` দিয়ে unique যাচাই।** Constraint ছাড়া দুটো signup একসাথে একই নাম পায়।
+4. **Trigger দিয়ে গোনার নিয়ম, lock ছাড়া।** Trigger-ও একই snapshot দেখে, তাই একই race।
+5. **Oracle-এর "serializable" বা MySQL-এর "repeatable read"-কে পুরো সুরক্ষা ভাবা।** নামের পেছনে কী আছে, database-এর docs-এ দেখে নাও।
+6. **Serializable চালু করে retry না লেখা।** `40001` এলে user error page দেখে, বা অর্ধেক কাজ হারায়।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Write skew: দুটো transaction একই data পড়ে নিয়ম যাচাই করে, তারপর আলাদা row লেখে, আর একসাথে নিয়ম ভাঙে। Lost update এর বিশেষ রূপ, যেখানে লেখার row একই।',
+    'ছক: খোঁজো, সিদ্ধান্ত নাও, লেখো, আর লেখাটা খোঁজার ফল বদলে দেয়। Snapshot isolation শুধু একই row-এ দুটো লেখা ধরে, তাই এটা ধরে না।',
+    'Phantom: অন্যজনের নতুন row খোঁজার ফল বদলায়। খোঁজায় কিছু না পেলে FOR UPDATE কিছুই lock করে না (MySQL-এ indexed range-এ gap lock ব্যতিক্রম)।',
+    'সমাধানের ক্রম: constraint (unique, partial unique, exclusion) → আগে থেকে থাকা row-এ FOR UPDATE → lock-এর row বা atomic counter বানাও → serializable আর retry।',
+    'Trigger বা app-এর SELECT একা নিয়ম রক্ষা করে না, যদি না ভেতরে lock বা constraint থাকে।',
+  ]}
+/>
+
+## এরপর কী
+
+চারটা সমাধানের তিনটাতেই একটা ঝুঁকি থেকে যায়: কোনো একটা code path lock নিতে বা নিয়ম মানতে ভুলে গেলে race ফিরে আসে। একমাত্র serializable বলে "তুমি কিছু মনে রাখো না, আমি নিশ্চয়তা দিচ্ছি।" কিন্তু database সেটা করে কীভাবে, আর তার দাম কত? Transaction-গুলো সত্যিই একটার পর একটা চালানো, প্রতিটা পড়ায় lock নেওয়া, নাকি চলতে দিয়ে শেষে সংঘাত খোঁজা?
+
+পরের lesson: <LessonLink id="m05-l17-serializability" />।

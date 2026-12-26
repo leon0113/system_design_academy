@@ -1,0 +1,416 @@
+import { BTreeLab, DepthLab } from './diagrams';
+import { btreeCode, btreeInput, btreeOutput, btreePython, scanvsindexCode, scanvsindexInput, scanvsindexOutput, scanvsindexPython, walsplitCode, walsplitInput, walsplitOutput, walsplitPython } from './code';
+
+## আজকের সমস্যা
+
+তোমার e-commerce app-এ এখন 1 কোটি product। Admin panel-এ কেউ একটা SKU লিখে খুঁজল:
+
+```sql
+SELECT id, price FROM products WHERE sku = 'SKU-482913';
+```
+
+Table-এ কোনো index নেই। তাই database প্রথম row থেকে শেষ row পর্যন্ত **প্রতিটা row পড়ে** দেখে, sku মেলে কি না। প্রতিটা row 200 byte হলে table 2 GB। একটা SKU খুঁজতে 2 GB পড়া, প্রতিটা খোঁজায়।
+
+আগের দুই lesson-এ দুটো উত্তর দেখেছিলাম:
+
+- **Hash index:** key দিয়ে খোঁজা দ্রুত, কিন্তু সব key memory-তে আর range query চলে না।
+- **LSM-tree:** range চলে, লেখা খুব দ্রুত, কিন্তু একটা key কয়েকটা file-এ ছড়িয়ে থাকতে পারে, আর background-এ সবসময় মেলানো চলে।
+
+PostgreSQL-এ `CREATE INDEX` লিখলে কিন্তু এর কোনোটাই বানায় না। MySQL, SQLite, MongoDB-ও না। তারা বানায় **B-tree**।
+
+প্রশ্ন: **B-tree কী, কীভাবে কোটি row-এর মধ্যে মাত্র তিন-চারটা disk read-এ একটা key খুঁজে পায়, আর জায়গায় দাঁড়িয়ে data বদলানোর ঝুঁকি কীভাবে সামলায়?**
+
+## এক লাইনে উত্তর
+
+B-tree disk-কে সমান মাপের ছোট ছোট **page**-এ ভাগ করে (সাধারণত 4 থেকে 16 KB), আর page দিয়েই একটা সাজানো tree বানায়: উপরের page-গুলো শুধু সীমানা বলে কোন দিকে নামতে হবে, নিচের leaf page-এ আসল key। এক page-এ কয়েকশো child ধরে বলে 1 কোটি row-এর index মাত্র 3 level গভীর। নতুন key ঠিক leaf-এ বসে, page ভরে গেলে দুই ভাগ হয়, আর crash থেকে বাঁচাতে প্রতিটা বদল আগে WAL-এ লেখা হয়।
+
+## সহজ উদাহরণ
+
+একটা মোটা অভিধান ভাবো। "nibbana" খুঁজতে তুমি প্রথম পাতা থেকে পড়ো না।
+
+1. বইয়ের পাশে অক্ষরের ট্যাব দেখো: "N" কোথায় শুরু (root)।
+2. N-এর অংশে প্রতিটা পাতার ওপরে লেখা থাকে সেই পাতার প্রথম আর শেষ শব্দ: "nest – nice" (internal page)।
+3. সেই পাতায় গিয়ে শব্দটা পাও (leaf page)।
+
+তিনটা ধাপ, হাজার পাতার বইয়েও। B-tree ঠিক এই কাজ করে।
+
+উদাহরণ কোথায় মেলে না: অভিধান ছাপা হয়ে গেছে, নতুন শব্দ ঢোকে না। B-tree-তে প্রতিনিয়ত নতুন key আসে; পাতা ভরে গেলে সেটা দুই ভাগ করে নতুন পাতা বানাতে হয়, আর ট্যাবও বদলাতে হয়। সেই অংশটাই B-tree-র আসল কৌশল (অংশ 6)।
+
+## ধাপে ধাপে
+
+### 1. Index ছাড়া কী হয়: full table scan
+
+উপরের query-তে index না থাকলে database যা করে তার নাম <Term name="Full Table Scan">কোনো index ব্যবহার না করে table-এর প্রথম থেকে শেষ পর্যন্ত প্রতিটা row পড়ে শর্ত মেলানো; row যত বেশি, খোঁজা তত ধীর।</Term> PostgreSQL-এর `EXPLAIN`-এ এটা দেখায় `Seq Scan`, MongoDB-র `explain()`-এ `COLLSCAN`, SQLite-এ `SCAN products`।
+
+Code sample 1-এ 1,00,000 product-এর table-এ একটা SKU খোঁজা হয়েছে। Index ছাড়া database **1,00,000টা row** ছুঁয়েছে, একটা উত্তর পেতে। একটা index বানানোর পর একই query ছুঁয়েছে **1টা row**।
+
+Index বানাতে একটা লাইনই লাগে:
+
+```sql
+-- PostgreSQL, MySQL, SQLite
+CREATE INDEX idx_products_sku ON products (sku);
+```
+
+```js
+// MongoDB
+db.products.createIndex({ sku: 1 });
+```
+
+<LessonLink id="m03-l06-pagination" /> lesson-এ index-এর মানে দেখেছিলে: মূল data থেকে বানানো একটা আলাদা খোঁজার গঠন। এই lesson-এ দেখব সেই গঠনটা ভেতরে দেখতে কেমন।
+
+### 2. শুধু সাজিয়ে রাখলেই কি হয় না?
+
+একটা সাজানো তালিকায় binary search দিয়ে খোঁজা যায়: মাঝখানে দেখো, বড় হলে বাঁ অর্ধেক, ছোট হলে ডান অর্ধেক। 1 কোটি key-তে প্রায় 24 ধাপ।
+
+Disk-এ দুটো সমস্যা:
+
+1. **প্রতিটা ধাপ disk-এর আলাদা জায়গা।** Disk থেকে এক byte পড়া আর একটা পুরো 4 KB block পড়া প্রায় একই খরচ, কিন্তু binary search-এর প্রতিটা ধাপ একটা নতুন block। 27,933 page-এর একটা সাজানো file-এ binary search-এ লাগে প্রায় 15টা disk read (হিসাব 3)।
+2. **মাঝখানে নতুন key ঢোকানো।** তালিকার মাঝে একটা key বসাতে পরের সব key এক ঘর সরাতে হয়। 1 কোটি key-র file-এ সেটা অসম্ভব রকম ধীর।
+
+আগের lesson-এর LSM-tree দ্বিতীয় সমস্যার উত্তর দিয়েছিল: কখনো মাঝখানে ঢোকাও না, নতুন file লেখো। B-tree অন্য উত্তর দেয়: **তালিকাটাকে ছোট ছোট টুকরায় ভাঙো, যাতে ঢোকানোর সময় শুধু একটা ছোট টুকরা বদলায়; আর টুকরাগুলোর উপরে একটা "কোন টুকরায় কোন range" তালিকা রাখো।**
+
+### 3. Page: disk-এর মাপে টুকরা
+
+B-tree-র টুকরার নাম <Term name="Page">Disk-এর সমান মাপের একটা block (সাধারণত 4, 8 বা 16 KB), যেটা database এক বারে পুরোটা পড়ে বা লেখে; B-tree-র প্রতিটা node একটা page।</Term> PostgreSQL-এ page 8 KB, MySQL-এর InnoDB-তে 16 KB, SQLite-এ 4 KB (তিনটাই default, বদলানো যায়)।
+
+কেন সমান মাপ? Disk নিজেও data সমান মাপের block-এ রাখে আর পড়ে। Page-এর মাপ disk-এর block-এর সাথে মিললে একটা page পড়া মানে ঠিক এক বার disk-এ যাওয়া।
+
+প্রতিটা page-এর একটা ঠিকানা আছে (disk-এ কোথায় আছে)। তাই একটা page-এর ভেতরে অন্য page-এর ঠিকানা লিখে রাখা যায়, ঠিক যেমন memory-তে একটা object আরেকটার reference রাখে। এই ঠিকানা দিয়েই page-গুলো জুড়ে একটা tree হয়।
+
+আগের দুই lesson-এর সাথে পার্থক্যটা খেয়াল করো: সেখানে segment ছিল কয়েক MB-র, মাপ এক এক রকম, আর সবসময় শেষে যোগ করে লেখা। এখানে page ছোট, সব সমান, আর **একটা page জায়গায় দাঁড়িয়েই নতুন করে লেখা হয়।**
+
+### 4. Page দিয়ে tree: root থেকে leaf
+
+<Term name="B-Tree">সমান মাপের page দিয়ে বানানো একটা সাজানো, সবসময় balanced tree: উপরের page-গুলো key-র range ভাগ করে কোন child-এ নামতে হবে বলে, নিচের leaf page-এ আসল key থাকে; key খুঁজতে root থেকে leaf পর্যন্ত কয়েকটা page পড়লেই হয়।</Term>
+
+তিন রকম page:
+
+- **Root:** সবচেয়ে উপরের একটা page। প্রতিটা খোঁজা এখান থেকে শুরু।
+- **Internal page:** কয়েকটা key আর child page-এর ঠিকানা। এখানকার key আসলে **সীমানা**: দুই সীমানার মাঝের child সেই range-এর দায়িত্বে।
+- **Leaf page:** সবচেয়ে নিচে। এখানে আসল key, আর তার সাথে হয় মানটা নিজেই, নয়তো row কোথায় আছে তার ঠিকানা।
+
+উদাহরণ, 47 খোঁজা (video-তেও এটা দেখবে):
+
+1. Root-এ সীমানা `40 | 60`। 40 ≤ 47 < 60, তাই মাঝের child-এ নামো।
+2. সেই internal page-এ সীমানা `45 | 52`। 45 ≤ 47 < 52, তাই মাঝের child।
+3. Leaf page-এ `45, 47, 50`। পাওয়া গেছে।
+
+তিনটা page পড়া। প্রতিটা page-এর ভেতরে খোঁজা memory-তে, binary search দিয়ে, খুবই দ্রুত। খরচ আসে শুধু page পড়ায়।
+
+এখানে যে ধরনটা দেখছ, যেখানে আসল key আর মান শুধু leaf-এ আর উপরের page-এ শুধু সীমানা, তাকে প্রায়ই **B+ tree** বলে। আজকের প্রায় সব database এটাই ব্যবহার করে, আর সাধারণ কথায় একে B-tree-ই বলা হয়। এই lesson-এও তাই।
+
+### 5. Branching factor: কেন মাত্র 3-4 level
+
+একটা page-এ কয়টা child-এর ঠিকানা ধরে, তার নাম <Term name="Branching Factor">B-tree-র একটা page-এ কয়টা child page-এর ঠিকানা ধরে; এটা যত বড়, tree তত কম গভীর আর খোঁজায় তত কম page পড়তে হয়।</Term>
+
+8 KB-র page, প্রতিটা entry-তে 8 byte key আর 8 byte ঠিকানা, page গড়ে 70% ভরা:
+
+- এক page-এ প্রায় 358টা child।
+- Root: 1 page → 358টা child।
+- পরের level: 358টা page → 358 × 358 = 1,28,164টা child।
+- তার পরের level: 1,28,164 × 358 ≈ 4.6 কোটি entry।
+
+মানে 3 level-এ প্রায় 4.6 কোটি key ধরে যায়। 1 কোটি key-র জন্য 3 level যথেষ্ট (হিসাব 2)। 4 level-এ প্রায় 1,600 কোটি।
+
+Tree-র গভীরতা বাড়ে key-এর সংখ্যার log হারে: key 358 গুণ বাড়লে মাত্র এক level বাড়ে। তাই বেশিরভাগ database-এর index 3 বা 4 level গভীর।
+
+আরও ভালো খবর: উপরের level-গুলো খুব ছোট। Root 1 page, পরের level মাত্র 79টা page (1 কোটি key-তে)। এই 80টা page মোট 640 KB, যা database প্রায় সবসময় memory-র cache-এ রেখে দেয়। তাই বাস্তবে একটা খোঁজায় disk থেকে পড়তে হয় প্রায়ই শুধু **1টা page**: leaf।
+
+### 6. নতুন key ঢোকানো: page split
+
+**মান বদলানো** (key আছে, শুধু মান নতুন): key-র leaf page খোঁজো, page-এর ভেতরে মান বদলাও, পুরো page আবার একই জায়গায় লেখো। Page-এর ঠিকানা বদলায়নি, তাই অন্য কোনো page-এ কিছু বদলাতে হয় না।
+
+**নতুন key ঢোকানো:**
+
+1. Root থেকে নেমে যে leaf-এর range-এ key পড়ে সেটা খোঁজো।
+2. Page-এ জায়গা থাকলে সাজানো জায়গায় বসাও, page আবার লেখো। শেষ।
+3. জায়গা না থাকলে হয় <Term name="Page Split">ভরা page-এ নতুন key ঢোকাতে গিয়ে page-টাকে দুটো প্রায় অর্ধেক-ভরা page-এ ভাগ করা আর parent page-এ নতুন সীমানা যোগ করা; এভাবেই B-tree বড় হয়।</Term> Page-এর key-গুলো দুই ভাগ: বাঁ অর্ধেক পুরোনো page-এ থাকে, ডান অর্ধেক যায় একটা নতুন page-এ।
+4. Parent page-এ নতুন page-এর ঠিকানা আর তার সীমানা (ডান page-এর প্রথম key) যোগ করো।
+5. Parent-ও যদি ভরা থাকে, সেটাও একইভাবে ভাগ হয়, আর সীমানা আরও উপরে ওঠে।
+6. ভাগ যদি root পর্যন্ত পৌঁছায়, root নিজে দুই ভাগ হয় আর তাদের উপরে একটা নতুন root বসে। **শুধু এভাবেই tree-র উচ্চতা বাড়ে।**
+
+শেষ লাইনটা গুরুত্বপূর্ণ। Tree নিচে না, **উপরে** বাড়ে। তাই সব leaf সবসময় root থেকে সমান দূরে। একেই বলে tree **balanced**: কোনো key খুঁজতে অন্য key-এর চেয়ে বেশি page পড়তে হয় না।
+
+একটা split-এ অন্তত তিনটা page লিখতে হয়: পুরোনো page (এখন অর্ধেক), নতুন page আর parent। এই কথাটা পরের অংশে কাজে লাগবে।
+
+**মুছে ফেলা:** key-টা leaf থেকে সরাও। Page খুব খালি হয়ে গেলে পাশের page থেকে key ধার নেওয়া বা দুটো page মিলিয়ে এক করা যায়, তবে সেটা ঢোকানোর চেয়ে জটিল। অনেক database তাই আধখালি page রেখে দেয় আর পরে আলাদা কাজে (PostgreSQL-এ `VACUUM`, দরকারে `REINDEX`) জায়গা গুছায়।
+
+### 7. জায়গায় লেখার ঝুঁকি: crash আর WAL
+
+LSM-tree কখনো পুরোনো file বদলায় না। B-tree-র মূল কাজই হলো **একটা page-কে disk-এর একই জায়গায় নতুন করে লেখা**। দুটো বিপদ আছে।
+
+**বিপদ 1: কয়েকটা page-এর মাঝপথে crash।** Split-এ তিনটা page লিখতে হয়। ধরো প্রথম দুটো লেখা হলো, তারপর বিদ্যুৎ চলে গেল। পুরোনো page এখন অর্ধেক, নতুন page-এ বাকি অর্ধেক, কিন্তু parent এখনো পুরোনো, সে নতুন page-এর কথা জানে না। নতুন page হয়ে গেল **orphan**: disk-এ আছে, কিন্তু tree থেকে সেখানে পৌঁছানোর পথ নেই। Code sample 3-এ ঠিক এটা হয়েছে: key 30 আর 40 আর খুঁজে পাওয়া যায় না।
+
+**বিপদ 2: একটা page-এর মাঝপথে crash।** 8 KB-র page লিখতে গিয়ে disk হয়তো প্রথম 4 KB লিখল, বাকিটা না। Page-এর অর্ধেক নতুন, অর্ধেক পুরোনো: পুরো page নষ্ট।
+
+সমাধান আগের lesson-এর <Term name="Write-Ahead Log">Data-র আসল জায়গায় কোনো বদল করার আগে সেই বদলের কথা disk-এর একটা append-only file-এ লিখে রাখা; crash-এর পর এই log আবার চালিয়ে হারানো কাজ ফিরিয়ে আনা যায়। সংক্ষেপে WAL।</Term> সেখানে এটা memtable বাঁচাত, এখানে বাঁচায় tree-র page:
+
+1. কোনো page বদলানোর **আগে** বদলের পুরো বিবরণ WAL-এর শেষে যোগ করো, আর নিশ্চিত হও যে সেটা সত্যিই disk-এ পৌঁছেছে।
+2. তারপর আসল page-গুলো বদলাও, ধীরে-সুস্থে।
+3. Crash-এর পর restart-এ WAL পড়ো। যে বদল log-এ সম্পূর্ণ আছে কিন্তু page-এ পৌঁছায়নি, সেটা আবার চালাও (redo)।
+
+WAL নিজে append-only, তাই সেটা লেখা দ্রুত আর মাঝপথে crash হলেও আগের অংশ নিরাপদ। শেষের অসম্পূর্ণ record checksum দিয়ে ধরা পড়ে আর বাদ যায়, ঠিক আগের lesson-এর মতো। Code sample 3-এর দ্বিতীয় আর তৃতীয় অংশে দেখবে: log-এ commit চিহ্ন থাকলে replay করে tree পুরো ঠিক হয়; commit চিহ্নের আগে crash হলে log উপেক্ষা হয়, tree থাকে পুরোনো কিন্তু অক্ষত অবস্থায়।
+
+দ্বিতীয় বিপদের জন্য database-গুলো আরেকটা কাজ করে: checkpoint-এর পর কোনো page প্রথমবার বদলালে **পুরো page-এর copy** WAL-এ লিখে রাখে (PostgreSQL-এ `full_page_writes`)। MySQL-এর InnoDB একই কাজ করে আলাদা একটা জায়গায় page আগে লিখে (doublewrite buffer)। আধখানা লেখা page পাওয়া গেলে সেই copy থেকে পুরোটা ফেরত আসে।
+
+Replication lesson-এ দেখবে, এই একই WAL অন্য server-এ পাঠিয়ে replica বানানো হয় (<LessonLink id="m05-l19-leader-follower-replication" />)।
+
+### 8. একসাথে অনেক request: latch
+
+তোমার Node.js app-এর অনেক request একসাথে database-এ যায়, আর database অনেক thread-এ সেগুলো চালায়। এক thread একটা page split করছে, ঠিক তখন আরেক thread সেই page পড়ছে। দ্বিতীয় thread হয়তো অর্ধেক-ভাগ-হওয়া page দেখবে: key আছে বলে ভাবল, কিন্তু সেটা ইতিমধ্যে নতুন page-এ চলে গেছে।
+
+তাই B-tree প্রতিটা page পড়া বা বদলানোর সময় একটা খুব হালকা, খুব অল্প সময়ের lock নেয়। এর নাম <Term name="Latch">Database-এর ভেতরের একটা হালকা, কয়েক microsecond-এর lock, যা একসাথে অনেক thread একই page পড়া-বদলানোর সময় page-কে অর্ধেক-বদলানো অবস্থায় দেখা থেকে বাঁচায়; transaction-এর lock থেকে আলাদা।</Term>
+
+Latch আর transaction-এর lock এক জিনিস না। Latch রাখা হয় এক page-এর এক মুহূর্তের কাজের জন্য, আর তোমার code এটা কখনো দেখে না। Transaction-এর lock (যেমন দুই user একই seat book করা) থাকে পুরো transaction জুড়ে; সেটা আসবে <LessonLink id="m05-l15-lost-updates-locking" />-এ।
+
+LSM-tree-তে এই ঝামেলা কম: file কখনো বদলায় না, তাই পড়ার সময় কেউ সেটা ভাঙতে পারে না। Compaction নতুন file বানিয়ে এক মুহূর্তে পুরোনোগুলোর জায়গায় বসিয়ে দেয়।
+
+### 9. Range query: leaf থেকে leaf
+
+`WHERE price BETWEEN 500 AND 800` বা `ORDER BY created_at LIMIT 20`: এমন query-তে একটা key না, পরপর অনেকগুলো লাগে।
+
+B-tree-তে প্রতিটা leaf page তার ডান পাশের leaf-এর ঠিকানাও রাখে। তাই:
+
+1. Range-এর প্রথম key-র জন্য root থেকে leaf পর্যন্ত নামো (3-4 page)।
+2. তারপর উপরে না ফিরে leaf থেকে পাশের leaf-এ যাও, যতক্ষণ না key range পার হয়।
+
+Code sample 2-এ 99,501 key-র tree-তে 1,029টা key-এর একটা range পড়তে লেগেছে মোট 18টা page: নামতে 3টা, তারপর 15টা পাশের leaf।
+
+এটাই hash index-এর সাথে বড় পার্থক্য: সাজানো ক্রম আছে বলে range আর `ORDER BY` সরাসরি index থেকেই চলে। <LessonLink id="m03-l06-pagination" />-এর cursor pagination ঠিক এই কারণেই দ্রুত: `WHERE id > :cursor ORDER BY id LIMIT 20` মানে একবার নামা আর পাশে পাশে 20টা key।
+
+একটা সমস্যা: leaf page-গুলো disk-এ পাশাপাশি থাকবে এমন কোনো নিশ্চয়তা নেই। Split-এর সময় নতুন page যেখানে খালি জায়গা পায় সেখানে বসে। তাই key-র ক্রমে পাশের leaf disk-এ হয়তো অনেক দূরে, আর বড় range পড়তে প্রতিটা page-এ আলাদা করে disk-এ যেতে হতে পারে। অনেক database leaf-গুলো disk-এ ক্রমে রাখার চেষ্টা করে, কিন্তু tree বাড়তে থাকলে সেটা ধরে রাখা কঠিন। LSM-tree-তে compaction পুরো file নতুন করে লেখে, তাই সেখানে পাশের key disk-এও পাশাপাশি থাকে।
+
+### 10. বছরের পর বছর ধরে আসা উন্নতি
+
+B-tree 1970-এর দশকের শুরু থেকে আছে, তাই অনেক উন্নতি জমেছে। কয়েকটা জানা দরকার:
+
+- **জায়গায় লেখার বদলে নতুন copy।** কিছু database (যেমন LMDB) একটা page বদলাতে সেটা নতুন জায়গায় লেখে, তারপর parent-এর একটা নতুন copy বানায় যেটা নতুন page দেখায়, এভাবে root পর্যন্ত। এর নাম <Term name="Copy-on-Write">কোনো data জায়গায় বদলানোর বদলে বদলানো রূপটা নতুন জায়গায় লেখা আর পুরোনোটা অক্ষত রাখা; B-tree-তে এতে crash-এর পর পুরোনো tree সবসময় ঠিক থাকে আর পাঠকরা পুরোনো রূপ পড়তে পারে।</Term> Crash হলে পুরোনো root এখনো পুরোনো, অক্ষত tree দেখায়, তাই WAL লাগে না। আর যে পাঠক পুরোনো root ধরে আছে সে একটা স্থির ছবি দেখে; এই ধারণা <LessonLink id="m05-l14-snapshot-isolation" />-এ আবার আসবে।
+- **সীমানা ছোট করে লেখা।** Internal page-এর key শুধু সীমানা, তাই পুরো key রাখার দরকার নেই। `electronics:phone:samsung` আর `electronics:tv:sony`-এর মাঝের সীমানা হিসেবে `electronics:t` যথেষ্ট। ছোট key মানে এক page-এ বেশি child, বেশি branching factor, কম level।
+- **পাশের leaf-এর ঠিকানা।** অংশ 9-এর range scan এটার ওপরই দাঁড়িয়ে।
+- **Leaf-গুলো disk-এ ক্রমে রাখার চেষ্টা,** যাতে range-এ disk-এ বারবার লাফাতে না হয়।
+- **LSM থেকে ধার করা ধারণা।** কিছু B-tree ধরন (যেমন fractal tree) বদলগুলো প্রথমে উপরের page-এ জমিয়ে রাখে, পরে একসাথে নিচে নামায়, যাতে এলোমেলো লেখা কমে।
+
+### 11. প্রতিটা index-এর একটা দাম আছে
+
+Index খোঁজা দ্রুত করে, কিন্তু বিনামূল্যে না:
+
+- **প্রতিটা লেখায় প্রতিটা index বদলায়।** `products` table-এ 4টা index থাকলে একটা নতুন product insert মানে table-এ লেখা আর 4টা আলাদা B-tree-তে key ঢোকানো, প্রতিটা নিজের page split আর WAL সহ।
+- **একটা ছোট বদলে পুরো page লেখা।** 16 byte-এর একটা entry বদলাতে 8 KB-র পুরো page লিখতে হয়, সাথে WAL-এ বিবরণ।
+- **জায়গা।** 1 কোটি row-এ একটা ছোট key-এর index-ও প্রায় 229.5 MB (হিসাব 2)।
+
+তাই "সব column-এ index দাও" ভুল নিয়ম। যে query সত্যিই চলে আর ধীর, তার জন্য index। কোন query কোন index ব্যবহার করছে আর কোনটা করছে না, সেটা `EXPLAIN` দিয়ে দেখা আসবে <LessonLink id="m05-l11-query-optimization" />-এ।
+
+<LessonVideo title="Video: B-tree কীভাবে খোঁজে, ভাগ হয় আর crash থেকে বাঁচে" />
+
+<BTreeLab />
+
+<DepthLab />
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা video আর দুটো lab।
+
+1. B-tree lab-এ 25 ঢোকাও। কোন page-এ গেল, কয়টা page আবার লেখা হলো? এখন 35 ঢোকাও। এবার কী হলো, কেন?
+2. 1, 2, 3, 4, 5 পরপর ঢোকাও। Tree-র উচ্চতা কখন বাড়ল? নতুন root কোথায় তৈরি হলো, উপরে না নিচে?
+3. যেকোনো page-এ চাপ দাও। Root, internal আর leaf-এর কাজ কী, আর root নষ্ট হলে কী হবে?
+4. খোঁজার key বদলাও। সব key-তে কি সমান সংখ্যক page পড়তে হয়?
+5. Range query চালু করো। নামতে কয়টা page, তারপর পাশে কয়টা leaf?
+6. Depth lab-এ 1 কোটি থেকে 100 কোটি row করো। Level কত বাড়ল? Index-এর মাপ কত বাড়ল?
+7. Key-এর মাপ 8 থেকে 128 byte করো। Branching factor আর level-এর কী হলো? কেন লম্বা string-এর (যেমন UUID string বা email) index একটু বেশি গভীর হয়?
+8. উপরের 2 level memory-তে রাখো। কত memory লাগল, আর কয়টা disk read বাকি থাকল?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: full scan বনাম index।** 1 কোটি product, প্রতিটা row 200 byte। SSD থেকে পরপর পড়া প্রায় 1 GB প্রতি সেকেন্ড, আর এলোমেলো জায়গার একটা page পড়া প্রায় 100 µs (M01-এর latency ladder)।
+
+<Calc
+  title="একটা SKU খোঁজা: পুরো table বনাম B-tree"
+  steps={[
+    { label: 'Table-এর মাপ', expression: '1,00,00,000 × 200 byte', result: '2,00,00,00,000 byte = 2 GB' },
+    { label: 'Full table scan', expression: '2 GB ÷ 1 GB প্রতি সেকেন্ড', result: '≈ 2 সেকেন্ড' },
+    { label: 'B-tree (3 level) + row-টা পড়া', expression: '(3 + 1) × 100 µs', result: '400 µs = 0.4 ms' },
+    { label: 'অনুপাত', expression: '2,000 ms ÷ 0.4 ms', result: '5,000 গুণ দ্রুত' },
+  ]}
+/>
+
+আর এটা এক user-এর এক খোঁজা। প্রতি সেকেন্ডে 100টা এমন query এলে full scan-এ database-এর 200 সেকেন্ডের কাজ জমে প্রতি সেকেন্ডে: অসম্ভব।
+
+**হিসাব 2: 1 কোটি key-র B-tree কত বড়, কত গভীর।** 8 KB page, page গড়ে 70% ভরা, প্রতিটা entry 16 byte (8 byte key + 8 byte ঠিকানা)।
+
+<Calc
+  title="Branching factor থেকে level"
+  steps={[
+    { label: 'এক page-এ ব্যবহারযোগ্য জায়গা', expression: '8,192 × 0.7', result: '5,734 byte' },
+    { label: 'এক page-এ entry (branching factor)', expression: '5,734 ÷ 16', result: '358টা' },
+    { label: 'Leaf page', expression: '1,00,00,000 ÷ 358 (উপরে round)', result: '27,933টা' },
+    { label: 'Internal page', expression: '27,933 ÷ 358 (উপরে round)', result: '79টা' },
+    { label: 'Root', expression: '79 ÷ 358 (উপরে round)', result: '1টা → মোট 3 level' },
+    { label: 'Index-এর মোট মাপ', expression: '(27,933 + 79 + 1) × 8 KB', result: '28,013 × 8,192 ≈ 229.5 MB' },
+    { label: 'উপরের 2 level memory-তে', expression: '(1 + 79) × 8,192', result: '6,55,360 byte = 640 KB' },
+  ]}
+/>
+
+640 KB memory দিয়ে প্রতিটা খোঁজা 3টা disk read থেকে 1টায় নামে। পুরো index 229.5 MB-ও আজকের server-এর RAM-এ ধরে যায়; তখন disk read শূন্য। Database-গুলো তাই index-এর page cache-এ রাখতে সবচেয়ে বেশি আগ্রহী (PostgreSQL-এ `shared_buffers`, MongoDB-তে WiredTiger cache)।
+
+**হিসাব 3: B-tree বনাম সাজানো file-এ binary search।** একই 27,933টা leaf page, কিন্তু উপরের level নেই, শুধু সাজানো file।
+
+<Calc
+  title="এক খোঁজায় disk read"
+  steps={[
+    { label: 'Binary search', expression: 'log₂(27,933) = 14.77, উপরে round', result: '15টা read' },
+    { label: 'B-tree', expression: 'level-এর সংখ্যা', result: '3টা read' },
+    { label: 'B-tree, উপরের 2 level cache-এ', expression: '3 − 2', result: '1টা read' },
+    { label: 'SSD-তে সময়', expression: '15 × 100 µs বনাম 1 × 100 µs', result: '1.5 ms বনাম 0.1 ms' },
+  ]}
+/>
+
+পার্থক্যের কারণ: binary search প্রতি ধাপে বাকি জায়গা 2 ভাগ করে, B-tree প্রতি ধাপে 358 ভাগ।
+
+**হিসাব 4: একটা ছোট বদলের আসল লেখা।** একটা product-এর stock বদলানো, যার ফলে একটা index-এর একটা 16 byte entry বদলায়।
+
+<Calc
+  title="16 byte বদলাতে কত byte লেখা"
+  steps={[
+    { label: 'Page আবার লেখা', expression: '1 page', result: '8,192 byte' },
+    { label: 'অনুপাত', expression: '8,192 ÷ 16', result: '512 গুণ' },
+    { label: 'Split হলে', expression: '3 page × 8,192', result: '24,576 byte' },
+  ]}
+/>
+
+বাস্তবে database একই page-এর অনেক বদল memory-তে জমিয়ে একবারে লেখে, তাই গড়ে অনুপাত এত খারাপ না। তবু এই "অল্প বদলে অনেক লেখা" B-tree আর LSM-tree-র তুলনার মূল বিষয়: <LessonLink id="m05-l10-index-types" />-এ।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Index ছাড়া আর index দিয়ে: database কয়টা row ছোঁয়"
+  code={scanvsindexCode}
+  input={scanvsindexInput}
+  output={scanvsindexOutput}
+  python={scanvsindexPython}
+>
+
+- **Input:** 1,00,000 product, এলোমেলো SKU; id 77777-এর SKU খোঁজা।
+- **Index ছাড়া:** plan `SCAN products`, ছুঁয়েছে 1,00,000টা row।
+- **`CREATE INDEX`-এর পর:** plan `SEARCH products USING INDEX idx_products_sku (sku=?)`, ছুঁয়েছে 1টা row।
+- **Range:** `SKU-500000` থেকে `SKU-500999`: 95টা row, ছুঁয়েছে ঠিক 95টা; index সাজানো বলে range-এর বাইরের কিছু দেখতে হয়নি।
+
+কোথায় লাগে: প্রতিটা নতুন query-র আগে `EXPLAIN` দেখার অভ্যাস। PostgreSQL-এ `EXPLAIN ANALYZE SELECT ...`, MongoDB-তে `db.products.find({ sku: '...' }).explain('executionStats')`; সেখানে `totalDocsExamined` ঠিক এই "কয়টা row ছুঁয়েছে" সংখ্যা।
+
+</CodeSample>
+
+<CodeSample
+  title="2. একটা B+ tree: split, উচ্চতা, page পড়া, range"
+  code={btreeCode}
+  input={btreeInput}
+  output={btreeOutput}
+  python={btreePython}
+>
+
+- **Input:** প্রতি page-এ বড়জোর 100 key; 1,00,000টা এলোমেলো key (99,501টা আলাদা), তারপর আলাদা একটা tree-তে 1 থেকে 1,00,000 পরপর।
+- **এলোমেলো ক্রম:** 1,481টা split, উচ্চতা 3, 19টা internal আর 1,465টা leaf page, leaf গড়ে 67.9% ভরা।
+- **খোঁজা:** যেকোনো key-তে ঠিক 3টা page (উচ্চতার সমান)।
+- **Range:** 1,029টা key, 18টা page।
+- **পরপর ক্রম:** leaf মাত্র 51.0% ভরা, 1,960টা leaf; একই key-তে প্রায় 34% বেশি page।
+
+শেষ ফলটা কেন: পরপর বাড়তে থাকা key (যেমন auto-increment id বা সময়) সবসময় একদম ডানের leaf-এ যায়। সেটা ভাগ হলে বাঁ অর্ধেকে আর কখনো কিছু আসে না, অর্ধেক খালি থেকে যায়। আসল database-গুলো এটা জানে: ডানের শেষ page ভাগ করার সময় বাঁ page প্রায় ভরা রেখে দেয়, যাতে জায়গা নষ্ট না হয়।
+
+কোথায় লাগে: সরাসরি B-tree লিখবে না। কিন্তু "কেন index-এর মাপ data-র চেয়ে এত বড় দেখাচ্ছে" বা "কেন এলোমেলো UUID primary key-তে insert ধীর" (প্রতিটা insert আলাদা leaf-এ, cache-এ না থাকা page-এ) এসব বুঝতে এই ছবিটা লাগে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Split-এর মাঝপথে crash: WAL ছাড়া আর WAL দিয়ে"
+  code={walsplitCode}
+  input={walsplitInput}
+  output={walsplitOutput}
+  python={walsplitPython}
+>
+
+- **Input:** root (page 1) আর দুটো leaf; প্রতি page-এ বড়জোর 4 key। ভরা leaf-এ 25 ঢোকাতে 3টা page লিখতে হবে: leaf 2, নতুন page 4, parent page 1।
+- **WAL ছাড়া, 2টা লেখার পর crash:** page 4 orphan, পুরোনো key 30 আর 40 হারিয়ে গেছে।
+- **WAL দিয়ে, একই জায়গায় crash, তারপর replay:** সব key আছে, নতুন 25-ও।
+- **Commit চিহ্নের আগে crash:** log উপেক্ষা, tree পুরোনো কিন্তু অক্ষত; client-কে তখনো "OK" বলা হয়নি, তাই কিছু হারায়নি।
+
+কোথায় লাগে: PostgreSQL-এ `synchronous_commit` বা MongoDB-তে write concern `j: true` এই প্রশ্নেরই উত্তর দেয়: client-কে "OK" বলার আগে WAL কি সত্যিই disk-এ পৌঁছেছে?
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="একটা key কীভাবে খুঁজবে"
+  rows={[
+    {
+      option: 'কোনো index নেই (full table scan)',
+      benefits: 'লেখায় বাড়তি খরচ নেই; বাড়তি জায়গা নেই।',
+      costs: 'প্রতিটা খোঁজা পুরো table পড়ে; row বাড়লে খোঁজা সমান হারে ধীর।',
+      chooseWhen: 'Table খুব ছোট (কয়েক হাজার row), বা query প্রায় সব row-ই চায় (report)।',
+    },
+    {
+      option: 'Hash index',
+      benefits: 'নির্দিষ্ট key-তে একটা read।',
+      costs: 'Range আর ORDER BY চলে না; অনেক engine-এ সব key memory-তে।',
+      chooseWhen: 'শুধু exact match, key বেশি না; যেমন Redis-এর ভেতরের dict বা Bitcask।',
+    },
+    {
+      option: 'B-tree',
+      benefits: '3-4 page-এ যেকোনো key; range আর ORDER BY চলে; প্রতিটা key একটাই জায়গায়, পড়ার সময় অনুমানযোগ্য।',
+      costs: 'প্রতিটা লেখা এলোমেলো জায়গায় page বদলায়; প্রতিটা index লেখার খরচ বাড়ায়; WAL আর latch-এর জটিলতা।',
+      chooseWhen: 'সাধারণ OLTP app: PostgreSQL, MySQL, MongoDB, SQLite-এর default।',
+    },
+    {
+      option: 'LSM-tree (আগের lesson)',
+      benefits: 'লেখা সবসময় পরপর, খুব দ্রুত; জায়গা কম।',
+      costs: 'পড়া কয়েক file ছুঁতে পারে; background compaction।',
+      chooseWhen: 'লেখা অনেক বেশি: log, event, metric, Cassandra-র মতো system।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **PostgreSQL:** `CREATE INDEX` লিখলে default-এ B-tree (`USING btree`)। Primary key আর `UNIQUE` constraint নিজে থেকেই একটা B-tree index বানায়।
+- **MySQL (InnoDB):** সব index B+ tree, 16 KB page; table-এর row নিজেই primary key-র B-tree-র leaf-এ থাকে (এর মানে আর প্রভাব <LessonLink id="m05-l10-index-types" />-এ)।
+- **MongoDB:** প্রতিটা collection-এ `_id`-এর একটা index নিজে থেকে থাকে; `createIndex` দিয়ে বানানো index-ও B-tree।
+- **SQLite:** table আর index দুটোই B-tree; mobile app-এর local database-এও তাই।
+- **তোমার app-এ:** login-এ `WHERE email = ?`, order তালিকায় `WHERE user_id = ? ORDER BY created_at DESC`, product-এ `WHERE sku = ?`: প্রতিটা ঘন ঘন চলা খোঁজার পেছনে একটা B-tree index লাগে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, প্রথম দিন থেকেই, অন্তত ঘন ঘন চলা খোঁজার column-গুলোতে। কয়েক হাজার row-এ পার্থক্য চোখে পড়ে না, তাই অনেকে ভুলে যায়; তারপর row লাখে পৌঁছালে হঠাৎ সব page ধীর। B-tree নিজে বানাতে হবে না, কিন্তু কোথায় index দেবে আর কোথায় দেবে না, সেই সিদ্ধান্ত তোমার।
+
+## সাধারণ ভুল
+
+1. **ঘন ঘন চলা খোঁজায় index না দেওয়া।** Development-এ 500 row-এ সব দ্রুত, production-এ 50 লাখ row-এ একই query কয়েক সেকেন্ড।
+2. **সব column-এ index দেওয়া।** প্রতিটা insert আর update প্রতিটা index বদলায়; লেখা ধীর হয়, disk আর memory ভরে।
+3. **Index দিয়েছি, তাই query দ্রুত হবেই ভাবা।** `WHERE LOWER(email) = ?` বা `WHERE price + 0 > 100`-এর মতো লেখায় database সাধারণ index ব্যবহার করতে পারে না। `EXPLAIN` না দেখে নিশ্চিত হয়ো না।
+4. **Latch আর transaction lock গুলিয়ে ফেলা।** Latch database-এর ভেতরের এক মুহূর্তের জিনিস; তোমার দুই request-এর সংঘর্ষ সামলায় transaction lock।
+5. **WAL fsync বন্ধ করে লেখা "দ্রুত" করা।** Benchmark ভালো দেখায়, কিন্তু crash-এ "OK" পাওয়া লেখাও হারাতে পারে, এমনকি index নষ্ট হতে পারে।
+6. **এলোমেলো key-কে বিনামূল্যে ভাবা।** এলোমেলো UUID বা hash-এর মতো key প্রতিটা insert-এ আলাদা leaf ছোঁয়, cache-এ কম ধরে, page আধখালি রাখে; পরপর বাড়া key-তে নতুন লেখা একই কয়েকটা page-এ পড়ে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Index না থাকলে database পুরো table পড়ে (full table scan); B-tree index দিয়ে 1 কোটি row-এও খোঁজা 3-4টা page।',
+    'B-tree = সমান মাপের page-এর সাজানো tree: root আর internal page শুধু সীমানা বলে, leaf page-এ আসল key; প্রতিটা page পাশের leaf-এর ঠিকানাও রাখে, তাই range চলে।',
+    'Branching factor কয়েকশো, তাই level বাড়ে log হারে: 1 কোটি key-তে 3 level; উপরের level ছোট, memory-তে থাকে, তাই প্রায়ই disk read মাত্র 1টা।',
+    'নতুন key leaf-এ বসে; page ভরা হলে দুই ভাগ হয় আর সীমানা parent-এ ওঠে; root ভাগ হলে tree উপরে বাড়ে, তাই সবসময় balanced।',
+    'জায়গায় page লেখার ঝুঁকি সামলায় WAL (আগে log, তারপর page) আর একসাথে অনেক thread-কে সামলায় latch।',
+    'প্রতিটা index লেখা ধীর করে আর জায়গা নেয়: শুধু সত্যিকারের ধীর, ঘন ঘন চলা query-র জন্য index দাও।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন দুটো বড় storage engine জানো: LSM-tree (সবসময় নতুন file, background-এ মেলানো) আর B-tree (জায়গায় page বদলানো)। কোনটা কখন ভালো? কোনটায় লেখা বেশি বাড়ে, কোনটায় পড়া অনুমানযোগ্য, কোনটায় হঠাৎ latency বাড়ে?
+
+আর এতক্ষণ একটা column-এ index দেখেছি। কিন্তু `WHERE user_id = ? ORDER BY created_at`-এর মতো দুই column-এর খোঁজা, index-এর ভেতরেই row রেখে দেওয়া, বা পুরো row না পড়ে শুধু index থেকেই উত্তর দেওয়া: এগুলো কীভাবে হয়?
+
+পরের lesson: <LessonLink id="m05-l10-index-types" />।

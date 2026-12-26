@@ -1,0 +1,392 @@
+import { RetentionLab, WideColumnExplorer } from './diagrams';
+import { kvCode, kvInput, kvOutput, kvPython, timeseriesCode, timeseriesInput, timeseriesOutput, timeseriesPython, widecolumnCode, widecolumnInput, widecolumnOutput, widecolumnPython } from './code';
+
+## আজকের সমস্যা
+
+দোকান বড় হচ্ছে, আর তিন ধরনের নতুন data জমছে। তিনটারই প্রশ্ন খুব একঘেয়ে, কিন্তু পরিমাণ বিশাল।
+
+- **Cart আর session:** 2 লাখ user একসাথে online। প্রতিটা page load-এ "এই user-এর cart দাও", "এই session কার"। আধা ঘণ্টা কিছু না করলে cart মুছে যাবে। কখনো JOIN লাগে না, শুধু id দিয়ে খোঁজা।
+- **Activity আর order history:** প্রতিটা product দেখা, cart-এ যোগ, order: সব event হিসেবে জমে। Sale-এর দিন প্রতি সেকেন্ডে 5,000টা লেখা। প্রশ্ন প্রায় সবসময় একটাই: "এই customer-এর শেষ 20টা activity"।
+- **Metrics:** প্রতিটা server-এর CPU আর memory প্রতি 10 সেকেন্ডে, প্রতি মিনিটে কতজন কোন product দেখছে। প্রশ্ন: "গত এক ঘণ্টার graph দাও", "গত মাসে প্রতিদিনের সর্বোচ্চ"।
+
+সবকিছু PostgreSQL-এ রাখা যায়, আর ছোট অবস্থায় সেটাই ঠিক। কিন্তু data আর লেখার গতি বাড়লে প্রশ্ন আসে: **যে data-র প্রশ্ন আগে থেকেই জানা আর সরল, তার জন্য কি এমন database আছে যা ঠিক সেই প্রশ্নের জন্য তৈরি, আর বাকি সব বাদ দিয়ে বেশি দ্রুত?**
+
+## এক লাইনে উত্তর
+
+তিনটা পরিবার, তিন ধরনের সরল প্রশ্নের জন্য। **Key-value store** শুধু key দিয়ে মান রাখে আর ফেরত দেয়। **Wide-column database** data-কে partition key দিয়ে ভাগ করে আর প্রতিটা ভাগের ভেতরে একটা ক্রমে সাজিয়ে রাখে, তাই "এই customer-এর শেষ 20টা" এক জায়গা থেকে পরপর পড়া যায়। **Time-series database** সময়ের সাথে আসা মাপ রাখে, পুরোনো data-কে গড়ে ছোট করে আর মেয়াদ শেষে মুছে দেয়। তিনটাই যা বাদ দেয় (যেকোনো প্রশ্নের স্বাধীনতা), তার বদলে পায় গতি আর বিশাল পরিমাণ সামলানোর ক্ষমতা।
+
+## সহজ উদাহরণ
+
+**Key-value:** shopping mall-এর locker। Locker নম্বর জানলে এক মুহূর্তে খুলে ব্যাগ পাও। কিন্তু কেউ যদি জিজ্ঞেস করে "কোন locker-এ লাল ব্যাগ আছে?", প্রতিটা locker খুলে দেখতে হবে। Locker ভেতরের জিনিস চেনে না, শুধু নম্বর চেনে।
+
+**Wide-column:** ব্যাংকের পুরোনো খাতা। প্রতিটা customer-এর আলাদা পাতা (partition), আর পাতায় লেনদেনগুলো তারিখ ধরে পরপর লেখা। "করিমের মার্চ মাসের লেনদেন" চাইলে করিমের পাতা খুলে মার্চের অংশটা পড়লেই হলো। কিন্তু "সব customer-এর মধ্যে 10,000 টাকার বেশি লেনদেন" চাইলে সব পাতা উল্টাতে হবে।
+
+**Time-series:** বিদ্যুতের মিটার। প্রতি মাসে একটা reading, সবসময় শেষে যোগ হয়, পুরোনোটা কেউ বদলায় না। দশ বছর আগের প্রতিদিনের reading কেউ রাখে না; মাসের মোট থাকলেই চলে।
+
+উদাহরণ কোথায় মেলে না: খাতার পাতা এক জায়গায়, কিন্তু wide-column database-এ পাতাগুলো হয়তো অনেক machine-এ ছড়ানো, আর কোন পাতা কোথায় তা partition key ঠিক করে। আর locker-এর মতো key-value store-এ "লাল ব্যাগ" খোঁজার জন্য তুমি নিজে আরেকটা তালিকা রাখতে পারো (অংশ 2)।
+
+## ধাপে ধাপে
+
+### 1. Key-value store: একটা key, একটা মান
+
+<Term name="Key-Value Store">যে database শুধু একটা key দিয়ে একটা মান রাখে, ফেরত দেয় আর মোছে; মানের ভেতরে কী আছে তা দেখে না, তাই মানের ভেতরের কিছু দিয়ে খোঁজা যায় না।</Term> এর পুরো API মোটামুটি তিনটা কাজ:
+
+```ts
+await kv.set('cart:42', JSON.stringify(items), { ttlSeconds: 1800 });
+const cart = await kv.get('cart:42');
+await kv.delete('cart:42');
+```
+
+<LessonLink id="m05-l01-sql-vs-nosql" section="9. NoSQL-এর জন্ম, আর NoSQL একটা পরিবার" />-এ পড়েছ, NoSQL একটা পরিবার। Key-value সেই পরিবারের সবচেয়ে সরল সদস্য। পরিচিত কয়েকটা:
+
+- **Redis:** সব data memory-তে রাখে, তাই খুব দ্রুত; শুধু string না, list, set, sorted set, hash-এর মতো গঠনও রাখে। দোকানের session ইতিমধ্যে এখানে (<LessonLink id="m01-l12-stateless-stateful" />)। এর বিস্তারিত M06-এ cache-এর সাথে।
+- **Amazon DynamoDB:** managed, disk-এ রাখে, অনেক machine জুড়ে নিজে ছড়ায়; key-value হিসেবে শুরু, কিন্তু wide-column-এর মতো sort key-ও আছে (অংশ 3)।
+- **etcd:** ছোট কিন্তু খুব নির্ভরযোগ্য; Kubernetes তার সব configuration এখানে রাখে।
+
+**কেন এত দ্রুত:** database-কে কোনো query বুঝতে বা plan বানাতে হয় না। Key দিয়ে সরাসরি ঠিকানা: hash table-এর মতো (কীভাবে ভেতরে কাজ করে, <LessonLink id="m05-l07-log-and-hash-index" />-এ)।
+
+**TTL:** মানের সাথে একটা মেয়াদ দেওয়া যায় (<Term name="TTL">Time To Live: একটা data কতক্ষণ রাখা হবে; সময় শেষে নিজে থেকে মুছে যায়।</Term>)। Cart 30 মিনিট, OTP 5 মিনিট, session এক দিন। মুছে ফেলার আলাদা job লাগে না।
+
+**কোথায় মানায়:** session, cart, OTP, feature flag, rate limit-এর counter (M09), আর cache (M06)।
+
+### 2. Key ঠিক করাই design
+
+Key-value store-এ query নেই, তাই key-এর নামই তোমার একমাত্র "query"। প্রচলিত রীতি: ধরন আর id, মাঝে `:`।
+
+```text
+session:abc123      -> { userId: 42, role: 'customer' }
+cart:42             -> [{ productId: 7, qty: 2 }]
+otp:+8801712345678  -> "482913"
+ratelimit:42:2026-12-25T10:05 -> 17
+```
+
+এখন কেউ জিজ্ঞেস করল: "কোন কোন cart-এ product 7 আছে?" (product-এর দাম বদলেছে, cart-গুলোতে জানাতে হবে)। Key-value store জানে না কোন মানের ভেতরে কী। Code sample 1-এ 50,000 cart-এর মধ্যে product 7 আছে 53টায়, আর সেটা বের করতে **50,000টা মানই** পড়তে হয়েছে।
+
+উপায় একটাই: তুমি নিজে আরেকটা key রাখো, `product:7:carts -> {42, 108, ...}`, আর প্রতিবার cart বদলালে দুটোই বদলাও। এটা হাতে বানানো index। আর দুটো লেখার মাঝে কিছু ভাঙলে দুটো মেলে না; <LessonLink id="m05-l03-normalization-denormalization" section="5. Copy মিলিয়ে রাখার উপায়" />-এর সেই পুরোনো সমস্যা।
+
+নিয়ম: **যে data-র সব প্রশ্ন key দিয়ে, সেটাই key-value-তে।** মানের ভেতরের কিছু দিয়ে প্রায়ই খুঁজতে হলে সেটা অন্য database-এর কাজ।
+
+### 3. Wide-column: partition আর তার ভেতরের ক্রম
+
+এবার activity আর order history। প্রশ্নটা "এই customer-এর শেষ 20টা", কিন্তু লেখা প্রতি সেকেন্ডে হাজারো, আর data কয়েকশো কোটি row। এর জন্য Google-এর Bigtable থেকে আসা ধারণা, যা Apache Cassandra, ScyllaDB আর HBase-এ চলে: <Term name="Wide-Column Database">যে database row-গুলোকে একটা partition key দিয়ে দলে ভাগ করে, আর প্রতিটা দলের ভেতরে row-গুলো clustering key-র ক্রমে সাজিয়ে পাশাপাশি রাখে; যেমন Cassandra, HBase, Bigtable।</Term>
+
+Cassandra-র ভাষায় (CQL, দেখতে SQL-এর মতো) table:
+
+```sql
+CREATE TABLE orders_by_customer (
+  customer_id bigint,
+  order_time  timestamp,
+  order_id    uuid,
+  total       int,
+  status      text,
+  PRIMARY KEY ((customer_id), order_time, order_id)
+) WITH CLUSTERING ORDER BY (order_time DESC, order_id ASC);
+```
+
+Primary key-র দুটো অংশ, আর এটাই পুরো model:
+
+- <Term name="Partition Key">Row-এর যে অংশ ঠিক করে row কোন দলে (partition) যাবে; একই partition key-র সব row একসাথে, সাধারণত একই machine-এ থাকে।</Term> এখানে `customer_id`। একজন customer-এর সব order এক partition-এ। আর partition কোন machine-এ থাকবে, তা এই key থেকেই হিসাব হয়; data অনেক machine-এ ভাগ করার পুরো গল্প <LessonLink id="m05-l24-partitioning-sharding" />-এ।
+- <Term name="Clustering Key">Primary key-র যে অংশ একটা partition-এর ভেতরে row-গুলোর ক্রম ঠিক করে; এই ক্রমে row disk-এ পাশাপাশি থাকে, তাই এর ওপর range পড়া দ্রুত।</Term> এখানে `order_time` (নতুন আগে), তারপর `order_id`।
+
+এর ফল: "customer 42-এর শেষ 20টা order" মানে customer 42-এর partition-এ যাও, শুরু থেকে 20টা row পরপর পড়ো, থামো। "মার্চ মাসের order" মানে মার্চের শুরুতে গিয়ে মার্চের শেষে থামো। কোনো sort নেই, কোনো খোঁজাখুঁজি নেই, কারণ data আগে থেকেই সেই ক্রমে রাখা।
+
+<LessonLink id="m05-l01-sql-vs-nosql" section="6. Locality: সব এক জায়গায়" />-এ পড়েছ, একসাথে পড়া data একসাথে রাখলে কম disk পড়তে হয়। Wide-column-এর partition ঠিক সেই locality, শুধু document-এর বদলে একটা সাজানো row-এর দল।
+
+**নাম "wide" কেন?** একটা partition-এ লাখো row থাকতে পারে, আর Bigtable-এর মূল model-এ প্রতিটা row-এর column ভিন্ন হতে পারত: খাতার পাতা অনেক চওড়া। **একটা প্রচলিত ভুল:** এদের column family থাকে বলে অনেকে ভাবে এরা column-oriented, অর্থাৎ প্রতিটা column আলাদা করে রাখে। আসলে না: একটা column family-র ভেতরে এক row-এর সব column একসাথে থাকে। সত্যিকারের column-oriented storage আলাদা জিনিস, যা পুরো table-এর ওপর report চালানোর জন্য (M13-এ)।
+
+নিচের explorer-এ তিনটা query চালিয়ে দেখো কোনটা এক partition-এ থাকে আর কোনটা সব ছুঁয়ে ফেলে।
+
+<WideColumnExplorer />
+
+### 4. আগে query, তারপর table
+
+Relational database-এ তুমি আগে data-র গঠন ঠিক করো (normalize), তারপর যেকোনো প্রশ্ন JOIN দিয়ে করো। Wide-column-এ উল্টো: **আগে প্রশ্নের তালিকা, তারপর প্রতিটা প্রশ্নের জন্য একটা table।**
+
+কারণ wide-column database-এর তিনটা নিয়ম:
+
+1. **JOIN নেই।** দুটো table মেলাতে হলে app-কে দুটো query করে নিজে মেলাতে হয়।
+2. **Partition key ছাড়া query প্রায় নিষিদ্ধ।** `WHERE total > 5000` দিলে database-কে সব machine-এর সব partition পড়তে হবে। Cassandra সরাসরি error দেয়; জোর করে চালাতে `ALLOW FILTERING` লিখতে হয়, আর সেটা production-এ প্রায় সবসময় ভুল।
+3. **Clustering key-র ক্রমেই range।** `order_time` দিয়ে range পড়া যায়, কিন্তু `total` দিয়ে না, কারণ partition-এর ভেতরে row `total` ধরে সাজানো না।
+
+তাই দোকানে যদি দুটো প্রশ্ন থাকে, "এই customer-এর order" আর "এই product কারা কিনেছে", তাহলে দুটো table:
+
+```text
+orders_by_customer   PRIMARY KEY ((customer_id), order_time, order_id)
+orders_by_product    PRIMARY KEY ((product_id),  order_time, order_id)
+```
+
+প্রতিটা order **দুবার** লেখা হয়, প্রতিটা table-এ একবার। এটা পরিকল্পিত denormalization (<LessonLink id="m05-l03-normalization-denormalization" />): disk সস্তা, আর লেখা wide-column-এ খুব সস্তা, তাই পড়ার সুবিধার জন্য এই দাম দেওয়া হয়। Code sample 2-এ ঠিক এটাই: 50,000 order, দুটো table-এ 50,000 করে row, আর চারটা query-র মধ্যে তিনটা `SEARCH ... USING PRIMARY KEY`, শুধু `total` দিয়ে খোঁজাটা `SCAN`।
+
+**বিপদ:** নতুন প্রশ্ন এলে নতুন table, আর পুরোনো সব data সেখানে নতুন করে লেখা। প্রশ্ন যদি প্রায়ই বদলায় বা আগে থেকে জানা না থাকে (admin panel-এর যেকোনো filter), wide-column ভুল পছন্দ।
+
+### 5. Partition কত বড় হবে
+
+ধরো metric রাখছ Cassandra-য়, partition key `sensor_id`। একটা sensor প্রতি 10 সেকেন্ডে একটা reading দেয়, আর partition কখনো থামে না: বছরের পর বছর বাড়তেই থাকে (হিসাব 2)। একটা partition একটা machine-এ থাকে, তাই এক partition অসীম বড় হলে সেই machine-এর ওপর চাপ, আর পড়াও ধীর।
+
+সমাধান: partition key-তে সময়ের একটা ভাগ যোগ করা, যাকে bucketing বলে:
+
+```text
+PRIMARY KEY ((sensor_id, day), ts)
+```
+
+এখন প্রতিটা sensor-এর প্রতিটা দিন একটা আলাদা partition, মাপ নির্দিষ্ট। দাম: "গত সাত দিন" পড়তে সাতটা partition-এ যেতে হয়। এই ভারসাম্যটাই wide-column design-এর মূল কাজ।
+
+আরেকটা বিপদ উল্টো দিকের: একটা partition-এ অনেক বেশি **traffic**। একজন celebrity seller-এর product-এ লাখো মানুষ একসাথে ঢুকলে সেই partition-এর machine একাই চাপে পড়ে, বাকিরা বসে থাকে। এর নাম hot partition, আর এর সমাধান <LessonLink id="m05-l24-partitioning-sharding" />-এ।
+
+**কেন লেখা এত দ্রুত?** Cassandra আর HBase নতুন লেখা আগে memory-তে জমায়, তারপর বড় সাজানো file হিসেবে disk-এ একবারে লেখে; পুরোনো জায়গায় গিয়ে বদলায় না। এই কৌশলের নাম LSM-tree, পুরো ভেতরের গল্প <LessonLink id="m05-l08-lsm-tree" />-এ।
+
+### 6. Time-series: সময়ের সাথে আসা মাপ
+
+Metrics-এর data-র চেহারা আলাদা:
+
+- **শুধু শেষে যোগ হয়।** নতুন reading সবসময় "এখন"-এর; পুরোনো reading কেউ বদলায় না।
+- **সাম্প্রতিক data গরম।** গত এক ঘণ্টার graph সবাই দেখে, গত বছরের কেউ খুব কম।
+- **প্রশ্ন সময়ের range আর হিসাব:** "গত 6 ঘণ্টার প্রতি 5 মিনিটের গড়", "গত মাসের প্রতিদিনের সর্বোচ্চ"।
+- **পরিমাণ বিশাল:** 1,000টা series প্রতি 10 সেকেন্ডে মানে দিনে 86 লাখ point।
+
+<Term name="Time-Series Database">সময়ের সাথে আসা মাপ (metric) রাখার জন্য তৈরি database; data সময় ধরে ভাগ করে রাখে, পুরোনো data গড়ে ছোট করে (roll-up), মেয়াদ শেষে মোছে আর খুব ঘন করে compress করে।</Term> পরিচিত কয়েকটা: TimescaleDB (PostgreSQL-এর extension, তাই একই SQL), InfluxDB, Prometheus (server monitoring-এর জন্য, M15-এ), আর MongoDB-রও time series collection আছে (version 5.0 থেকে)।
+
+**Data model।** একটা point = metric-এর নাম + কিছু tag + সময় + মান:
+
+```text
+cpu_usage{server="web-1", region="dhaka"}  2026-12-25T10:05:00Z  63.5
+cpu_usage{server="web-2", region="dhaka"}  2026-12-25T10:05:00Z  41.0
+```
+
+একই নাম আর একই tag-এর সব point মিলে একটা **series**। Database প্রতিটা series-এর point সময় ধরে পাশাপাশি রাখে: wide-column-এর partition আর clustering-এর মতোই ধারণা।
+
+**Cardinality-র ফাঁদ।** <Term name="Cardinality">একটা field-এ কতগুলো আলাদা মান আছে; time-series-এ মোট কতগুলো আলাদা series তৈরি হয়, যা tag-গুলোর আলাদা মানের গুণফল পর্যন্ত যেতে পারে।</Term> Tag-এ `server` (20টা মান) আর `region` (3টা) দিলে সর্বোচ্চ 60টা series। কিন্তু কেউ যদি tag-এ `user_id` দেয় (20 লাখ মান), রাতারাতি লাখো series, আর প্রতিটার জন্য আলাদা index আর memory। Time-series database-এ এটা সবচেয়ে প্রচলিত দুর্ঘটনা। নিয়ম: tag-এ শুধু অল্প কয়েকটা মানের জিনিস; user id বা order id কখনো না।
+
+### 7. Time-series database-এর তিনটা কৌশল
+
+**1. সময় ধরে chunk।** Data দিন বা সপ্তাহ ধরে আলাদা আলাদা টুকরায় রাখা হয় (TimescaleDB-তে এর নাম chunk, পুরো table-টা hypertable)। "গত এক ঘণ্টা" শুধু শেষ chunk পড়ে। আর পুরোনো data মুছতে হলে row ধরে ধরে `DELETE` না, পুরো chunk-টা ফেলে দেওয়া: একটা file মোছার মতো দ্রুত।
+
+**2. Roll-up আর retention।** <Term name="Roll-up">অনেকগুলো ঘন point থেকে একটা কম ঘন সারাংশ বানানো, যেমন প্রতি 10 সেকেন্ডের 360টা reading থেকে এক ঘণ্টার avg, min, max আর count; একে downsampling-ও বলে।</Term> আর <Term name="Retention Policy">কোন data কত দিন রাখা হবে তার নিয়ম; মেয়াদ শেষে database নিজে মুছে দেয়।</Term> একটা প্রচলিত সাজানো:
+
+| স্তর | ঘনত্ব | কত দিন |
+|---|---|---|
+| Raw | প্রতি 10 সেকেন্ড | 15 দিন |
+| Roll-up | প্রতি মিনিট | 30 দিন |
+| Roll-up | প্রতি ঘণ্টা | 2 বছর |
+
+দুই বছর আগের CPU graph-এ প্রতি 10 সেকেন্ডের ওঠানামা কেউ দেখে না; ঘণ্টার গড় আর সর্বোচ্চই যথেষ্ট। Code sample 3-এ একদিনের 25,920টা point থেকে 72টা ঘণ্টার row, আর retention-এর পর raw থাকে শুধু শেষ 6 ঘণ্টার 6,480টা। Roll-up-এ শুধু গড় না, **max-ও রাখো**: গড় 40% দেখালেও মাঝে 5 মিনিট 100% ছিল কি না, সেটাই সমস্যার সূত্র।
+
+**3. Compression।** পাশাপাশি point-গুলো খুব মিলে যায়। সময়: প্রতিটা reading ঠিক 10 সেকেন্ড পরপর, তাই পার্থক্য (delta) সবসময় 10, আর পার্থক্যের পার্থক্য (delta-of-delta) সবসময় 0। প্রতিটা সময়ের জন্য 8 byte রাখার বদলে প্রায় 1 bit যথেষ্ট। মানও তাই: CPU 63.5 থেকে পরের reading 63.7, তাই শুধু পার্থক্যটুকু রাখা যায়। Facebook এই ধারণা নিয়ে Gorilla নামে একটা in-memory time-series database বানিয়েছিল, আর Prometheus-এর মতো আধুনিক system একই ধাঁচের কৌশল ব্যবহার করে। Code sample 3-এ শুধু সময়ের অংশটা: 17,280 byte থেকে 280 byte।
+
+নিচের lab-এ বদলে দেখো, retention আর roll-up কতটা জায়গা বাঁচায়।
+
+<RetentionLab />
+
+### 8. দোকানের কোন data কোথায়
+
+| Data | প্রশ্ন | কোথায় |
+|---|---|---|
+| Session, cart, OTP | key দিয়ে, মেয়াদসহ | Redis (key-value) |
+| Order, payment, stock | যেকোনো প্রশ্ন, transaction | PostgreSQL |
+| Activity event | "এই customer-এর শেষ N", বিশাল লেখা | শুরুতে PostgreSQL; প্রতি সেকেন্ডে হাজারো লেখা আর প্রশ্ন স্থির হলে Cassandra বা DynamoDB |
+| Server আর business metric | সময়ের range, গড়, সর্বোচ্চ | TimescaleDB (একই PostgreSQL), বা server-এর জন্য Prometheus |
+
+মূল কথা: **একটা নতুন database মানে একটা নতুন system চালানো।** Backup, monitoring, দলের শেখা, আর দুই database-এর মধ্যে data মিলিয়ে রাখা। তাই আগে দেখো তোমার পরিচিত database-এ কাজটা চলে কি না: PostgreSQL-এ সময় ধরে ভাগ করা table (partitioned table) আর TimescaleDB extension অনেক দূর নিয়ে যায়। বিশেষ database তখনই, যখন সংখ্যা দিয়ে দেখাতে পারো পুরোনোটা আর কুলাচ্ছে না।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা explorer আর একটা lab।
+
+1. Explorer-এ "C2-এর day 10-20" চালাও। কয়টা partition ছোঁয়া হলো, কয়টা row পড়া হলো? পড়া row আর উত্তরের row কি একই?
+2. "C2-এর শেষ 3টা" চালাও। Database-কে কি sort করতে হয়েছে? কেন না?
+3. "5,000-এর বেশি সব order" চালাও। পড়া row কয়টা, আর উত্তর কয়টা? এই query-র জন্য আলাদা কোন table বানালে এক partition-এ হতো?
+4. Lab-এ সব default রেখে "তিন স্তর মিলে" আর "সব raw point 730 দিন" তুলনা করো। কত গুণ কম?
+5. মিনিটের roll-up 30 থেকে 180 দিন করো। কোন স্তর raw-এর চেয়ে বেশি জায়গা নিতে শুরু করে, আর কেন?
+6. "2 byte (compressed)" বাছো। মোট জায়গা কত গুণ কমল?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: সব cart কি memory-তে ধরে?** Sale-এর দিন 2 লাখ active cart, প্রতিটা গড়ে 2 KB (product id, পরিমাণ, দাম, key আর Redis-এর নিজের খরচ মিলিয়ে, অনুমান)।
+
+<Calc
+  title="Redis-এ cart-এর memory"
+  steps={[
+    { label: 'মোট', expression: '2,00,000 × 2 KB', result: '4,00,000 KB = 400 MB' },
+    { label: 'Session-ও যোগ করলে (প্রতিটা 1 KB)', expression: '400 MB + 2,00,000 × 1 KB', result: '400 + 200 = 600 MB' },
+  ]}
+/>
+
+600 MB এখনকার যেকোনো server-এর memory-তে আরামে ধরে। এজন্যই session আর cart-এর মতো ছোট, গরম, key দিয়ে পড়া data-র জন্য memory-ভিত্তিক key-value store স্বাভাবিক পছন্দ।
+
+**হিসাব 2: partition অসীম বড় হলে।** একটা sensor প্রতি 10 সেকেন্ডে একটা reading, প্রতিটা row প্রায় 50 byte (অনুমান)।
+
+<Calc
+  title="partition key = sensor_id বনাম (sensor_id, day)"
+  steps={[
+    { label: 'দিনে reading', expression: '86,400 ÷ 10', result: '8,640টা' },
+    { label: 'বছরে reading', expression: '8,640 × 365', result: '31,53,600টা' },
+    { label: 'শুধু sensor_id: এক বছরে partition-এর মাপ', expression: '31,53,600 × 50 byte', result: '15,76,80,000 byte ≈ 158 MB, আর বাড়তেই থাকবে' },
+    { label: '(sensor_id, day): প্রতিটা partition', expression: '8,640 × 50 byte', result: '4,32,000 byte ≈ 432 KB, স্থির' },
+  ]}
+/>
+
+Cassandra-র জন্য প্রচলিত পরামর্শ হলো partition কয়েকশো MB-এর অনেক নিচে রাখা; প্রথম design এক বছরেই সেখানে পৌঁছায়, আর কখনো থামে না। দ্বিতীয়টায় প্রতিটা partition চিরকাল 432 KB।
+
+**হিসাব 3: retention আর roll-up।** 1,000টা series, প্রতি 10 সেকেন্ডে একটা point, প্রতিটা মান 16 byte (8 byte সময় + 8 byte মান)। Roll-up-এর প্রতিটা point-এ চারটা মান (avg, min, max, count)।
+
+<Calc
+  title="তিন স্তর বনাম সব raw দুই বছর"
+  steps={[
+    { label: 'দিনে raw point', expression: '1,000 × 8,640', result: '86,40,000টা' },
+    { label: 'Raw, 15 দিন', expression: '86,40,000 × 16 × 15', result: '2,07,36,00,000 byte ≈ 2.07 GB' },
+    { label: 'মিনিটের roll-up, 30 দিন', expression: '1,000 × 1,440 × 4 × 16 × 30', result: '2,76,48,00,000 byte ≈ 2.76 GB' },
+    { label: 'ঘণ্টার roll-up, 730 দিন', expression: '1,000 × 24 × 4 × 16 × 730', result: '1,12,12,80,000 byte ≈ 1.12 GB' },
+    { label: 'তিন স্তর মিলে', expression: '2.07 + 2.76 + 1.12', result: '≈ 5.96 GB' },
+    { label: 'সব raw 730 দিন রাখলে', expression: '86,40,000 × 16 × 730', result: '10,09,15,20,000 byte ≈ 100.9 GB' },
+    { label: 'অনুপাত', expression: '100.9 ÷ 5.96', result: 'প্রায় 17 গুণ কম' },
+  ]}
+/>
+
+খেয়াল করো, মিনিটের roll-up raw-এর চেয়েও বেশি জায়গা নিচ্ছে: প্রতিটা point-এ চারটা মান, আর রাখা হচ্ছে দ্বিগুণ দিন। Roll-up নিজেও খরচ; তার ঘনত্ব আর মেয়াদ ভেবে ঠিক করতে হয়।
+
+**হিসাব 4: সময়ের compression।** Code sample 3-এর web-1: 6 ঘণ্টায় 2,160টা reading।
+
+<Calc
+  title="Timestamp: সাধারণ বনাম delta-of-delta"
+  steps={[
+    { label: 'সাধারণ', expression: '2,160 × 8 byte', result: '17,280 byte' },
+    { label: 'Delta-of-delta', expression: 'প্রথম সময় 8 + প্রথম delta 2 + 2,158 bit ÷ 8 (উপরে গোল করে 270)', result: '280 byte' },
+    { label: 'অনুপাত', expression: '17,280 ÷ 280', result: 'প্রায় 62 গুণ ছোট' },
+  ]}
+/>
+
+আসল data-তে reading কখনো এক সেকেন্ড দেরিতে আসে, তখন সেই point-এর জন্য কয়েক bit বেশি লাগে; তবু বেশিরভাগ point-এ 1 bit।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Key-value: key দিয়ে মুহূর্তে, মান দিয়ে সব পড়ে"
+  code={kvCode}
+  input={kvInput}
+  output={kvOutput}
+  python={kvPython}
+>
+
+- **Input:** 50,000টা cart, প্রতিটা `cart:<user id>` key-তে, 30 মিনিটের TTL; একটা session 60 সেকেন্ডের TTL-এ।
+- **Key দিয়ে:** `cart:42` আর `session:abc123` সরাসরি; plan `SEARCH kv USING PRIMARY KEY`।
+- **মান দিয়ে:** product 7 আছে 53টা cart-এ, কিন্তু খুঁজতে 50,000টা মানই পড়তে হয়েছে।
+- **TTL:** 61 সেকেন্ড পর session `null`, cart এখনো আছে। Redis-এর মতো এখানেও মেয়াদ পেরোনো key পড়ার সময় মুছে ফেলা হয়।
+
+কোথায় লাগে: Node.js-এ Redis client দিয়ে `SET cart:42 <json> EX 1800` আর `GET cart:42`; Express-এর session store, OTP, rate limit-এর counter।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Wide-column-এর ধারণা: partition key, clustering key, দুই table"
+  code={widecolumnCode}
+  input={widecolumnInput}
+  output={widecolumnOutput}
+  python={widecolumnPython}
+>
+
+- **Input:** 50,000 order, 1,000 customer, 365 দিন, 500 product; প্রতিটা order দুটো table-এ লেখা।
+- **1. Partition + range:** customer 42-এর day 100-130-এ 5টা order, `customer_id=? AND day>? AND day<?` দিয়ে সোজা খোঁজা।
+- **2. শেষ 3টা:** day 358, 357, 353; plan-এ কোনো আলাদা sort নেই, কারণ row আগেই day ধরে সাজানো।
+- **3. Key ছাড়া:** 5,000-এর বেশি order 1,000টা, কিন্তু plan `SCAN`: সব 50,000 row।
+- **4. অন্য table:** product 7-এর ডিসেম্বরের 11টা order, `orders_by_product`-এ সোজা খোঁজা। দাম: দুই table মিলে 1,00,000 row।
+
+কোথায় লাগে: Cassandra বা DynamoDB-তে table design ঠিক এভাবে: প্রতিটা প্রশ্নের জন্য partition key আর sort/clustering key। PostgreSQL-এ একই ধারণা composite index `(customer_id, created_at DESC)`।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Time-series: roll-up, retention আর timestamp compression"
+  code={timeseriesCode}
+  input={timeseriesInput}
+  output={timeseriesOutput}
+  python={timeseriesPython}
+>
+
+- **Input:** 3টা server, এক দিন, প্রতি 10 সেকেন্ডে CPU: 25,920টা point।
+- **Roll-up:** প্রতি server প্রতি ঘণ্টায় একটা row, মোট 72টা; যেমন web-1-এর hour 1-এ গড় 27.9 কিন্তু min 0 আর max 64: গড় একা পুরো গল্প বলে না।
+- **Retention:** শেষ 6 ঘণ্টার বাইরের raw মোছা; raw থাকে 6,480টা, ঘণ্টার 72টা row পুরো দিনের।
+- **Compression:** web-1-এর 2,160টা সময়ের সব delta 10, সব delta-of-delta 0; 17,280 byte থেকে 280 byte।
+
+কোথায় লাগে: TimescaleDB-তে `time_bucket('1 hour', ts)`, continuous aggregate আর retention policy এই কাজগুলো নিজে করে; Prometheus-এ recording rule। দোকানের admin dashboard-এর "প্রতি ঘণ্টার বিক্রি" chart।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="সরল প্রশ্ন, বিশাল data: কোন ধরন"
+  rows={[
+    {
+      option: 'Key-value (Redis, DynamoDB)',
+      benefits: 'Key দিয়ে পড়া-লেখা খুব দ্রুত; TTL; অনেক machine-এ ছড়ানো সরল।',
+      costs: 'মানের ভেতরে query নেই; দ্বিতীয় index হাতে বানাতে আর মেলাতে হয়; Redis-এ memory-ই সীমা।',
+      chooseWhen: 'Session, cart, OTP, counter, cache: সব প্রশ্ন key দিয়ে।',
+    },
+    {
+      option: 'Wide-column (Cassandra, ScyllaDB, HBase)',
+      benefits: 'বিশাল লেখার গতি; partition-এর ভেতরে সাজানো range পড়া; অনেক machine-এ ছড়ানোর জন্য তৈরি।',
+      costs: 'JOIN নেই; partition key ছাড়া query প্রায় অচল; প্রতি প্রশ্নে আলাদা table আর একাধিক লেখা; নতুন প্রশ্নে নতুন table।',
+      chooseWhen: 'প্রশ্ন আগে থেকে জানা আর স্থির, লেখা প্রতি সেকেন্ডে হাজারো বা তার বেশি, data কয়েক TB।',
+    },
+    {
+      option: 'Time-series (TimescaleDB, InfluxDB, Prometheus)',
+      benefits: 'সময় ধরে chunk, roll-up, retention আর ঘন compression নিজে থেকে; সময়ের range আর গড়ে দ্রুত।',
+      costs: 'সময় ছাড়া অন্য প্রশ্নে দুর্বল; tag-এর cardinality বাড়লে memory শেষ; পুরোনো data-র খুঁটিনাটি হারায়।',
+      chooseWhen: 'Metric, sensor, monitoring, প্রতি মিনিটের business সংখ্যা।',
+    },
+    {
+      option: 'PostgreSQL-ই (composite index, partitioned table)',
+      benefits: 'একটাই system; যেকোনো প্রশ্ন, transaction, JOIN; দল আগে থেকে জানে।',
+      costs: 'এক machine-এর লেখার সীমা; সময়ের data-র roll-up আর retention নিজে বানাতে হয় (বা extension)।',
+      chooseWhen: 'বেশিরভাগ app-এর শুরু থেকে মাঝামাঝি পর্যন্ত; সংখ্যা দিয়ে সীমা না দেখা পর্যন্ত।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Redis:** প্রায় প্রতিটা বড় web app-এ session, cache আর rate limit; GitHub, Stack Overflow-এর মতো জায়গায় দীর্ঘদিন ধরে।
+- **DynamoDB:** Amazon-এর নিজের cart থেকে শুরু হওয়া ধারণা (Dynamo paper) থেকে এসেছে; এখন অনেক serverless app-এর মূল database।
+- **Cassandra:** Netflix, Apple, Discord-এর মতো কোম্পানি বিশাল লেখার কাজে ব্যবহার করেছে; Discord পরে message রাখার জন্য ScyllaDB-তে সরে গেছে, একই data model রেখে।
+- **Time-series:** Prometheus প্রায় সব Kubernetes cluster-এর monitoring-এ; TimescaleDB IoT আর financial data-তে; problem 30 (Metrics Monitoring)-এ পুরো design।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Key-value হ্যাঁ, session আর cache-এর জন্য Redis প্রায় প্রথম দিন থেকেই কাজের। Wide-column প্রায় নিশ্চিতভাবে না: প্রতি সেকেন্ডে হাজারো লেখা আর TB-মাপের data না হওয়া পর্যন্ত PostgreSQL-এর `(customer_id, created_at DESC)` index-ই একই কাজ করে। Time-series: business chart-এর জন্য PostgreSQL-এ একটা roll-up table বা TimescaleDB; server monitoring-এর জন্য পরে Prometheus (M15)।
+
+## সাধারণ ভুল
+
+1. **Key-value store-এ মানের ভেতরের কিছু দিয়ে খোঁজার পরিকল্পনা।** প্রতিটা এমন প্রশ্ন মানে সব key পড়া, বা হাতে বানানো index আর তা মিলিয়ে রাখার ঝামেলা।
+2. **TTL ছাড়া cart আর session।** Memory ধীরে ধীরে ভরে যায়, কারণ পরিত্যক্ত cart কেউ মোছে না।
+3. **Cassandra-য় relational ধাঁচে table বানিয়ে পরে query ভাবা।** Wide-column-এ আগে প্রশ্ন, তারপর table।
+4. **Production-এ `ALLOW FILTERING`।** ছোট data-তে চলে, বড় হলে প্রতিটা query সব machine-এর সব row পড়ে।
+5. **সীমাহীন partition।** `sensor_id` বা `user_id` একা partition key হলে partition বছরের পর বছর বাড়ে; সময়ের bucket যোগ করো।
+6. **Time-series-এ tag-এ user id বা order id।** Cardinality বিস্ফোরণ: লাখো series, memory শেষ।
+7. **Roll-up-এ শুধু গড়।** গড় spike লুকিয়ে ফেলে; max (আর দরকারে percentile) রাখো।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Key-value: শুধু key দিয়ে get/set/delete আর TTL; মানের ভেতরে খোঁজা নেই, তাই key-এর নামই design।',
+    'Wide-column: partition key ঠিক করে row কোন দলে (আর কোন machine-এ), clustering key ঠিক করে দলের ভেতরের ক্রম; তাই "এই customer-এর শেষ N" এক জায়গা থেকে পরপর পড়া।',
+    'Wide-column-এ আগে প্রশ্ন, তারপর table: JOIN নেই, partition key ছাড়া query প্রায় অচল, তাই একই data কয়েকটা table-এ লেখা হয়।',
+    'Partition-এর মাপ সীমিত রাখো (সময়ের bucket), আর hot partition-এর কথা ভাবো। Column family মানে column-oriented না।',
+    'Time-series: শুধু শেষে যোগ, সাম্প্রতিক data গরম; সময় ধরে chunk, roll-up, retention আর delta-of-delta compression দিয়ে জায়গা আর সময় বাঁচায়। Tag-এ অল্প মানের জিনিস।',
+    'নতুন database মানে নতুন system চালানো; আগে দেখো PostgreSQL আর Redis দিয়ে কাজ চলে কি না।',
+  ]}
+/>
+
+## এরপর কী
+
+এই lesson-এ বারবার একটা কথা এসেছে: "key দিয়ে খোঁজা দ্রুত", "data সাজানো থাকে", "লেখা আগে memory-তে জমে"। কিন্তু ভেতরে আসলে কী হয়? একটা database disk-এ data কীভাবে রাখে যাতে কোটি row-এর মধ্যে একটা key মুহূর্তে পাওয়া যায়?
+
+সবচেয়ে সরল database দিয়ে শুরু করব: শুধু একটা file, যার শেষে লাইন যোগ হয়। সেটা কোথায় ভাঙে, আর একটা hash index কীভাবে তাকে বাঁচায়: পরের lesson-এ।
+
+পরের lesson: <LessonLink id="m05-l07-log-and-hash-index" />।

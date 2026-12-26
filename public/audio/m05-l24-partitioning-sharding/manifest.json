@@ -1,0 +1,65 @@
+{
+  "lessonId": "m05-l24-partitioning-sharding",
+  "scenes": [
+    {
+      "id": "intro",
+      "file": "intro.mp3",
+      "textHash": "b3dab4ca0515fec9",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 15.65,
+      "generatedAt": "2026-12-25T18:31:04.611Z"
+    },
+    {
+      "id": "range",
+      "file": "range.mp3",
+      "textHash": "f54b1c7efca7e6a4",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 15.28,
+      "generatedAt": "2026-12-25T18:31:16.903Z"
+    },
+    {
+      "id": "hash",
+      "file": "hash.mp3",
+      "textHash": "2342705b8b029cfe",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 12.36,
+      "generatedAt": "2026-12-25T18:31:28.349Z"
+    },
+    {
+      "id": "hot",
+      "file": "hot.mp3",
+      "textHash": "a338287c0a951ca8",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 11.83,
+      "generatedAt": "2026-12-25T18:31:43.540Z"
+    },
+    {
+      "id": "combined",
+      "file": "combined.mp3",
+      "textHash": "abdd7b78830eb3a5",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 10.95,
+      "generatedAt": "2026-12-25T18:31:52.576Z"
+    },
+    {
+      "id": "recap",
+      "file": "recap.mp3",
+      "textHash": "55c67dcba373baec",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 11.96,
+      "generatedAt": "2026-12-25T18:32:05.790Z"
+    }
+  ]
+}

@@ -1,0 +1,365 @@
+import { BloatLab, MvccLab } from './diagrams';
+import { mvccCode, mvccInput, mvccOutput, mvccPython, snapreadCode, snapreadInput, snapreadOutput, snapreadPython, undoCode, undoInput, undoOutput, undoPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এর শেষে দুটো wallet, প্রতিটায় 500। একটা transfer w2 থেকে 100 টাকা w1-এ নিচ্ছে। ঠিক মাঝে balance page দুটো `SELECT` চালাল, আর দেখাল মোট 900। দুটো মানই commit হওয়া, তাই read committed-এর কোনো নিয়ম ভাঙেনি। Page reload করলে ঠিক।
+
+কিন্তু এবার ভাবো:
+
+- **রাতের backup।** পুরো database copy করতে 2 ঘণ্টা লাগে, আর এর মধ্যে site চলছে, order আর payment আসছে। Backup-এর কিছু table পুরোনো মুহূর্তের, কিছু নতুন মুহূর্তের। একদিন এই backup থেকে database ফেরালে টাকা হারানোটা আর reload-এ ঠিক হবে না, চিরস্থায়ী।
+- **মাসের শেষে report।** "মোট stock-এর মূল্য" বের করতে 10 লাখ product পড়তে 20 সেকেন্ড। এর মধ্যে শত শত order। ফলাফলটা কোন মুহূর্তের হিসাব? কোনো মুহূর্তেরই না।
+- **Integrity check।** "সব order-এর একটা payment আছে কিনা" যাচাই করা script ভুল alarm দেয়, কারণ সে order দেখেছে এক মুহূর্তে, payment আরেক মুহূর্তে।
+
+দরকার এমন উপায়, যাতে একটা transaction শুরু থেকে শেষ পর্যন্ত database-এর **একটা স্থির ছবি** দেখে, অথচ অন্যদের লেখা থামাতে না হয়।
+
+## এক লাইনে উত্তর
+
+<Term name="Snapshot Isolation">যে isolation level-এ একটা transaction শুরুতে database-এর একটা স্থির ছবি পায়, আর পুরো সময় শুধু সেই মুহূর্তের আগে commit হওয়া data দেখে; পরে অন্যরা যা commit করে তা তার চোখে পড়ে না।</Term> Database এটা করে একই row-এর কয়েকটা version পাশাপাশি রেখে (MVCC): প্রতিটা version-এ লেখা থাকে কোন transaction বানিয়েছে আর কোনটা মুছেছে, আর প্রতিটা transaction নিয়ম মেনে বেছে নেয় কোন version তার জন্য দৃশ্যমান। পাঠক লেখককে আটকায় না, লেখক পাঠককে আটকায় না।
+
+## সহজ উদাহরণ
+
+একটা ট্রেন station-এর বড় সময়সূচি বোর্ড ভাবো, যেটা সারাদিন বদলায়। তুমি বোর্ডের একটা ছবি তুলে নিলে। এখন তুমি নিশ্চিন্তে সেই ছবি থেকে পুরো সূচি পড়তে পারো, যতক্ষণ খুশি। বোর্ড বদলাতে থাকুক, তোমার ছবি বদলায় না, আর ছবির সব তথ্য একই মুহূর্তের। বোর্ড যে বদলায়, তারও তোমার জন্য থামতে হয় না।
+
+- তোমার ছবি: **snapshot**।
+- বোর্ডওয়ালা নতুন সূচি লেখে, তুমি পুরোনো ছবি পড়ো, কেউ কারো জন্য অপেক্ষা করে না: **পাঠক লেখককে আটকায় না**।
+
+উদাহরণ কোথায় মেলে না: ছবি তোলা মানে পুরো বোর্ড copy করা। Database পুরো data copy করে না; সেটা প্রতিটা বদলানো row-এর পুরোনো version রেখে দেয়, আর কে কোনটা দেখবে তার নিয়ম মেনে চলে। আর ছবিটা থেকে তুমি পুরোনো তথ্য দেখে সিদ্ধান্ত নিয়ে লিখলে, সেই লেখা নিয়ে নতুন সমস্যা আছে (পরের দুটো lesson)।
+
+## ধাপে ধাপে
+
+### 1. সমস্যার নাম: read skew
+
+<Term name="Read Skew">একটা transaction দুটো ভিন্ন মুহূর্তের commit হওয়া data মিশিয়ে দেখে, ফলে এমন অবস্থা দেখে যা database-এ কখনো ছিল না; একে nonrepeatable read-ও বলে।</Term>
+
+Wallet-এর ঘটনায় প্রথম `SELECT` transfer-এর আগের মুহূর্ত দেখেছে, দ্বিতীয়টা পরের মুহূর্ত। একই row আবার পড়লে আলাদা মান আসত (প্রথমবার w1 = 500, পরে 600), তাই নাম "nonrepeatable read"।
+
+Read committed এটাকে অনুমোদিত আচরণ ধরে। সাধারণ page-এ মেনে নেওয়া যায়, কারণ পরের reload ঠিক দেখায়। কিন্তু লম্বা সময় ধরে অনেক data পড়া কাজে (backup, report, যাচাই) এটা ফলাফলকে অর্থহীন করে।
+
+### 2. Snapshot isolation: একটা স্থির মুহূর্ত
+
+নিয়ম: transaction তার snapshot নেওয়ার মুহূর্তে **যা commit হয়ে গেছে, শুধু সেটা** দেখবে। পরে কেউ বদলালে, এমনকি commit করলেও, এই transaction পুরোনো মানই দেখবে, শেষ পর্যন্ত।
+
+এখন wallet report: w1 পড়ল 500। Transfer commit হলো। w2 পড়ল, কিন্তু snapshot-এর মুহূর্তে transfer ছিলই না, তাই 500। মোট 1,000, যা সত্যিই কোনো এক মুহূর্তে database-এর অবস্থা ছিল।
+
+এর সবচেয়ে বড় গুণ: <Term name="Readers Don't Block Writers">MVCC-র মূল সুবিধা: পড়ার জন্য কোনো lock লাগে না, তাই লম্বা পড়া চলাকালীন লেখা স্বাভাবিকভাবে চলে, আর লেখা চলাকালীন পড়াও অপেক্ষা করে না।</Term> 2 ঘণ্টার backup চলছে, আর site-এর checkout একটুও ধীর হয়নি। লেখকরা নিজেদের মধ্যে এখনো write lock নেয় (l13-এর মতো, dirty write আটকাতে), কিন্তু পাঠকের সাথে কোনো lock নেই।
+
+PostgreSQL, MySQL (InnoDB), Oracle, SQL Server, সবাই snapshot isolation দেয়, নাম ভিন্ন হলেও (অংশ 8)।
+
+### 3. MVCC: একই row-এর কয়েকটা version
+
+l13-এ দেখেছ, dirty read আটকাতে database একটা row-এর দুটো মান রাখে: commit হওয়া পুরোনোটা আর অসমাপ্ত নতুনটা। Snapshot isolation-এ এটা যথেষ্ট না: একটা transaction 2 ঘণ্টা আগের মুহূর্ত দেখছে, আরেকটা 10 মিনিট আগের, আরেকটা এখনকার। প্রত্যেকের জন্য সেই মুহূর্তের version লাগবে। তাই database একই row-এর **অনেকগুলো** commit হওয়া version রাখতে পারে।
+
+<Term name="MVCC">Multi-Version Concurrency Control: database একই row-এর কয়েকটা version পাশাপাশি রাখে, প্রতিটায় লেখা থাকে কোন transaction বানিয়েছে আর মুছেছে; প্রতিটা transaction নিজের snapshot অনুযায়ী ঠিক version দেখে।</Term>
+
+PostgreSQL-এ এটা কীভাবে কাজ করে:
+
+- প্রতিটা লেখা transaction শুরুতে একটা <Term name="Transaction ID">Database প্রতিটা transaction-কে যে ক্রমবর্ধমান নম্বর দেয় (txid); কে আগে শুরু হয়েছে আর কোন version কে বানিয়েছে, তা এই নম্বর দিয়ে বোঝা যায়।</Term> পায়, সবসময় আগেরটার চেয়ে বড়।
+- প্রতিটা row version-এ দুটো লুকানো column: `xmin` (যে transaction এই version বানিয়েছে) আর `xmax` (যে মুছেছে, না মুছলে খালি)।
+- **INSERT:** নতুন version, `xmin` = আমার txid।
+- **DELETE:** row আসলে মোছে না, শুধু `xmax` = আমার txid লেখে।
+- **UPDATE:** পুরোনো version-এ `xmax` বসায়, আর নতুন মানসহ একটা নতুন version বানায়। অর্থাৎ update = delete + insert।
+
+Transfer (txid 12) w1-কে 500 থেকে 600 করলে table-এ দুটো row: `w1 = 500, xmin 10, xmax 12` আর `w1 = 600, xmin 12, xmax খালি`। PostgreSQL-এ নিজে দেখতে পারো: `SELECT xmin, xmax, * FROM wallets;`।
+
+### 4. কে কোন version দেখবে: visibility-র নিয়ম
+
+Transaction শুরুর (আসলে প্রথম query-র) সময় database একটা snapshot বানায়। তাতে থাকে: এখন পর্যন্ত কোন txid দেওয়া হয়েছে, আর সেই মুহূর্তে কোন কোন transaction চলছে (শেষ হয়নি)। PostgreSQL-এ `SELECT pg_current_snapshot();` এটা দেখায়, যেমন `100:104:100,102` মানে 100-এর আগের সব শেষ, 104 থেকে পরের কেউ শুরুই হয়নি, আর 100 আর 102 এখনো চলছে।
+
+তারপর চারটা নিয়ম:
+
+1. Snapshot-এর মুহূর্তে যে transaction-গুলো **চলছিল**, তাদের লেখা উপেক্ষা, পরে commit করলেও।
+2. **Abort** হওয়া transaction-এর লেখা উপেক্ষা।
+3. Snapshot-এর **পরে শুরু** হওয়া transaction-এর লেখা উপেক্ষা, commit হোক বা না হোক।
+4. বাকি সব লেখা দৃশ্যমান। আর নিজের লেখা নিজে সবসময় দেখে।
+
+নিয়মগুলো তৈরি আর মোছা দুটোতেই খাটে। এক কথায়, একটা version দৃশ্যমান যদি:
+
+- তার `xmin`-এর transaction আমার snapshot-এর আগে commit হয়ে গিয়েছিল, **আর**
+- তার `xmax` খালি, বা `xmax`-এর transaction আমার snapshot-এর সময় commit হয়নি।
+
+Report (txid 11) আর transfer (txid 12): report-এর snapshot-এ 12 তখনো শুরুই হয়নি (নিয়ম 3)। তাই `w2 = 500, xmax 12`: মোছাটা report-এর চোখে অদৃশ্য, এই version দৃশ্যমান। `w2 = 400, xmin 12`: তৈরিটাও অদৃশ্য। Report 500 দেখে।
+
+খেয়াল করো, database কোনো মান **ওপর থেকে লেখে না**। প্রতিটা বদল একটা নতুন version। তাই একটা লম্বা transaction যতক্ষণ খুশি পুরোনো মুহূর্ত পড়তে পারে, সামান্য বাড়তি খরচে।
+
+<MvccLab />
+
+### 5. Read committed-ও MVCC দিয়ে
+
+যে database snapshot isolation দেয়, সে read committed-ও সাধারণত একই MVCC দিয়ে চালায়। পার্থক্য শুধু snapshot কখন নেওয়া হয়:
+
+| Level | Snapshot |
+|---|---|
+| Read committed | প্রতিটা **statement**-এর শুরুতে নতুন |
+| Snapshot isolation | পুরো **transaction**-এ একটাই, প্রথম query-র সময় নেওয়া |
+
+Lab-এ এটাই বদলাচ্ছ। আর খেয়াল রাখো: PostgreSQL আর MySQL দুটোই snapshot নেয় transaction-এর **প্রথম query**-তে, `BEGIN`-এর সময় না। তাই `BEGIN` আর প্রথম `SELECT`-এর মাঝে অন্য কেউ commit করলে সেটা তোমার snapshot-এ থাকবে।
+
+### 6. পুরোনো version মোছা: VACUUM আর bloat
+
+প্রতিটা update একটা পুরোনো version রেখে যায়। সেগুলো চিরকাল থাকলে table অসীম বড় হবে। কোনো একসময় নিশ্চিত হতে হবে, **কোনো চলমান বা ভবিষ্যৎ transaction আর এই version দেখবে না**, তখন মোছা যায়।
+
+PostgreSQL-এ এই কাজ করে <Term name="VACUUM">PostgreSQL-এর যে প্রক্রিয়া এমন পুরোনো row version খুঁজে তাদের জায়গা আবার ব্যবহারযোগ্য করে, যেগুলো আর কোনো transaction দেখতে পারবে না; autovacuum এটা নিজে থেকে চালায়।</Term>, আর autovacuum এটা নিজে থেকে নিয়মিত চালায়। মোছার সীমা ঠিক হয় **সবচেয়ে পুরোনো খোলা transaction** দিয়ে: সে শুরু হওয়ার পরে মোছা কোনো version-ই মোছা যায় না, কারণ সে হয়তো এখনো সেটা দেখবে।
+
+এখান থেকে একটা বড় production সমস্যা:
+
+- কোনো developer `psql`-এ `BEGIN` লিখে lunch-এ গেল। বা app-এর code-এ error-এর পথে `ROLLBACK` হয় না, connection "idle in transaction" অবস্থায় পড়ে থাকে।
+- সেই একটা transaction খোলা যতক্ষণ, পুরো database-এ কোনো পুরোনো version মোছা যায় না।
+- প্রতিটা update একটা dead version জমায়। Table আর index ফুলে ওঠে (<Term name="Bloat">মুছে ফেলার যোগ্য কিন্তু এখনো না মোছা পুরোনো version-এ table আর index-এর অপ্রয়োজনীয়ভাবে বড় হয়ে যাওয়া; query ধীর করে আর disk খায়।</Term>), query ধীর হয়।
+- আর transaction বন্ধ হওয়ার পরও সাধারণ VACUUM জায়গাটা শুধু আবার ব্যবহারযোগ্য করে, file ছোট করে না।
+
+প্রতিকার: `pg_stat_activity`-তে `state = 'idle in transaction'` আর পুরোনো `xact_start` খোঁজো, আর `idle_in_transaction_session_timeout` দিয়ে এমন session নিজে থেকে বন্ধ করাও।
+
+<BloatLab />
+
+### 7. Txid ফুরিয়ে যাওয়া: wraparound
+
+PostgreSQL-এর txid 32-bit সংখ্যা, প্রায় 4.3 বিলিয়নে শেষ। আর তুলনা করে বৃত্তাকারে: যেকোনো txid-এর চোখে প্রায় 2.1 বিলিয়ন "অতীত", 2.1 বিলিয়ন "ভবিষ্যৎ"। একটা পুরোনো version-এর `xmin` যদি এত পুরোনো হয় যে বৃত্ত ঘুরে "ভবিষ্যৎ" মনে হয়, তাহলে সেই row হঠাৎ অদৃশ্য হয়ে যাবে।
+
+এটা ঠেকাতে VACUUM পুরোনো version-গুলোকে "freeze" করে: চিহ্ন দেয় যে এটা সবার চোখে চিরকাল অতীত। কোনো table অনেকদিন freeze না হলে (default-এ 20 কোটি transaction পরে, `autovacuum_freeze_max_age`) PostgreSQL জোর করে vacuum চালায়। তারপরও বিপদসীমায় পৌঁছালে PostgreSQL নতুন write নেওয়া বন্ধ করে দেয়। লম্বা খোলা transaction এই freeze-কেও আটকায়, তাই এটা শুধু জায়গার সমস্যা না, database থেমে যাওয়ার ঝুঁকি। শুধু read করা transaction txid খরচ করে না।
+
+### 8. InnoDB-র পদ্ধতি: জায়গায় লেখা আর undo log
+
+MySQL InnoDB একই ধারণা অন্যভাবে করে:
+
+- Table-এর row-এ শুধু **সবচেয়ে নতুন** মান, জায়গাতেই বদলানো।
+- প্রতিটা update-এর আগে পুরোনো মান চলে যায় একটা আলাদা জায়গায়: <Term name="Undo Log">InnoDB-তে প্রতিটা বদলের আগের মানের রেকর্ড; rollback করতে আর পুরোনো snapshot-কে আগের version দেখাতে ব্যবহার হয়।</Term>।
+- পুরোনো snapshot-এর কেউ পড়লে InnoDB নতুন মান থেকে undo log ধরে পেছনে হাঁটে, যতক্ষণ না সেই মুহূর্তের version পায়।
+- কেউ আর পুরোনো version না চাইলে purge thread undo log ছেঁটে ফেলে।
+
+লম্বা খোলা transaction এখানেও ক্ষতিকর: undo log জমতে থাকে (`SHOW ENGINE INNODB STATUS`-এ "History list length" বাড়ে), আর পুরোনো snapshot-এর প্রতিটা পড়া লম্বা chain হাঁটে। Code sample 3 দুটো পদ্ধতি পাশাপাশি দেখায়।
+
+### 9. MVCC-তে index
+
+একটা row-এর পাঁচটা version থাকলে index কোনটা দেখাবে? PostgreSQL-এর সরল উত্তর: index-এ **সব** version-এর entry থাকে (<LessonLink id="m05-l10-index-types" section="8. Index-এ মান হিসেবে কী থাকে: heap file" />-এর heap file-এর ঠিকানা দিয়ে)। Index দিয়ে খুঁজে পাওয়া প্রতিটা version-এ visibility নিয়ম খাটিয়ে অদৃশ্যগুলো বাদ দেওয়া হয়। VACUUM dead version মোছার সময় তাদের index entry-ও মোছে।
+
+এর মানে প্রতিটা update প্রতিটা index-এ নতুন entry লেখে, এমনকি যে column বদলায়নি তার index-এও, কারণ নতুন version নতুন ঠিকানায়। এজন্য PostgreSQL-এর একটা optimization আছে: <Term name="HOT Update">Heap-Only Tuple update: PostgreSQL-এ যদি কোনো indexed column না বদলায় আর নতুন version একই page-এ জায়গা পায়, তাহলে কোনো index-এ নতুন entry লাগে না; পুরোনো version থেকে নতুনটায় একটা সংযোগ রাখা হয়।</Term>। HOT-এর সুযোগ বাড়াতে ঘন ঘন update হওয়া table-এ `fillfactor` কমিয়ে (ধরো 90) প্রতিটা page-এ খালি জায়গা রাখা হয়।
+
+আরেকটা সম্পূর্ণ ভিন্ন পদ্ধতি: <LessonLink id="m05-l09-btree-index" section="10. বছরের পর বছর ধরে আসা উন্নতি" />-এর <Term name="Copy-on-Write">কোনো data জায়গায় বদলানোর বদলে বদলানো রূপটা নতুন জায়গায় লেখা আর পুরোনোটা অক্ষত রাখা; B-tree-তে এতে crash-এর পর পুরোনো tree সবসময় ঠিক থাকে আর পাঠকরা পুরোনো রূপ পড়তে পারে।</Term> B-tree (LMDB, CouchDB)। প্রতিটা লেখা নতুন page আর নতুন root বানায়, পুরোনো page ছোঁয় না। ফলে প্রতিটা root নিজেই একটা সম্পূর্ণ snapshot। Transaction শুরুতে যে root দেখেছে সেটা ধরে রাখলেই হলো, txid দিয়ে filter করতে হয় না। তবে পুরোনো page মোছার জন্য এখানেও একটা পরিষ্কারের প্রক্রিয়া লাগে।
+
+### 10. নামের গোলমাল: "repeatable read" মানে কী?
+
+এখানে সবচেয়ে বিভ্রান্তিকর অংশ। একই snapshot isolation-এর নাম:
+
+| Database | Snapshot isolation-কে বলে |
+|---|---|
+| PostgreSQL | `REPEATABLE READ` |
+| MySQL (InnoDB) | `REPEATABLE READ` (default) |
+| Oracle | `SERIALIZABLE` |
+| SQL Server | `SNAPSHOT` |
+
+কারণটা ইতিহাসে। SQL standard-এর isolation level-এর সংজ্ঞা 1970-এর দশকের এক গবেষণা থেকে, তখনো snapshot isolation আবিষ্কারই হয়নি। Standard-এ আছে "repeatable read", যেটা বাইরে থেকে দেখতে কাছাকাছি। তাই PostgreSQL আর MySQL তাদের snapshot isolation-কে repeatable read বলে, standard মেনে চলার দাবি রাখতে। আর standard-এর সংজ্ঞা নিজেই অস্পষ্ট, তাই একই নামের level বিভিন্ন database-এ বেশ আলাদা নিশ্চয়তা দেয়। IBM DB2-তে আবার "repeatable read" মানে serializable।
+
+একটা বাস্তব পার্থক্য দেখো। দুটো transaction একই row update করছে, দুটোই repeatable read-এ:
+
+- **PostgreSQL:** দ্বিতীয়জন প্রথমজনের commit-এর জন্য অপেক্ষা করে, তারপর error পায়: `could not serialize access due to concurrent update` (`40001`)। তার snapshot-এ যে মান ছিল সেটা আর সর্বশেষ না, তাই database লিখতে দেয় না। App retry করে।
+- **MySQL:** দ্বিতীয়জনের `UPDATE` snapshot না, সর্বশেষ commit হওয়া মানের ওপর চলে, কোনো error ছাড়া। তাই পড়ো-হিসাব-লেখো ধরনে lost update ঘটতে পারে।
+
+একই নাম, আলাদা আচরণ। তাই interview-এ বা design-এ level-এর নাম না বলে বলো কোন সমস্যা আটকাতে চাও, আর তোমার database সেটা আটকায় কিনা পরীক্ষা করো। এই পার্থক্যের পুরো গল্প পরের lesson-এ।
+
+### 11. কোথায় ব্যবহার করবে
+
+- **Report আর analytics query:** PostgreSQL-এ `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;` দিয়ে শুরু করো, সব query একই মুহূর্ত দেখবে।
+- **Backup:** `pg_dump` নিজেই একটা snapshot-এ পুরো database পড়ে, তাই site চালু রেখেও সামঞ্জস্যপূর্ণ backup পাও।
+- **Integrity check:** "প্রতিটা order-এর payment আছে কিনা" একটা snapshot-এ চালাও, ভুল alarm আসবে না।
+- **MongoDB:** WiredTiger engine নিজেও MVCC; multi-document transaction পুরোটা একটা snapshot থেকে পড়ে (read concern `"snapshot"`)।
+
+Report লম্বা হলে মনে রাখো অংশ 6: যতক্ষণ খোলা, ততক্ষণ পুরোনো version জমে। বড় report primary database-এ না চালিয়ে replica-তে চালানোর কারণ এটাও (<LessonLink id="m05-l19-leader-follower-replication" />)।
+
+### 12. Snapshot isolation যা সমাধান করে না
+
+Snapshot isolation মূলত **পড়া**-র সমস্যা সমাধান করে: একটা transaction কী দেখবে। কিন্তু দুটো transaction একসাথে **লিখলে**:
+
+- **Lost update:** PostgreSQL-এর repeatable read এটা ধরে (উপরের `40001`), MySQL-এরটা ধরে না। Read committed-এ কেউই না। পরের lesson-এ পুরো সমাধান।
+- **Write skew:** দুটো transaction আলাদা row লেখে, কিন্তু দুজনেই একই snapshot দেখে সিদ্ধান্ত নিয়েছিল। এখানে কোনো row-এ সংঘাত নেই, তাই snapshot isolation কিছুই ধরে না (<LessonLink id="m05-l16-write-skew-phantoms" />)।
+
+## নিজে চালিয়ে দেখো
+
+1. MVCC lab-এ "প্রতিটা SELECT-এ নতুন" রেখে শেষ পর্যন্ত চালাও। Report মোট কত দেখল? w2 পড়ার ধাপে কোন version "report দেখে" লেখা?
+2. "পুরো transaction-এ একটা" করে আবার চালাও। একই ধাপে কোন version দেখল? কেন transfer-এর commit হওয়া 400 তার চোখে পড়ল না?
+3. Transfer-এর ধাপগুলোতে table-এ কয়টা version হলো? প্রতিটার xmin আর xmax কী?
+4. প্রথম VACUUM-এ কয়টা মুছল? Report commit-এর পরের VACUUM-এ? কেন পার্থক্য?
+5. Bloat lab-এ 500 UPDATE/s, 200 B, "2 ঘণ্টা"। কত MB? "1 দিন" করলে?
+6. UPDATE/s 5,000 করো। কোন সময়সীমা থেকে বাড়তি জায়গা GB ছাড়ায়?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Snapshot ছাড়া report কতটা ভুল হতে পারে।** 10 লাখ account, report প্রতি সেকেন্ডে 50,000 row পড়ে। এর মধ্যে প্রতি সেকেন্ডে 100টা transfer।
+
+<Calc
+  title="Read committed-এ একটা লম্বা report-এর সময় কতগুলো transfer"
+  steps={[
+    { label: 'Report-এর সময়', expression: '10,00,000 ÷ 50,000', result: '20 s' },
+    { label: 'এর মধ্যে transfer', expression: '100 × 20', result: '2,000টা' },
+    { label: 'প্রতিটা transfer দুই account-এ; report একটা আগে আর একটা পরে পড়লে', expression: 'প্রতিটা transfer-এ', result: 'মোটে ± সেই transfer-এর অঙ্ক' },
+  ]}
+/>
+
+সর্বোচ্চ 2,000টা transfer অর্ধেক গোনা হতে পারে, আর কোনটা হয়েছে তা বোঝার উপায় নেই। Snapshot isolation-এ ভুল 0, কারণ পুরো report একটা মুহূর্তের।
+
+**হিসাব 2: একটা ভুলে যাওয়া transaction-এর দাম।** প্রতি সেকেন্ডে 500টা update, প্রতিটা version 200 byte। একটা session 2 ঘণ্টা "idle in transaction"।
+
+<Calc
+  title="VACUUM মুছতে পারে না, এমন version"
+  steps={[
+    { label: '2 ঘণ্টা সেকেন্ডে', expression: '2 × 3,600', result: '7,200 s' },
+    { label: 'জমে থাকা dead version', expression: '500 × 7,200', result: '36,00,000' },
+    { label: 'জায়গা', expression: '36,00,000 × 200 B', result: '72,00,00,000 B ≈ 720 MB' },
+  ]}
+/>
+
+শুধু একটা ভুলে যাওয়া `BEGIN`। সাথে index-এর entry যোগ হয়, আর transaction বন্ধের পরও file আগের আকারে ফেরে না।
+
+**হিসাব 3: Txid কত দ্রুত ফুরায়।** প্রতি সেকেন্ডে 2,000টা লেখা transaction (পড়া-only transaction txid নেয় না)।
+
+<Calc
+  title="Wraparound-এর দূরত্ব আর জোর করা vacuum"
+  steps={[
+    { label: '"অতীত"-এর অর্ধেক বৃত্ত', expression: '2^31', result: '2,14,74,83,648 txid' },
+    { label: 'Freeze না হলে বিপদ পর্যন্ত সময়', expression: '2,147,483,648 ÷ 2,000', result: '≈ 10,73,742 s ≈ 12.4 দিন' },
+    { label: 'autovacuum_freeze_max_age (20 কোটি) পূর্ণ হতে', expression: '20,00,00,000 ÷ 2,000', result: '1,00,000 s ≈ 27.8 ঘণ্টা' },
+  ]}
+/>
+
+এই হারে প্রায় প্রতিদিন বড় table-এ জোর করা vacuum চলবে, আর কোনো transaction কয়েক দিন খোলা থাকলে freeze আটকে সত্যিকারের বিপদ।
+
+**হিসাব 4: HOT update কত লেখা বাঁচায়।** একটা `products` table-এ 5টা index। প্রতি সেকেন্ডে 1,000টা update শুধু `view_count` বদলায় (যেটা কোনো index-এ নেই)।
+
+<Calc
+  title="প্রতি update-এ লেখা: HOT বনাম সাধারণ"
+  steps={[
+    { label: 'সাধারণ update', expression: '1 নতুন version + 5 index entry', result: '6টা লেখা' },
+    { label: 'HOT update (একই page-এ জায়গা আছে)', expression: '1 নতুন version', result: '1টা লেখা' },
+    { label: 'প্রতি সেকেন্ডে', expression: '1,000 × 6 বনাম 1,000 × 1', result: '6,000 বনাম 1,000' },
+  ]}
+/>
+
+`view_count`-এ index দিলে HOT আর সম্ভব না, লেখা 6 গুণ। এজন্যই "সব column-এ index" খারাপ ধারণা, আর ঘন ঘন বদলানো counter প্রায়ই আলাদা table বা Redis-এ রাখা হয়।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. MVCC নিজে বানিয়ে দেখা: xmin, xmax আর visibility নিয়ম"
+  code={mvccCode}
+  input={mvccInput}
+  output={mvccOutput}
+  python={mvccPython}
+>
+
+- **Input:** দুটো wallet (500, 500), txid 10 দিয়ে বানানো; একটা report আর একটা transfer (w2 থেকে 100 → w1)।
+- **Read committed (প্রতি পড়ায় নতুন snapshot):** w1 = 500, w2 = 400, মোট 900।
+- **Snapshot (একটা snapshot):** w1 = 600, w2 = 400 (আগের transfer-এর পর থেকে শুরু), transfer-এর পরও মোট 1,000।
+- **শেষে table:** 6টা version। পুরোনোগুলো মোছা না, শুধু `xmax` বসানো।
+
+কোথায় লাগে: PostgreSQL-এ কেন update-ভারী table ফোলে, কেন `SELECT count(*)` প্রতিটা row-এর visibility দেখতে হয় বলে ধীর, এসব বোঝার ভিত্তি।
+
+</CodeSample>
+
+<CodeSample
+  title="2. সত্যিকারের database: আলাদা statement বনাম একটা read transaction"
+  code={snapreadCode}
+  input={snapreadInput}
+  output={snapreadOutput}
+  python={snapreadPython}
+>
+
+- **Input:** একই SQLite file-এ দুটো connection, WAL mode; wallet 500 আর 500।
+- **আলাদা statement:** মাঝে transfer, মোট 900 (read skew)।
+- **একটা read transaction-এ দুটো SELECT:** মাঝে আরেকটা transfer, তবু মোট 1,000।
+- **Commit-এর পর নতুন করে পড়া:** 700 আর 300, মোট 1,000।
+
+কোথায় লাগে: Report বা export script-এ কয়েকটা query একসাথে চালালে একটা transaction-এ রাখো। PostgreSQL-এ সাথে `REPEATABLE READ` দিতে ভুলো না।
+
+</CodeSample>
+
+<CodeSample
+  title="3. পুরোনো version কোথায় থাকে: PostgreSQL-এর ধরন বনাম InnoDB-র undo log"
+  code={undoCode}
+  input={undoInput}
+  output={undoOutput}
+  python={undoPython}
+>
+
+- **Input:** একটা counter row 10,000 বার update, পুরো সময় একটা report transaction খোলা।
+- **PostgreSQL ধরন:** table-এ 10,001টা version; report খোলা থাকতে VACUUM 0টা মোছে; বন্ধের পর 10,000টা।
+- **InnoDB ধরন:** table-এ 1টা row, undo log-এ 10,000টা record; report পুরোনো মান পেতে 10,000টা record পেছনে হাঁটে।
+
+কোথায় লাগে: Production-এ লম্বা transaction খুঁজে বের করার কারণ বোঝা: PostgreSQL-এ bloat, MySQL-এ history list আর ধীর পুরোনো snapshot read।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="পড়ার সামঞ্জস্য: কোন level কখন"
+  rows={[
+    {
+      option: 'Read committed (statement প্রতি snapshot)',
+      benefits: 'প্রতিটা statement সর্বশেষ data দেখে; পুরোনো version কম সময় আটকে থাকে; update-এ সংঘাত-error নেই।',
+      costs: 'Read skew: একাধিক query-র ফল আলাদা মুহূর্তের।',
+      chooseWhen: 'সাধারণ web request, যেখানে একটা query বা একটু অমিল চলে।',
+    },
+    {
+      option: 'Snapshot isolation (repeatable read)',
+      benefits: 'পুরো transaction একটা মুহূর্ত দেখে; পাঠক লেখককে আটকায় না; PostgreSQL-এ একসাথে update ধরে।',
+      costs: 'লম্বা হলে bloat বা undo জমে; PostgreSQL-এ 40001 এলে retry লাগে; write skew আটকায় না।',
+      chooseWhen: 'Report, backup, export, integrity check, কয়েকটা query মিলিয়ে সিদ্ধান্ত।',
+    },
+    {
+      option: 'Report replica-তে চালানো',
+      benefits: 'Primary-র ওপর চাপ আর bloat নেই।',
+      costs: 'Replica একটু পিছিয়ে থাকতে পারে; replica-তেও লম্বা query-র নিজস্ব সমস্যা আছে।',
+      chooseWhen: 'ভারী analytics নিয়মিত চলে।',
+    },
+    {
+      option: 'Read lock (MVCC ছাড়া)',
+      benefits: 'পুরোনো version রাখার জায়গা লাগে না।',
+      costs: 'লম্বা পড়া সব লেখা আটকায়, লম্বা লেখা সব পড়া।',
+      chooseWhen: 'আজকের সাধারণ database-এ প্রায় কখনো না।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **PostgreSQL:** MVCC সবকিছুর ভিত্তি; autovacuum কখনো বন্ধ করো না; `pg_stat_user_tables`-এ `n_dead_tup` আর `last_autovacuum` দেখো।
+- **MySQL InnoDB:** default repeatable read (snapshot); history list length নজরে রাখো।
+- **Monitoring:** লম্বা খোলা transaction-এর alert দাও (ধরো 5 মিনিটের বেশি), PostgreSQL-এ `idle_in_transaction_session_timeout` চালু রাখো।
+- **Backup tool:** `pg_dump`, `mysqldump --single-transaction` দুটোই snapshot ব্যবহার করে, তাই চলমান site-এ সামঞ্জস্যপূর্ণ backup দেয়।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Level বদলানোর দরকার সাধারণ request-এ নেই। কিন্তু দুটো অভ্যাস এখনই: report বা export-এর কয়েকটা query একটা `REPEATABLE READ` transaction-এ চালাও, আর কোনো transaction যেন খোলা পড়ে না থাকে (error-এর পথে `ROLLBACK`, `finally`-তে `release()`)।
+
+## সাধারণ ভুল
+
+1. **"Repeatable read সব database-এ একই" ভাবা।** PostgreSQL একসাথে update-এ error দেয়, MySQL দেয় না। নাম না, আচরণ পরীক্ষা করো।
+2. **Report-এর query-গুলো আলাদা আলাদা চালানো।** প্রতিটা আলাদা মুহূর্ত দেখে; মোট মেলে না।
+3. **Transaction খোলা ফেলে রাখা।** `psql`-এ `BEGIN` লিখে ভুলে যাওয়া, বা code-এ error-এর পথে `ROLLBACK` না করা: পুরো database-এর VACUUM থামে।
+4. **Autovacuum বন্ধ করা বা খুব ধীর রাখা "performance-এর জন্য"।** Bloat আর wraparound-এর ঝুঁকি অনেক বড়।
+5. **ঘন ঘন বদলানো column-এ index দেওয়া।** HOT update বন্ধ হয়, প্রতিটা update সব index-এ লেখে।
+6. **"Snapshot isolation আছে, তাই সব race শেষ" ভাবা।** Write skew আর (MySQL-এ) lost update এখনো ঘটে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Read skew মানে দুই মুহূর্তের commit হওয়া data মিশে অসম্ভব অবস্থা দেখা; backup, report আর integrity check-এ মারাত্মক।',
+    'Snapshot isolation: transaction প্রথম query-র মুহূর্তে commit হওয়া data-ই শেষ পর্যন্ত দেখে; পাঠক লেখককে আটকায় না, লেখক পাঠককে না।',
+    'MVCC: প্রতিটা version-এ xmin (বানিয়েছে) আর xmax (মুছেছে); update = পুরোনোতে xmax + নতুন version; চলমান, abort হওয়া আর পরে শুরু হওয়া transaction-এর লেখা অদৃশ্য।',
+    'পুরোনো version মোছে VACUUM (InnoDB-তে purge), সীমা সবচেয়ে পুরোনো খোলা transaction; একটা ভুলে যাওয়া transaction bloat আর wraparound-এর ঝুঁকি আনে।',
+    'নাম বিভ্রান্তিকর: PostgreSQL আর MySQL-এ repeatable read, Oracle-এ serializable; আচরণও আলাদা। Snapshot isolation write skew আটকায় না।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ মূলত দেখেছি একটা transaction কী **পড়ে**। কিন্তু checkout-এর আসল ঝামেলা ছিল দুজন একসাথে **লেখা**: দুজন stock পড়ে, দুজনেই হিসাব করে লেখে, একজনের লেখা হারায়। PostgreSQL-এর repeatable read সেটা error দিয়ে ধরে, MySQL-এরটা ধরে না, read committed কেউই না। Lost update আটকানোর সব উপায় (atomic update, `SELECT … FOR UPDATE`, version column দিয়ে optimistic locking), আর কখন কোনটা, এবার একসাথে।
+
+পরের lesson: <LessonLink id="m05-l15-lost-updates-locking" />।

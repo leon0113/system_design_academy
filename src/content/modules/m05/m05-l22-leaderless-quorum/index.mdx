@@ -1,0 +1,402 @@
+import { QuorumLab } from './diagrams';
+import { quorumCode, quorumInput, quorumOutput, quorumPython, calcCode, calcInput, calcOutput, calcPython, merkleCode, merkleInput, merkleOutput, merklePython } from './code';
+
+## আজকের সমস্যা
+
+তোমার app-এর cart service-এর একটাই কাজ: "Add to cart" কখনো ব্যর্থ হবে না। Sale-এর রাতে একটা cart হারানো মানে একটা বিক্রি হারানো।
+
+এখন cart রাখা আছে leader-follower database-এ। গত মাসে leader-এর machine-এ hardware সমস্যা হলো। Failover-এ লাগল 25 সেকেন্ড: নষ্ট বুঝতে timeout, নতুন leader বাছা, সব app server-কে নতুন ঠিকানা জানানো (<LessonLink id="m05-l19-leader-follower-replication" section="6. Leader নষ্ট হলে: failover" />)। সেই 25 সেকেন্ড কেউ cart-এ কিছু যোগ করতে পারেনি।
+
+Multi-leader-এ (<LessonLink id="m05-l21-multi-leader-replication" />) তবু প্রতিটা লেখা কোনো একটা leader দিয়ে যায়। প্রশ্ন: যদি **কোনো leader-ই না থাকে**, আর যেকোনো replica লেখা নিতে পারে? তাহলে failover-এর দরকারই থাকে না।
+
+## এক লাইনে উত্তর
+
+Leaderless replication-এ client (বা একটা coordinator) প্রতিটা লেখা n-টা replica-তে একসাথে পাঠায়, w-টা ack পেলে সফল; পড়ার সময় r-টা replica-র উত্তর নিয়ে সবচেয়ে নতুন version নেয়। w + r > n হলে লেখার দল আর পড়ার দলে অন্তত একটা replica মিলবে, তাই সাধারণত নতুন data পাওয়া যায়। পুরোনো copy ঠিক হয় read repair আর anti-entropy দিয়ে। তবে quorum পাকা নিশ্চয়তা না: কয়েকটা ক্ষেত্রে পুরোনো data তবু আসে।
+
+## সহজ উদাহরণ
+
+পাঁচজনের একটা বন্ধুদল ঠিক করল, ট্যুরের তারিখ বদলালে অন্তত তিনজনকে জানাতে হবে। আর কেউ তারিখ জানতে চাইলে অন্তত তিনজনকে জিজ্ঞেস করতে হবে, যার কথায় সবচেয়ে নতুন তারিখ, সেটাই ঠিক।
+
+পাঁচজনের মধ্যে তিনজনের দুটো দল সবসময় অন্তত একজনে মেলে। তাই জিজ্ঞেস করা তিনজনের অন্তত একজন নতুন তারিখ জানবেই। একজন বন্ধু ফোন বন্ধ রাখলেও কাজ থামে না; কোনো "দলনেতা" লাগে না।
+
+উদাহরণ কোথায় মেলে না: মানুষ "কোনটা নতুন" বুঝতে পারে কথা শুনে। Database-কে বুঝতে হয় version নম্বর দিয়ে, আর দুজন একসাথে দুই তারিখ জানালে কোনটা নতুন, version দিয়ে সবসময় বলা যায় না (পরের lesson)।
+
+## ধাপে ধাপে
+
+### 1. Leader ছাড়া replication
+
+এতক্ষণ একটা নিয়ম ছিল: client লেখা পাঠায় একজন leader-কে, আর leader-ই ঠিক করে লেখাগুলো কোন ক্রমে বসবে, follower-রা সেই ক্রম মানে।
+
+<Term name="Leaderless Replication">যে replication-এ কোনো leader নেই: যেকোনো replica সরাসরি লেখা নেয়, client বা coordinator লেখা আর পড়া কয়েকটা replica-তে একসাথে পাঠায়, আর লেখার কোনো নির্দিষ্ট ক্রম কেউ চাপিয়ে দেয় না।</Term>
+
+ধারণাটা পুরোনো, কিন্তু relational database-এর যুগে প্রায় হারিয়ে গিয়েছিল। Amazon-এর ভেতরের Dynamo system আবার জনপ্রিয় করে, তাই একে **Dynamo-style** বলে। Cassandra, ScyllaDB আর (এখন প্রায় অচল) Riak, Voldemort এই ধাঁচের। নাম মিললেও AWS-এর DynamoDB service এই নকশার না: তার ভেতরে প্রতিটা partition-এর একজন leader আছে।
+
+দুই রকম বাস্তবায়ন: কোথাও client নিজেই সব replica-তে পাঠায়, কোথাও একটা **coordinator node** client-এর হয়ে পাঠায় (Cassandra-য় যে node request পায়, সে-ই coordinator)। কিন্তু coordinator leader না: সে লেখার ক্রম ঠিক করে না। এই পার্থক্যের ফল অনেক গভীর, পুরো lesson জুড়ে দেখবে।
+
+### 2. একটা node বন্ধ থাকলে লেখা
+
+তোমার cart-এর data তিনটা replica-তে। Replica 3 OS update-এর জন্য restart হচ্ছে।
+
+Leader-based-এ leader বন্ধ হলে failover লাগত। Leaderless-এ failover বলে কিছু নেই:
+
+1. Client নতুন cart (v2) তিন replica-তেই একসাথে পাঠায়।
+2. Replica 1 আর 2 নেয়, ack দেয়। Replica 3 বন্ধ, পায় না।
+3. নিয়ম: তিনের মধ্যে দুটো ack পেলেই সফল। Client replica 3-এর না-পাওয়া উপেক্ষা করে।
+
+এবার replica 3 ফিরে এলো, কিন্তু তার কাছে পুরোনো v1। কেউ যদি শুধু replica 3 থেকে পড়ে, পুরোনো cart দেখবে।
+
+সমাধান: **পড়াও কয়েকটা replica থেকে একসাথে।** একজন দিল v1, আরেকজন v2। প্রতিটা মানের সাথে একটা version নম্বর থাকে, বড় version জেতে। (একসাথে দুটো লেখা হলে version কীভাবে ঠিক হয়, <LessonLink id="m05-l23-concurrent-writes" />-এ।)
+
+### 3. পুরোনো copy ঠিক করা: read repair আর anti-entropy
+
+লক্ষ্য: শেষে প্রতিটা replica-তে সব লেখা থাকবে। বন্ধ থেকে ফেরা replica তার হারানো লেখা কীভাবে পাবে? দুটো উপায়:
+
+<Term name="Read Repair">পড়ার সময় কয়েকটা replica-র উত্তর মিলিয়ে কোনটা পুরোনো ধরা পড়লে, সেই replica-তে নতুন মানটা লিখে দেওয়া।</Term>
+
+উপরের উদাহরণে client দেখল replica 3 v1 দিচ্ছে, অন্যরা v2; তাই replica 3-এ v2 লিখে দিল। যে data ঘনঘন পড়া হয়, তার জন্য চমৎকার।
+
+<Term name="Anti-Entropy">একটা background process যা সারাক্ষণ replica-দের data তুলনা করে আর একজনের কাছে নেই এমন data অন্যজনের কাছ থেকে copy করে দেয়।</Term>
+
+Leader-এর replication log-এর মতো anti-entropy কোনো ক্রম মেনে copy করে না, আর copy হতে অনেক দেরি হতে পারে। সব system দুটো রাখে না। শুধু read repair থাকলে যে data কম পড়া হয় তা কিছু replica-তে অনেকদিন অনুপস্থিত থাকে, তাই তার durability কম।
+
+**দুটো replica-য় কোটি key, পার্থক্য খুঁজবে কীভাবে?** প্রতিটা key পাঠিয়ে তুলনা করলে network ভরে যায়। কৌশল:
+
+<Term name="Merkle Tree">একটা hash-এর গাছ: নিচে data-র টুকরা (bucket) প্রতিটার hash, তার ওপরে প্রতি জোড়া hash-এর hash, এভাবে একটা root পর্যন্ত; দুই গাছের root মিললে সব data এক, না মিললে নিচে নেমে কোন bucket আলাদা তা খুঁজে বের করা যায়।</Term>
+
+দুই replica প্রথমে শুধু root hash বদলায়। মিললে কাজ শেষ। না মিললে দুই সন্তানের hash, যেটা আলাদা শুধু সেদিকে নামো। শেষে শুধু আলাদা bucket-গুলোর key পাঠাও। পাঠানো data-র পরিমাণ পার্থক্যের সমান, পুরো data-র না (হিসাব 4, code 3)। Cassandra-র `nodetool repair` এভাবেই Merkle tree দিয়ে কাজ করে।
+
+### 4. Quorum: n, w, r
+
+উপরে লেখা দুটো replica-তে পৌঁছালেই সফল ধরেছি। একটায় পৌঁছালে চলত? কতদূর নামা যায়?
+
+যুক্তিটা এমন: প্রতিটা সফল লেখা যদি তিনের মধ্যে অন্তত দুটোয় থাকে, তাহলে বড়জোর একটা replica পুরোনো। দুটো থেকে পড়লে অন্তত একটা নতুন হবেই।
+
+<Term name="Quorum">একটা কাজ সফল ধরতে ন্যূনতম কয়টা replica-র সম্মতি লাগে: n-টা replica-র মধ্যে লেখায় w-টা ack আর পড়ায় r-টা উত্তর; w + r > n হলে লেখা আর পড়ার দলে অন্তত একটা replica মিলবে।</Term>
+
+- **n:** একটা মান কয়টা replica-তে থাকে।
+- **w:** লেখা সফল হতে কয়টা ack।
+- **r:** পড়ার সময় কয়টা উত্তর লাগে।
+
+w + r > n হলে লেখা যে w-টা replica-তে গেছে আর পড়া যে r-টা থেকে, এই দুই দল **অবশ্যই** অন্তত একটা replica-তে মিলবে। তুমি w আর r-কে ভাবতে পারো ভোট হিসেবে: কাজটা বৈধ হতে ন্যূনতম কয়টা ভোট।
+
+গুরুত্বপূর্ণ খুঁটিনাটি: লেখা আর পড়া সাধারণত **সব n-টা replica-তেই** পাঠানো হয়। w আর r শুধু বলে কয়টার উত্তরের **অপেক্ষা** করব। (Cassandra পড়ার সময় খরচ বাঁচাতে কয়েকজনের কাছে পুরো data আর বাকিদের কাছে শুধু digest চায়, কিন্তু অপেক্ষার নিয়ম একই।)
+
+Cluster-এ n-এর চেয়ে বেশি node থাকতে পারে। প্রতিটা মান থাকে শুধু তার নির্দিষ্ট n-টা node-এ; এভাবে data ভাগ হয় (<LessonLink id="m05-l24-partitioning-sharding" />)।
+
+<QuorumLab />
+
+<LessonVideo title="Video: Leaderless replication, quorum, read repair আর hinted handoff" />
+
+### 5. n, w, r কীভাবে বাছবে
+
+প্রচলিত বাছাই: n বিজোড় (3 বা 5), আর w = r = (n + 1) / 2 উপরের দিকে গোল করে। n = 3 হলে w = r = 2।
+
+| নিয়ম | কী হয় |
+|---|---|
+| w < n | একটা node বন্ধ থাকলেও লেখা চলে |
+| r < n | একটা node বন্ধ থাকলেও পড়া চলে |
+| n = 3, w = 2, r = 2 | একটা node নষ্ট সহ্য হয় |
+| n = 5, w = 3, r = 3 | দুটো node নষ্ট সহ্য হয় |
+| w = n, r = 1 | পড়া দ্রুততম, কিন্তু একটা node নষ্ট হলেই সব লেখা ব্যর্থ |
+| w = 1, r = n | লেখা দ্রুততম, কিন্তু একটা node নষ্ট হলেই সব পড়া ব্যর্থ |
+
+দরকারি সংখ্যক node না পেলে লেখা বা পড়া error দেয়। Node কেন উত্তর দিল না (crash, disk ভরা, network) তাতে কিছু যায় আসে না; শুধু দেখা হয় সফল উত্তর এলো কিনা।
+
+**Latency-র দিক:** w-টা ack-এর অপেক্ষা মানে w-তম দ্রুত replica-র অপেক্ষা। তিনটা replica-র একটা GC বা disk-এর কারণে ধীর হলে w = 2 তাকে উপেক্ষা করে, w = 3 তার জন্য বসে থাকে (হিসাব 3)। তাই leaderless database একটা node ধীর হলেও দ্রুত থাকে।
+
+w আর r সাধারণত সংখ্যাগরিষ্ঠ (n/2-এর বেশি) রাখা হয়, কারণ তাতে w + r > n থাকে আর n/2 পর্যন্ত node নষ্ট সহ্য হয়। তবে quorum-কে সংখ্যাগরিষ্ঠ হতেই হবে এমন না; দরকার শুধু লেখা আর পড়ার দল মিলবে।
+
+### 6. w + r ≤ n: কম অপেক্ষা, বেশি পুরোনো data
+
+ইচ্ছা করে w আর r কমানো যায়, যাতে w + r ≤ n। তখনও request সব n-এ যায়, শুধু কম উত্তরে সন্তুষ্ট।
+
+- **লাভ:** latency কম, আর availability বেশি। Network সমস্যায় অনেক replica নাগালের বাইরে গেলেও কাজ চলে, যতক্ষণ নাগালের replica w বা r-এর নিচে না নামে।
+- **দাম:** পুরোনো data পড়ার সম্ভাবনা বেশি, কারণ তোমার পড়া হয়তো নতুন data-ওয়ালা replica-কে ছোঁয়নি (হিসাব 2-এ n = 3, w = 1, r = 1-এ প্রায় 67%)।
+
+Cassandra-য় এই বাছাই প্রতিটা query-তে: consistency level `ONE`, `QUORUM`, `LOCAL_QUORUM`, `ALL` ইত্যাদি। Node.js আর Python driver-এ:
+
+```ts
+import cassandra from 'cassandra-driver';
+const { consistencies } = cassandra.types;
+
+// Cart writes: wait for a majority of replicas in the local datacenter
+await client.execute(
+  'UPDATE carts SET items = ? WHERE user_id = ?',
+  [items, userId],
+  { prepare: true, consistency: consistencies.localQuorum },
+);
+
+// "Recently viewed" can tolerate staleness: one replica is enough
+await client.execute('SELECT items FROM recently_viewed WHERE user_id = ?', [userId], {
+  prepare: true,
+  consistency: consistencies.one,
+});
+```
+
+```python
+from cassandra import ConsistencyLevel
+from cassandra.query import SimpleStatement
+
+# Cart writes: wait for a majority of replicas in the local datacenter
+session.execute(
+    SimpleStatement('UPDATE carts SET items = %s WHERE user_id = %s',
+                    consistency_level=ConsistencyLevel.LOCAL_QUORUM),
+    (items, user_id),
+)
+
+# "Recently viewed" can tolerate staleness: one replica is enough
+session.execute(
+    SimpleStatement('SELECT items FROM recently_viewed WHERE user_id = %s',
+                    consistency_level=ConsistencyLevel.ONE),
+    (user_id,),
+)
+```
+
+### 7. w + r > n হলেও পুরোনো data: quorum-এর সীমা
+
+Quorum দেখে মনে হয় পড়া সবসময় শেষ লেখা দেবে। বাস্তবে কয়েকটা ক্ষেত্রে দেয় না:
+
+1. **Sloppy quorum** (পরের অংশ): লেখা হয়তো নিজের n-টা replica-র বাইরের node-এ গেছে, তখন overlap-এর নিশ্চয়তা নেই।
+2. **দুটো লেখা একসাথে:** কোনটা আগে বোঝা যায় না। নিরাপদ পথ মেলানো; timestamp দিয়ে বিজয়ী বাছলে (LWW) ঘড়ির ভুলে লেখা হারায়।
+3. **লেখা চলার সময় পড়া:** লেখা কিছু replica-তে পৌঁছেছে, কিছুতে না। পড়া পুরোনো দেবে না নতুন, অনির্দিষ্ট।
+4. **ব্যর্থ লেখার rollback নেই:** লেখা কয়েকটা replica-তে সফল হলো, মোট w-এর কম, তাই client "ব্যর্থ" পেল। কিন্তু যেখানে বসেছে সেখান থেকে মোছা হয় না। পরের পড়া সেই "ব্যর্থ" মান দেখাতেও পারে (lab-এ একটাই replica চালু রেখে দেখো)।
+5. **পুরোনো copy থেকে restore:** নতুন মান রাখা একটা node নষ্ট হলো, আর তাকে ফিরিয়ে আনা হলো পুরোনো মানের replica থেকে। এখন নতুন মান w-এর কম replica-তে, quorum-এর শর্ত ভাঙা।
+6. **সব ঠিক থাকলেও সময়ের দুর্ভাগ্য:** কিছু সূক্ষ্ম ক্রমে পড়া নতুন মান দেখে, তার পরের পড়া পুরোনো দেখে; এর আলোচনা linearizability-তে (<LessonLink id="m10-l06-linearizability" />)।
+
+তাই Dynamo-style database মূলত এমন কাজের জন্য যেখানে eventual consistency চলে। w আর r দিয়ে পুরোনো data পড়ার **সম্ভাবনা** কমানো-বাড়ানো যায়, কিন্তু একে পাকা নিশ্চয়তা ভেবো না।
+
+বিশেষ করে <LessonLink id="m05-l20-replication-lag" />-এর নিশ্চয়তাগুলো (read-your-writes, monotonic reads, consistent prefix) সাধারণত পাওয়া যায় না। এর চেয়ে শক্ত নিশ্চয়তা চাইলে transaction বা consensus লাগে।
+
+**Staleness মাপা কঠিন।** Leader-based-এ lag মাপা যায়: leader-এর log-এর অবস্থান থেকে follower-এর অবস্থান বিয়োগ। Leaderless-এ লেখার কোনো নির্দিষ্ট ক্রম নেই, তাই এমন একক সংখ্যা নেই। আর শুধু read repair থাকলে কম পড়া মান কত পুরোনো হতে পারে তার কোনো সীমাই নেই। তবু যতটা পারো মাপো: hint কতগুলো জমে আছে, repair কতক্ষণ আগে চলেছে, read repair কত ঘনঘন হচ্ছে। "Eventually"-কে সংখ্যায় আনাই লক্ষ্য।
+
+### 8. Sloppy quorum আর hinted handoff
+
+Quorum একটা node নষ্ট বা ধীর হলে টিকে যায়। কিন্তু network বিচ্ছিন্নতায় একটা client অনেক node থেকে কাটা পড়তে পারে। সেই node-গুলো চালু, অন্য client পৌঁছাতে পারে, কিন্তু এই client-এর কাছে তারা মৃতের সমান। তখন w বা r পূরণ হয় না।
+
+বড় cluster-এ (n-এর অনেক বেশি node) client হয়তো কিছু node-এ পৌঁছাতে পারে, শুধু এই মানের নিজের n-টা node-এ না। তখন দুটো পথ:
+
+- quorum না মিললে সব request-এ error দাও, নাকি
+- লেখা নিয়ে নাও, রাখো এমন node-এ যারা নাগালে আছে কিন্তু এই মানের নিজের n-এর মধ্যে না?
+
+<Term name="Sloppy Quorum">নিজের n-টা replica-র যথেষ্ট সংখ্যক নাগালের বাইরে থাকলে, নাগালের অন্য node-দের ack দিয়ে w বা r পূরণ করা; লেখা টিকে থাকে, কিন্তু পড়ার দলের সাথে overlap-এর নিশ্চয়তা থাকে না।</Term>
+
+<Term name="Hinted Handoff">যে node অন্যের হয়ে সাময়িকভাবে লেখা রেখেছিল, আসল replica আবার নাগালে এলে সেই লেখা তাকে পাঠিয়ে দেওয়া; লেখার সাথে রাখা "কার জন্য" নোটটাই hint।</Term>
+
+তুলনা: চাবি হারিয়ে ঘরে ঢুকতে না পারলে প্রতিবেশীর বাসায় রাত কাটানো; চাবি পেলে প্রতিবেশী ভদ্রভাবে বাড়ি পাঠিয়ে দেয়।
+
+Sloppy quorum লেখার availability বাড়ায়: যেকোনো w-টা node চালু থাকলেই লেখা চলে। কিন্তু w + r > n হলেও নতুন মান পড়ার নিশ্চয়তা নেই, কারণ নতুন মান হয়তো n-এর বাইরের node-এ। এটা আসলে quorum না, শুধু durability-র আশ্বাস: data কোথাও w-টা node-এ আছে। Hinted handoff শেষ না হওয়া পর্যন্ত r-টা পড়ায় দেখা যাবে, এমন কথা নেই।
+
+Dynamo-ধাঁচের database-এ এটা ঐচ্ছিক। Riak-এ default চালু ছিল; Cassandra-য় sloppy quorum নেই, তবে hinted handoff আছে: বন্ধ replica-র লেখা coordinator hint হিসেবে রাখে (default 3 ঘণ্টা পর্যন্ত), কিন্তু সেই hint consistency level-এর ack হিসেবে গোনা হয় না। 3 ঘণ্টার বেশি বন্ধ থাকলে hint আর জমে না, তখন repair (anti-entropy) চালাতে হয়।
+
+### 9. কয়েকটা data center-এ leaderless
+
+একসাথে লেখা, network বিচ্ছিন্নতা আর latency-র ওঠানামা সহ্য করার জন্যই নকশা, তাই কয়েকটা data center-এও leaderless মানায়।
+
+Cassandra-য় n-এর মধ্যে সব data center-এর replica, আর config-এ বলে দাও প্রতিটা data center-এ কয়টা। প্রতিটা লেখা সব replica-তে যায়, কিন্তু client সাধারণত শুধু **নিজের data center-এর** quorum-এর অপেক্ষা করে (`LOCAL_QUORUM`), যাতে data center-এর মাঝের link-এর দেরি বা বিচ্ছিন্নতা তাকে না ছোঁয়। দূরের data center-এর লেখা পেছনে async-এ চলে।
+
+Riak-এর পথ ছিল আলাদা: client-database কথাবার্তা এক data center-এর ভেতরে, n মানে এক data center-এর replica, আর data center-এর মাঝে async replication, অনেকটা multi-leader-এর মতো।
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এর default: n = 3, w = 2, r = 2, replica 3 লেখার সময় বন্ধ, পুরোনো copy আগে উত্তর দেয়। Client কী পড়ল? Replica 3-এর কী হলো?
+2. r = 1 করো। এখন? "এলোমেলো read-এ পুরোনো পাওয়ার সম্ভাবনা" কত, কেন?
+3. শুধু replica 1 চালু রাখো (w = 2)। Write সফল? Replica 1-এ কী আছে? "নতুন copy আগে উত্তর দেয়" বেছে নিলে client কী পড়ে?
+4. n = 5, w = 3, r = 3। দুটো replica বন্ধ রাখো। সব ঠিক? তৃতীয়টা বন্ধ করলে?
+5. n = 5, w = 1, r = 5 আর w = 5, r = 1 তুলনা করো। একটা replica বন্ধ থাকলে কোনটায় লেখা ব্যর্থ?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: quorum-এ availability।** ধরো (**অনুমান**) প্রতিটা replica 99% সময় চালু, আর একে অপরের থেকে স্বাধীনভাবে নষ্ট হয়। n = 3।
+
+<Calc
+  title="লেখা কতক্ষণ সম্ভব: w = 2 বনাম w = 3"
+  steps={[
+    { label: 'w = 3: তিনটাই চালু', expression: '0.99³', result: '0.970299 (97.03%)' },
+    { label: 'w = 2: অন্তত দুটো চালু', expression: '0.99³ + 3 × 0.99² × 0.01', result: '0.970299 + 0.029403 = 0.999702 (99.97%)' },
+    { label: 'বছরে লেখা বন্ধ, w = 3', expression: '(1 − 0.970299) × 8,760 ঘণ্টা', result: '≈ 260 ঘণ্টা' },
+    { label: 'বছরে লেখা বন্ধ, w = 2', expression: '(1 − 0.999702) × 8,760 ঘণ্টা', result: '≈ 2.6 ঘণ্টা' },
+  ]}
+/>
+
+একটা ack কম চাওয়ায় লেখা বন্ধের সময় প্রায় 100 গুণ কমল। বাস্তবে একই rack-এর node একসাথে নষ্ট হয়, তাই সংখ্যাটা এত ভালো হয় না; সেজন্য replica আলাদা rack বা zone-এ রাখা হয়।
+
+**হিসাব 2: পুরোনো data পড়ার সম্ভাবনা।** ধরো লেখা ঠিক w-টা replica-তে পৌঁছেছে, আর পড়া এলোমেলো r-টা replica বাছে। পুরোনো পাওয়া মানে r-টার একটাও লেখার দলে নেই।
+
+<Calc
+  title="C(n − w, r) ÷ C(n, r)"
+  steps={[
+    { label: 'n = 3, w = 1, r = 1', expression: 'C(2,1) ÷ C(3,1) = 2 ÷ 3', result: '≈ 67%' },
+    { label: 'n = 3, w = 2, r = 1', expression: 'C(1,1) ÷ C(3,1) = 1 ÷ 3', result: '≈ 33%' },
+    { label: 'n = 3, w = 2, r = 2', expression: 'C(1,2) ÷ C(3,2) = 0 ÷ 3', result: '0%' },
+    { label: 'n = 5, w = 2, r = 2', expression: 'C(3,2) ÷ C(5,2) = 3 ÷ 10', result: '30%' },
+  ]}
+/>
+
+w + r > n হলেই সংখ্যাটা শূন্যে নামে, কারণ পুরোনো-শুধু দল থেকে r-টা বাছাই অসম্ভব। (অনুচ্ছেদ 7-এর ক্ষেত্রগুলো এই হিসাবে নেই।)
+
+**হিসাব 3: একটা ধীর replica।** তিনটা replica-র উত্তর আসে 4 ms, 6 ms আর 150 ms-এ (তৃতীয়টা GC pause-এ)।
+
+<Calc
+  title="কয়টা ack-এর অপেক্ষা"
+  steps={[
+    { label: 'w = 1: সবচেয়ে দ্রুত', expression: 'min(4, 6, 150)', result: '4 ms' },
+    { label: 'w = 2: দ্বিতীয় দ্রুত', expression: 'sorted → 4, 6, 150; দ্বিতীয়টা', result: '6 ms' },
+    { label: 'w = 3: সবার অপেক্ষা', expression: 'max(4, 6, 150)', result: '150 ms' },
+  ]}
+/>
+
+w = 2 একটা ধীর node-কে কোনো দাম না দিয়েই উপেক্ষা করে। Leader-based-এ leader ধীর হলে সব লেখা ধীর।
+
+**হিসাব 4: Merkle tree-তে কত কম data।** একটা replica-য় (**অনুমান**) 10 কোটি key, 65,536টা bucket-এ ভাগ, 10টা bucket-এ পার্থক্য।
+
+<Calc
+  title="সব key তুলনা বনাম Merkle tree"
+  steps={[
+    { label: 'প্রতি bucket-এ key', expression: '100,000,000 ÷ 65,536', result: '≈ 1,526' },
+    { label: 'পাঠাতে হবে', expression: '10 × 1,526', result: '15,260 key' },
+    { label: 'মোটের কত ভাগ', expression: '15,260 ÷ 100,000,000', result: '≈ 0.015%' },
+    { label: 'গাছের গভীরতা', expression: '65,536 = 2¹⁶', result: '16 ধাপ, প্রতি আলাদা bucket-এ বড়জোর 2 × 16টা hash তুলনা' },
+  ]}
+/>
+
+**হিসাব 5: hinted handoff-এ কত hint জমে।** 6 node-এর cluster, n = 3, তাই প্রতিটা node মোট key-এর 3 ÷ 6 = অর্ধেকের replica। লেখা 2,000/s। একটা node 10 মিনিট বন্ধ।
+
+<Calc
+  title="বন্ধ node-এর জন্য জমা লেখা"
+  steps={[
+    { label: 'তার ভাগের লেখা', expression: '2,000 × 0.5', result: '1,000/s' },
+    { label: '10 মিনিটে hint', expression: '1,000 × 600', result: '6,00,000' },
+    { label: 'Cassandra-র default সীমা 3 ঘণ্টা পর্যন্ত', expression: '1,000 × 3 × 3,600', result: '1,08,00,000' },
+  ]}
+/>
+
+এই hint-গুলো অন্য node-এর disk আর ফেরার পর network খায়। Node 3 ঘণ্টার বেশি বন্ধ থাকলে hint আর জমে না; তখন anti-entropy repair ছাড়া সে পুরো ধরতে পারে না।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Quorum write, quorum read আর read repair"
+  code={quorumCode}
+  input={quorumInput}
+  output={quorumOutput}
+  python={quorumPython}
+>
+
+- **Input:** তিনটা replica, w = 2, r = 2। প্রথম লেখা v1 তিনটাতেই; তারপর r3 restart-এ থাকাকালীন v2।
+- **put v2:** r1 আর r2 ack দিল, 2 ≥ 2, তাই সফল। কোনো failover লাগেনি।
+- **get:** r3 আগে উত্তর দিল v1, তারপর r1 দিল v2। বড় version জেতে, client পায় v2।
+- **Read repair:** r3-কে v2 লিখে দেওয়া হলো; শেষে তিনটাই v2।
+
+কোথায় লাগে: Cassandra বা ScyllaDB driver এসব ভেতরে করে; তোমার কাজ consistency level বাছা আর বোঝা কোন query কোন নিশ্চয়তা পায়।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Quorum calculator: পুরোনো data, availability আর latency"
+  code={calcCode}
+  input={calcInput}
+  output={calcOutput}
+  python={calcPython}
+>
+
+- **Input:** কয়েক রকম n, w, r; প্রতিটা replica 99% চালু; latency 4, 6 আর 150 ms।
+- **3 1 1:** পুরোনো পাওয়ার সম্ভাবনা 66.67%, কিন্তু লেখা আর পড়া দুটোই প্রায় সবসময় সম্ভব, আর দ্রুততম (4 ms)।
+- **3 2 2:** পুরোনো 0%, availability 99.97%, অপেক্ষা 6 ms: প্রচলিত বাছাই কেন জনপ্রিয়, এক লাইনে।
+- **3 3 1:** পড়া দ্রুত আর নিরাপদ, কিন্তু লেখার availability 97.03% আর প্রতিটা লেখা ধীর node-এর অপেক্ষায় 150 ms।
+
+কোথায় লাগে: নতুন table-এর consistency level ঠিক করার আগে এই তিন সংখ্যা পাশাপাশি দেখো।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Merkle tree দিয়ে anti-entropy"
+  code={merkleCode}
+  input={merkleInput}
+  output={merkleOutput}
+  python={merklePython}
+>
+
+- **Input:** 64টা key, 8টা bucket। Replica B-তে দুটো key পুরোনো (cart:13, cart:50), কারণ সে বন্ধ থাকার সময় লেখা হয়েছিল।
+- **Root আলাদা:** কোথাও পার্থক্য আছে। নিচে নেমে 15টা hash-এর মধ্যে 11টা তুলনা করে পাওয়া গেল bucket 2 আর 5।
+- **পাঠানো হলো** 64-এর মধ্যে 16টা key (দুই bucket), আসলে আলাদা দুটো।
+- বড় data-য় এই অনুপাত আরও নাটকীয় (হিসাব 4)।
+
+কোথায় লাগে: replica sync, backup যাচাই, এমনকি Git আর blockchain-ও একই ধারণায় দাঁড়িয়ে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Quorum বাছাই (n = 3)"
+  rows={[
+    {
+      option: 'w = 2, r = 2',
+      benefits: 'w + r > n; একটা node নষ্ট সহ্য; ধীর node উপেক্ষা।',
+      costs: 'দুটো node নষ্ট হলে লেখা-পড়া বন্ধ; quorum-এর সীমার ক্ষেত্রগুলো তবু আছে।',
+      chooseWhen: 'বেশিরভাগ কাজ: cart, session, user data।',
+    },
+    {
+      option: 'w = 1, r = 1',
+      benefits: 'সবচেয়ে দ্রুত, সবচেয়ে বেশি available।',
+      costs: 'পুরোনো data পড়ার সম্ভাবনা বেশি (প্রায় 67% পর্যন্ত); একটা node-এ লেখা হারালে data হারায়।',
+      chooseWhen: 'Metrics, "সম্প্রতি দেখা", log: একটু পুরোনো বা হারানো চলে।',
+    },
+    {
+      option: 'w = 3, r = 1',
+      benefits: 'পড়া দ্রুত আর w + r > n।',
+      costs: 'একটা node নষ্ট বা ধীর হলেই সব লেখা ব্যর্থ বা ধীর।',
+      chooseWhen: 'লেখা খুব কম, পড়া অনেক, আর লেখা আটকে থাকা চলে।',
+    },
+    {
+      option: 'Sloppy quorum চালু',
+      benefits: 'Network বিচ্ছিন্নতাতেও লেখা চলে।',
+      costs: 'w + r > n থাকলেও নতুন মান পড়ার নিশ্চয়তা নেই, hinted handoff শেষ না হওয়া পর্যন্ত।',
+      chooseWhen: 'লেখা হারানো বা প্রত্যাখ্যান সবচেয়ে খারাপ, পুরোনো পড়া চলে (যেমন cart-এ যোগ)।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cassandra / ScyllaDB:** time-series, messaging, activity feed, IoT; যেখানে লেখা অনেক আর availability সবচেয়ে জরুরি। প্রতিটা query-তে consistency level।
+- **Cart আর session:** "add to cart কখনো ব্যর্থ না", Dynamo-র মূল উদ্দেশ্যই ছিল এটা।
+- **Leader-based database-এর ভেতরেও quorum:** MongoDB-র `writeConcern: 'majority'`, Raft-এর মতো consensus-এ majority, Kafka-র `min.insync.replicas`। ধারণা একই: সংখ্যাগরিষ্ঠের সম্মতি। (Consensus <LessonLink id="m10-l13-raft" />-এ।)
+- **যেখানে ভালো না:** টাকা, stock, unique username: যেখানে পুরোনো data বা দুটো একসাথে লেখা মেনে নেওয়া যায় না।
+
+**তোমার ছোট app-এ কি লাগবে?** প্রায় নিশ্চিত না। PostgreSQL বা MongoDB-র replica set অনেক দূর যায়। কিন্তু interview-তে key-value store, cart বা chat-এর storage ডিজাইনে n, w, r আর read repair, hinted handoff, Merkle tree প্রায় সবসময় আসে; Key-Value Store design problem-এ এগুলো আবার পুরো system-এ বসবে।
+
+## সাধারণ ভুল
+
+1. **"w + r > n মানে strong consistency" বলা।** সাধারণত নতুন data মেলে, কিন্তু sloppy quorum, একসাথে লেখা, ব্যর্থ লেখা, restore-এ ভাঙে।
+2. **r আর w মানে request কয়টা node-এ যায় ভাবা।** Request সাধারণত সব n-এ যায়; w আর r শুধু অপেক্ষার সংখ্যা।
+3. **ব্যর্থ লেখাকে মুছে গেছে ভাবা।** কিছু replica-তে রয়ে যায়, পরে পড়ায় আসতে পারে; তাই retry idempotent রাখো।
+4. **Repair না চালানো।** শুধু read repair-এ কম পড়া data পুরোনো থেকে যায়; node hint window-এর বেশি বন্ধ থাকলে repair বাধ্যতামূলক।
+5. **সব replica এক rack-এ।** স্বাধীনভাবে নষ্ট হওয়ার হিসাব তখন মিথ্যা।
+6. **টাকা বা stock-এ ONE consistency।** দ্রুত, কিন্তু পুরোনো data আর হারানো লেখার ঝুঁকি।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Leaderless: client বা coordinator লেখা আর পড়া সব n replica-তে পাঠায়; কেউ ক্রম ঠিক করে না, failover নেই।',
+    'Quorum: w-টা ack-এ লেখা সফল, r-টা উত্তরে পড়া; w + r > n হলে দুই দল মেলে। প্রচলিত n = 3, w = r = 2; latency আটকায় w-তম দ্রুত replica-তে।',
+    'পুরোনো copy ঠিক হয় read repair (পড়ার সময়) আর anti-entropy (background, Merkle tree দিয়ে শুধু পার্থক্য খুঁজে) দিয়ে।',
+    'Quorum পাকা নিশ্চয়তা না: sloppy quorum, একসাথে লেখা, লেখা চলার সময় পড়া, ব্যর্থ লেখার rollback নেই, পুরোনো copy থেকে restore।',
+    'Sloppy quorum লেখা চালু রাখে অন্য node-এ, hinted handoff পরে আসল replica-তে ফেরত দেয়; durability আছে, overlap নেই।',
+  ]}
+/>
+
+## এরপর কী
+
+এই lesson-এ বারবার একটা প্রশ্ন এড়িয়ে গেছি: দুজন একসাথে একই cart বদলালে কোন version "বড়"? Timestamp দিলে LWW, আর তার সাথে চুপচাপ হারানো লেখা। আরও ভালো উপায় আছে: কোন লেখা কোনটা জেনে হয়েছে আর কোনগুলো সত্যিই একসাথে, তা ধরার কৌশল, version vector।
+
+পরের lesson: <LessonLink id="m05-l23-concurrent-writes" />।

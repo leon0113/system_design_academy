@@ -1,0 +1,331 @@
+import { AnomalyExplorer, DenormLab } from './diagrams';
+import { anomaliesCode, anomaliesInput, anomaliesOutput, anomaliesPython, counterCode, counterInput, counterOutput, counterPython, snapshotCode, snapshotInput, snapshotOutput, snapshotPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ নিয়ম দাঁড়াল: ভাগের তথ্যের নাম copy না করে id রাখো। কিন্তু দোকানে দুটো জায়গায় এই নিয়ম অস্বস্তি তৈরি করছে।
+
+**Product page-এ rating।** Page-এ দেখাতে হয় "4.3 ★, 1,248 review"। Normalized design-এ প্রতিটা page খোলার সময় সেই product-এর সব review গুনে গড় বের করতে হয়। জনপ্রিয় product-এর 50,000 review, আর page খোলে প্রতি সেকেন্ডে 200 বার।
+
+**Order-এর দাম।** Order-এর item-এ কি শুধু product_id রাখবে, আর দাম আনবে products table থেকে? তাহলে কাল দাম কমলে গত মাসের invoice-ও কমে যাবে, যদিও customer পুরো দাম দিয়েছিল।
+
+দুটো দিকেই টান: একদিকে "প্রতিটা তথ্য এক জায়গায়", অন্যদিকে "পড়া দ্রুত হোক" আর "পুরোনো সত্যি বদলাবে না"। প্রশ্ন: **কখন copy সরাবে, কখন ইচ্ছে করে copy রাখবে, আর copy রাখলে সেটা ঠিক রাখবে কীভাবে?**
+
+## এক লাইনে উত্তর
+
+<Term name="Normalization">Data এমনভাবে সাজানো যাতে প্রতিটা তথ্য ঠিক এক জায়গায় থাকে, আর বাকিরা id দিয়ে সেখানে দেখায়; ফলে বদল একবারে হয়, আর data নিজের সাথে বিরোধে যায় না।</Term> শুরু করো এখান থেকে। তারপর যেখানে মেপে দেখা গেছে পড়া ধীর, সেখানে <Term name="Denormalization">পড়া দ্রুত করার জন্য ইচ্ছে করে তথ্যের copy বা আগে থেকে হিসাব করা ফলাফল রাখা, এই দায়িত্ব মেনে নিয়ে যে মূল তথ্য বদলালে copy-গুলোও মিলিয়ে বদলাতে হবে।</Term> করো, আর মিলিয়ে রাখার ব্যবস্থাও সাথে বানাও। আর কিছু copy আসলে copy না: order-এর দাম সেই মুহূর্তের একটা সত্যি, যা কখনো বদলানো চলবে না।
+
+## সহজ উদাহরণ
+
+একটা মুদি দোকানের দুটো খাতা। একটা মূল খাতা: প্রতিটা বিক্রি আলাদা লাইনে। আরেকটা দিনের শেষের সারাংশ: "আজ মোট বিক্রি 18,400 টাকা"।
+
+মাসের শেষে হিসাব চাইলে সারাংশ খাতা থেকে 30টা সংখ্যা যোগ করলেই হয়, মূল খাতার হাজার লাইন না। কিন্তু কেউ গত সপ্তাহের একটা বিক্রি মূল খাতায় সংশোধন করে সারাংশ ঠিক করতে ভুলে গেলে, দুটো খাতা দুই কথা বলে। তখন মূল খাতাই সত্যি, সারাংশ আবার গুনে লিখতে হয়।
+
+মূল খাতা normalized data, সারাংশ denormalized। আর খেয়াল করো: সারাংশ হারালেও ক্ষতি নেই, মূল খাতা থেকে আবার বানানো যায়। উল্টোটা হয় না।
+
+উদাহরণ কোথায় মেলে না: দোকানদার দিনে একবার সারাংশ লেখেন, তাই দিনের মাঝে সেটা পুরোনো থাকে আর সবাই তা জানে। Database-এ copy প্রতি মুহূর্তে ঠিক রাখতে হলে একই সাথে দুই জায়গায় লেখা লাগে, আর হাজার জন একসাথে লিখলে সেখানে নতুন সমস্যা আসে (অংশ 6)।
+
+## ধাপে ধাপে
+
+### 1. Copy থাকলে কী কী ভাঙে
+
+ধরো product-এর table-এ seller-এর নাম আর phone সরাসরি লেখা, প্রতিটা product-এর row-এ। তিন রকম ভুল ঢোকে, যাদের বলে <Term name="Anomaly">Data-তে copy থাকার কারণে একটা সাধারণ লেখা, বদল বা মোছার পর data নিজের সাথে বিরোধে যাওয়া, বা কোনো তথ্য হারিয়ে যাওয়া।</Term>
+
+- **Update anomaly:** product 101-এর edit form থেকে seller-এর phone বদলানো হলো। App শুধু সেই row বদলায়। এখন একই seller-এর দুটো phone নম্বর, আর কোনটা ঠিক, তা data দেখে বলা যায় না।
+- **Delete anomaly:** Rong Fashion-এর একমাত্র product মুছে ফেলা হলো। সাথে seller-এর নাম আর phone-ও গেল, কারণ সেগুলো ওই row ছাড়া আর কোথাও ছিল না।
+- **Insert anomaly:** নতুন seller যোগ দিয়েছে, এখনো কোনো product দেয়নি। তার তথ্য রাখার মতো কোনো row-ই নেই।
+
+নিচের explorer-এ তিনটা নিজে চালিয়ে দেখো, তারপর একই কাজ দুটো table-এ।
+
+<AnomalyExplorer />
+
+তিনটা ভুলের মূল একটাই: seller-এর তথ্য product-এর row-এর ভেতরে বন্দী। সমাধান seller-কে নিজের table দেওয়া। এটাই normalization।
+
+### 2. Normal form: কাজের ভাষায়
+
+Normalization-এর নিয়মগুলোকে বলে normal form। বইয়ে অনেকগুলো আছে, কিন্তু কাজে আর interview-তে প্রথম তিনটাই যথেষ্ট। একটা চলতি সূত্রে তিনটা ধরা যায়: **প্রতিটা column key-এর ওপর নির্ভর করবে, পুরো key-এর ওপর, আর key ছাড়া কিছুর ওপর না।**
+
+| Normal form | নিয়ম | দোকানে ভাঙার উদাহরণ | ঠিক করা |
+|---|---|---|---|
+| 1NF | প্রতিটা ঘরে একটা মান; তালিকা না | `products.categories = 'phone,gadget,sale'` | `product_categories` junction table |
+| 2NF | Key কয়েকটা column-এর হলে, প্রতিটা column পুরো key-এর ওপর নির্ভর করবে | `order_items(order_id, product_id, qty, product_description)`: description শুধু product_id-র ওপর নির্ভর করে | description থাকুক products-এ |
+| 3NF | কোনো column আরেকটা সাধারণ column-এর ওপর নির্ভর করবে না | `products(id, seller_id, seller_phone)`: phone আসলে seller_id-র ওপর নির্ভর করে | phone থাকুক sellers-এ |
+
+1NF-এর উদাহরণটা চেনা লাগছে? আগের lesson-এর junction table ঠিক এই সমস্যার উত্তর: comma দেওয়া তালিকায় "এই category-র সব product" খোঁজা যায় না, আর একটা category-র নাম বদলানো যায় না।
+
+আরও ছোট একটা পরীক্ষা: **যে মান এক জায়গায় রাখা যেত, তা যদি কয়েক জায়গায় লেখা থাকে, design normalized না।** খুঁটিনাটি নাম মুখস্থ না করেও এই প্রশ্ন দিয়ে বেশিরভাগ ভুল ধরা যায়।
+
+### 3. Normalized design-এর দাম
+
+এক জায়গায় রাখার দাম পড়ার সময় দিতে হয়, দুই রকমে:
+
+- **JOIN:** product-এর তালিকায় seller-এর নাম দেখাতে sellers table জুড়তে হয়। Index থাকলে প্রতিটা product-এ একটা ছোট lookup। 20টা product-এর page-এ 20টা lookup, প্রায় 1 ms (হিসাব 2)। বেশিরভাগ app-এ এটা কোনো সমস্যাই না।
+- **প্রতিবার হিসাব:** গড় rating, মোট বিক্রি, follower-এর সংখ্যা। এগুলো কোথাও লেখা নেই, প্রতিবার গুনতে হয়। 50,000 review-এর product-এ প্রতিটা page-এ 50,000 row পড়া, সেকেন্ডে 200 বার: সেকেন্ডে এক কোটি row (হিসাব 1)। এখানে সত্যিকারের সমস্যা।
+
+তাই denormalization-এর আসল জায়গা সাধারণত JOIN না, **বারবার করা বড় হিসাব**।
+
+### 4. Denormalization-এর তিন রূপ
+
+1. **Copy করা field:** `products.seller_name`, যাতে তালিকায় JOIN না লাগে। সবচেয়ে কম লাভ, কারণ JOIN এমনিতেই সস্তা; বদলানোর দাম সবচেয়ে বেশি।
+2. **আগে থেকে হিসাব রাখা সংখ্যা:** `products.review_count` আর `products.rating_sum`। গড় = sum ÷ count, একটা row পড়েই। প্রতিটা নতুন review-তে দুটো সংখ্যা বাড়াতে হয়।
+3. **পুরো read model:** একটা page-এর জন্য যা যা লাগে, সব আগে থেকে জোড়া লাগিয়ে এক জায়গায় রাখা। যেমন seller dashboard-এর জন্য প্রতিদিনের বিক্রির সারাংশ table, বা database-এর নিজের feature <Term name="Materialized View">একটা query-র ফলাফল table-এর মতো disk-এ জমা রাখা, যাতে প্রতিবার query না চালিয়ে সরাসরি পড়া যায়; মূল data বদলালে নতুন করে হিসাব (refresh) করতে হয়।</Term> (PostgreSQL-এ `CREATE MATERIALIZED VIEW`, আর `REFRESH MATERIALIZED VIEW` দিয়ে নতুন করে হিসাব)।
+
+### 5. Copy মিলিয়ে রাখার উপায়
+
+Copy রাখার মুহূর্ত থেকে একটা নতুন দায়িত্ব: মূল তথ্য বদলালে copy-ও বদলাতে হবে। চারটা উপায়, কঠিন থেকে নরম:
+
+- **একই transaction-এ:** review লেখা আর counter বাড়ানো একসাথে; হয় দুটোই হবে, নয় কোনোটাই না। <Term name="Transaction">কয়েকটা database বদল একসাথে বাঁধা: হয় সবগুলো হয়, নয় একটাও না।</Term> একই database-এর ভেতরে copy হলে এটাই সবচেয়ে নিরাপদ। পুরো আলোচনা <LessonLink id="m05-l12-transactions-acid" />-এ।
+- **App-এ দুটো আলাদা লেখা:** প্রথমে review, তারপর counter। মাঝে process মরলে counter পিছিয়ে থাকে, চিরকাল। Code sample 2-এ: real 3, counter 2।
+- **পরে, একটা worker দিয়ে:** review লেখা হয়, আর একটা background কাজ নির্দিষ্ট সময় পরপর মূল table থেকে গুনে counter বসায়। সংখ্যা কিছুক্ষণ পুরোনো থাকে, কিন্তু যেকোনো ভুল পরের গোনায় নিজে ঠিক হয়।
+- **পুনর্গণনা, নিরাপত্তা জাল হিসেবে:** যে উপায়েই রাখো, একটা কাজ রাখো যা মাঝে মাঝে মূল data থেকে সব নতুন করে গুনে মিলিয়ে দেখে, আর গরমিল পেলে ঠিক করে আর জানায় (code sample 2-এর শেষ অংশ)।
+
+নিচের lab-এ চারটা পদ্ধতি পাশাপাশি: database-এর পড়া, লেখা, সংখ্যা কতটা পুরোনো, আর মাঝপথে crash হলে কী থাকে।
+
+<DenormLab />
+
+### 6. Counter-এর একটা ফাঁদ: একসাথে দুই লেখা
+
+ধরো counter বাড়ানোর code এমন: counter পড়ো (3), এক যোগ করো, লেখো (4)। দুটো app server একই মুহূর্তে দুটো review নিল। দুজনেই পড়ল 3, দুজনেই লিখল 4। দুটো review, কিন্তু counter বাড়ল একবার (code sample 2-এর তৃতীয় লাইন)।
+
+সমাধান: পড়া আর লেখা আলাদা না করে database-কে একবারে বলো:
+
+```sql
+UPDATE products SET review_count = review_count + 1 WHERE id = 101;
+```
+
+Database এই বাড়ানোটা নিজে একবারে করে, মাঝে অন্য কেউ ঢুকতে পারে না। MongoDB-তে একই কাজ `$inc`। এই "পড়ে, বদলে, লেখা" সমস্যার পুরো আলোচনা <LessonLink id="m05-l15-lost-updates-locking" />-এ।
+
+আরেকটা দাম: সব review একই product row-এ লেখে। একটা ভাইরাল product-এ সেকেন্ডে শত review এলে সেই একটা row-ই ব্যস্ততম জায়গা হয়ে দাঁড়ায়। তখন worker দিয়ে কয়েক সেকেন্ড পরপর একবারে যোগ করা ভালো।
+
+### 7. Snapshot: যে copy আসলে copy না
+
+আজকের দ্বিতীয় প্রশ্নে ফিরি। Order-এর item-এ `product_name` আর `unit_price` রাখা কি denormalization?
+
+না। Product-এর **আজকের** দাম একটা তথ্য, যা products table-এ থাকে আর বদলায়। কিন্তু "20 নভেম্বর Leon এই পাঞ্জাবি 2,200 টাকায় কিনেছিল" আলাদা একটা তথ্য, যা কখনো বদলায় না। এটা সেই মুহূর্তের <Term name="Snapshot">কোনো একটা মুহূর্তে data যেমন ছিল তার স্থির ছবি, যা পরে মূল data বদলালেও বদলানো হয় না; যেমন order-এ কেনার সময়ের দাম।</Term> Code sample 3-এ দাম বদলের পর invoice:
+
+- Order-এর নিজের দাম থেকে: 5,900 টাকা, যা customer দিয়েছে।
+- আজকের দামের সাথে JOIN করে: 6,200 টাকা। ভুল, আর হিসাবের দলিল হিসেবে বিপজ্জনক।
+
+একই কারণে order-এ delivery-র ঠিকানাও copy করে রাখো: customer পরে ঠিকানা বদলালে পুরোনো order-এর ঠিকানা বদলানো চলবে না। পরীক্ষা একটাই: **মূল তথ্য বদলালে এই copy-ও কি বদলানো উচিত?** হ্যাঁ হলে সেটা denormalization, মিলিয়ে রাখতে হবে। না হলে সেটা snapshot, কখনো ছোঁবে না।
+
+### 8. সত্যের উৎস আর তার থেকে বানানো data
+
+এতক্ষণের সব কিছু একটা ভাগে ফেলা যায়।
+
+- <Term name="System of Record">যে data-কে সত্যি ধরা হয়; প্রতিটা তথ্য সেখানে একবার, normalized আকারে; অন্য সব কিছুর সাথে বিরোধ হলে এটাই জেতে।</Term> দোকানে: reviews, orders, products, sellers table।
+- <Term name="Derived Data">System of record থেকে হিসাব বা রূপান্তর করে বানানো data, যা হারালেও আবার বানানো যায়; যেমন counter, cache, search index, materialized view।</Term> দোকানে: review_count, rating_sum, dashboard-এর সারাংশ। পরে আসবে cache আর search index, সেগুলোও এই দলে।
+
+নিয়ম তিনটা:
+
+1. Derived data হারালে বা ভুল হলে system of record থেকে আবার বানাতে পারতে হবে। সেই script আগে থেকে লিখে রাখো।
+2. বিরোধ হলে system of record জেতে, কখনো উল্টো না।
+3. প্রতিটা denormalized জিনিসের পাশে লিখে রাখো: কোথা থেকে আসে, কে মিলিয়ে রাখে, কতটা পুরোনো হতে পারে।
+
+এই দৃষ্টিতে denormalization ভয়ের কিছু না: এটা derived data, যা পড়া দ্রুত করে। ভয় তখনই, যখন কেউ জানে না কোনটা আসল আর কোনটা copy।
+
+### 9. কখন denormalize করবে
+
+**করো** যখন:
+
+- একটা হিসাব বারবার হয়, বড় data-র ওপর, আর মেপে দেখা গেছে সেটা ধীর বা database-এর বড় খরচ (rating, মোট বিক্রি, follower সংখ্যা)।
+- পড়া লেখার চেয়ে অনেক বেশি, আর মূল তথ্য কম বদলায়।
+- Data কয়েকটা machine-এ ভাগ হয়ে গেছে, আর JOIN আর এক জায়গায় হয় না। তখন copy রাখা প্রায় বাধ্যতামূলক হয়ে দাঁড়ায় (<LessonLink id="m05-l24-partitioning-sharding" />)।
+
+**কোরো না** যখন:
+
+- JOIN index দিয়ে সস্তা, আর কোনো মাপ বলছে না যে সেটা ধীর।
+- মূল তথ্য ঘনঘন বদলায় (দাম, stock)।
+- Copy ভুল হলে টাকা বা আইনি সমস্যা হয়, আর মিলিয়ে রাখার ব্যবস্থা নেই।
+
+ক্রম মনে রাখো: **normalized দিয়ে শুরু, মাপো, তারপর শুধু যেখানে দরকার সেখানে denormalize, মিলিয়ে রাখার ব্যবস্থা সহ।**
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা explorer আর একটা lab।
+
+1. Explorer-এর "একটা table" view-তে তিনটা কাজ একে একে চালাও। কোনটায় data বিরোধে গেল, কোনটায় তথ্য হারাল?
+2. Normalized view-তে একই তিন কাজ। Nakshi Craft কোথায় বসল?
+3. Lab-এ review সংখ্যা 50, 5,000 আর 50,000 করে "প্রতিবার হিসাব"-এর পড়া দেখো। Counter কত গুণ কম পড়ে?
+4. Worker-এর বিরতি 5 s থেকে 600 s করো। কী বাড়ে, কী কমে?
+5. নতুন review 20/s করো। কোন readout হলুদ হলো, আর কেন?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: গড় rating, প্রতিবার হিসাব বনাম counter।** Product-এর 50,000 review, page খোলে প্রতি সেকেন্ডে 200 বার। Worker হলে প্রতি 60 সেকেন্ডে একবার পুরো গোনা।
+
+<Calc
+  title="প্রতি সেকেন্ডে database কত row পড়ে"
+  steps={[
+    { label: 'প্রতিবার হিসাব', expression: '200 × 50,000', result: '1,00,00,000 row/s' },
+    { label: 'Counter (একই transaction)', expression: '200 × 1', result: '200 row/s' },
+    { label: 'পার্থক্য', expression: '1,00,00,000 ÷ 200', result: '50,000 গুণ' },
+    { label: 'Worker: পুরো গোনা, প্রতি সেকেন্ডে গড়ে', expression: '50,000 ÷ 60', result: '≈ 833 row/s' },
+    { label: 'Worker: মোট পড়া', expression: '200 + 833', result: '≈ 1,033 row/s, সংখ্যা ≤ 60 s পুরোনো' },
+  ]}
+/>
+
+Counter-এ প্রতিটা review-তে একটা বাড়তি লেখা (0.5 review/s মানে 0.5 বাড়তি লেখা/s), বিনিময়ে পড়া 50,000 গুণ কম। এখানে denormalization স্পষ্টভাবে লাভজনক।
+
+**হিসাব 2: তালিকায় seller-এর নাম, JOIN বনাম copy।** তালিকার page-এ 20টা product, সেকেন্ডে 300টা এমন page। Index-এ একটা lookup 0.05 ms (আগের lesson-এর অনুমান)। একজন seller-এর 500টা product, মাসে একবার নাম বদলায়; একটা row লেখা 0.2 ms।
+
+<Calc
+  title="Seller-এর নাম কি products-এ copy করবে"
+  steps={[
+    { label: 'JOIN: প্রতি page-এ বাড়তি সময়', expression: '20 × 0.05', result: '1 ms' },
+    { label: 'JOIN: প্রতি সেকেন্ডে বাড়তি lookup', expression: '300 × 20', result: '6,000' },
+    { label: 'Copy: একবার নাম বদলে লেখা', expression: '500 × 0.2', result: '100 ms' },
+  ]}
+/>
+
+দুটোই ছোট খরচ। 6,000টা ছোট lookup একটা database অনায়াসে সামলায়, আর 1 ms page-এ কেউ টের পায় না। তাই এখানে copy-র লাভ সামান্য, কিন্তু মিলিয়ে রাখার দায়িত্ব স্থায়ী। Normalized রাখো, যতক্ষণ না কোনো মাপ অন্য কথা বলে।
+
+**হিসাব 3: snapshot ছাড়া invoice।** Order-এ 1টা Power Bank (কেনার সময় 1,500) আর 2টা পাঞ্জাবি (2,200)। পরে দাম হলো 1,200 আর 2,500।
+
+<Calc
+  title="একই order-এর দুই রকম invoice"
+  steps={[
+    { label: 'কেনার সময়ের দামে', expression: '1 × 1,500 + 2 × 2,200', result: '5,900 টাকা' },
+    { label: 'আজকের দামে JOIN করে', expression: '1 × 1,200 + 2 × 2,500', result: '6,200 টাকা' },
+    { label: 'গরমিল', expression: '6,200 − 5,900', result: '300 টাকা বেশি দেখায়' },
+  ]}
+/>
+
+Customer যা দিয়েছে আর invoice যা বলে, তা মেলে না। Refund-এর হিসাবেও ভুল টাকা ফেরত যাবে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Seller-এর তথ্য copy করা একটা table বনাম দুটো table"
+  code={anomaliesCode}
+  input={anomaliesInput}
+  output={anomaliesOutput}
+  python={anomaliesPython}
+>
+
+- **Update anomaly:** একটা row বদলানোর পর Dhaka Gadgets-এর 2টা phone নম্বর।
+- **Delete anomaly:** product 103 মুছতেই Rong Fashion তালিকা থেকে উধাও।
+- **Insert anomaly:** product ছাড়া নতুন seller রাখার জায়গা নেই।
+- **Normalized:** একই তিনটা কাজের পর তিনজন seller ঠিকঠাক, Rong Fashion 0 product নিয়েও আছে। `LEFT JOIN` ব্যবহার করা হয়েছে যাতে product ছাড়া seller-ও ফলাফলে আসে।
+
+কোথায় লাগে: কোনো পুরোনো database-এ এমন table পেলে (Excel থেকে import করা data-য় খুব প্রচলিত) normalize করার আগে এই তিনটা প্রশ্ন দিয়ে দেখো কী কী ভুল ইতিমধ্যে ঢুকে গেছে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Review counter: কীভাবে ভুল হয়, কীভাবে ঠিক রাখবে"
+  code={counterCode}
+  input={counterInput}
+  output={counterOutput}
+  python={counterPython}
+>
+
+- **আলাদা দুই লেখা, একটা crash:** review 3টা, counter 2। গড় 4.50, আসলে হওয়া উচিত 3.33।
+- **একই transaction, একটা crash:** crash-এর review-টা পুরো বাতিল (`ROLLBACK`), counter আর review একসাথে এগোয়।
+- **দুই server একসাথে:** দুজনেই 3 পড়ে 4 লিখল; একটা বৃদ্ধি হারাল। সমাধান `review_count = review_count + 1`।
+- **পুনর্গণনা:** reviews table থেকে সব নতুন করে গুনে counter আর গড় ঠিক: 4টা review, গড় 3.50।
+
+কোথায় লাগে: like, view, follower, stock-এর যেকোনো counter। Node.js-এ PostgreSQL-এর সাথে `BEGIN` ... `COMMIT` (Prisma-তে `$transaction`), MongoDB-তে `$inc`। আর একটা রাতের পুনর্গণনার কাজ।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Order-এর দাম: snapshot, copy না"
+  code={snapshotCode}
+  input={snapshotInput}
+  output={snapshotOutput}
+  python={snapshotPython}
+>
+
+- **Order-এর নিজের দাম থেকে:** 5,900, যা customer দিয়েছে।
+- **আজকের দামের সাথে JOIN:** 6,200, ভুল।
+- **Item-এর নাম:** order-এ কেনার সময়ের নাম "Cotton Panjabi", যদিও product-এর নাম এখন "Eid edition"।
+
+কোথায় লাগে: order, invoice, receipt, booking: যেকোনো লেনদেনের record-এ কেনার মুহূর্তের দাম, নাম, ছাড় আর ঠিকানা। product_id-ও রাখো, যাতে আসল product খুঁজে পাওয়া যায়।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="তথ্য এক জায়গায়, নাকি পড়ার জন্য copy"
+  rows={[
+    {
+      option: 'Normalized',
+      benefits: 'প্রতিটা তথ্য এক জায়গায়; বদল একবারে; anomaly নেই; schema বোঝা সোজা।',
+      costs: 'পড়তে JOIN; বড় হিসাব প্রতিবার; data ভাগ হলে JOIN কঠিন।',
+      chooseWhen: 'শুরুতে সবসময়; system of record।',
+    },
+    {
+      option: 'Copy করা field',
+      benefits: 'তালিকায় JOIN বাদ।',
+      costs: 'মূল তথ্য বদলালে সব copy বদলাতে হয়; লাভ সাধারণত সামান্য।',
+      chooseWhen: 'Data ভাগ হওয়ার পর JOIN সম্ভব না, বা মেপে দেখা গেছে JOIN-ই মূল খরচ।',
+    },
+    {
+      option: 'Counter, একই transaction-এ',
+      benefits: 'পড়া এক row; সংখ্যা সবসময় ঠিক।',
+      costs: 'প্রতিটা লেখায় বাড়তি এক লেখা; জনপ্রিয় row-এ লেখার ভিড়।',
+      chooseWhen: 'Counter আর মূল data একই database-এ, লেখা মাঝারি।',
+    },
+    {
+      option: 'Counter, worker দিয়ে পরে',
+      benefits: 'লেখা হালকা; ভুল পরের গোনায় নিজে ঠিক হয়।',
+      costs: 'সংখ্যা কিছুক্ষণ পুরোনো; worker চালাতে আর দেখতে হয়।',
+      chooseWhen: 'কয়েক সেকেন্ড বা মিনিট পুরোনো চলে: rating, view count, dashboard।',
+    },
+    {
+      option: 'Snapshot',
+      benefits: 'অতীতের লেনদেন অপরিবর্তিত; হিসাব আর আইনি দলিল ঠিক থাকে।',
+      costs: 'একটু বেশি জায়গা; নতুন দাম দেখাতে হলে আলাদা করে আনতে হয়।',
+      chooseWhen: 'Order, invoice, booking: যেকোনো ঘটে যাওয়া লেনদেন।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **E-commerce:** product-এ review_count আর average rating counter; order-এ দাম আর ঠিকানার snapshot; seller dashboard-এর জন্য রাতের সারাংশ table।
+- **Social app:** post-এ like_count, user-এ follower_count; প্রায়ই worker বা queue দিয়ে পরে মিলানো, কারণ ভাইরাল post-এ লেখার ভিড়।
+- **Reporting:** materialized view বা আলাদা সারাংশ table, প্রতি ঘণ্টায় বা রাতে refresh।
+- **বড় system:** search index, cache, analytics store: সবই derived data, system of record থেকে বানানো (পরের module-গুলোতে)।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Normalization আর snapshot: হ্যাঁ, প্রথম দিন থেকে। Denormalized counter: শুধু যখন কোনো হিসাব সত্যিই ধীর; ছোট app-এ `COUNT(*)` আর `AVG()` index দিয়ে যথেষ্ট দ্রুত। আর রাখলে, একই transaction আর atomic increment দিয়ে শুরু করো।
+
+## সাধারণ ভুল
+
+1. **"পড়া দ্রুত হবে" ভেবে শুরু থেকেই copy।** মাপ ছাড়া denormalization মানে স্থায়ী দায়িত্ব, অনিশ্চিত লাভ।
+2. **Counter পড়ে, এক যোগ করে, লেখা।** একসাথে দুই লেখায় বৃদ্ধি হারায়; `count = count + 1` বা `$inc` ব্যবহার করো।
+3. **মূল লেখা আর counter আলাদা লেখায়।** মাঝে crash হলে counter চিরকাল ভুল।
+4. **পুনর্গণনার কোনো ব্যবস্থা না রাখা।** Derived data একদিন ভুল হবেই; আবার বানানোর script না থাকলে হাতে খুঁজতে হয়।
+5. **Order-এ দাম না রেখে product-এর দাম JOIN করা।** দাম বদলালে পুরোনো invoice বদলায়।
+6. **Snapshot-কে "ঠিক রাখতে" বদলে দেওয়া।** কেউ "সব জায়গায় নতুন নাম" script চালিয়ে পুরোনো order-ও বদলে ফেলে।
+7. **Comma দেওয়া তালিকা একটা column-এ।** 1NF ভাঙে; খোঁজা আর বদলানো দুটোই কঠিন।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Copy থাকলে তিন anomaly: এক জায়গায় বদলালে বিরোধ (update), row মুছলে তথ্য হারায় (delete), মালিক ছাড়া তথ্য রাখা যায় না (insert)। Normalization মানে প্রতিটা তথ্য এক জায়গায়।',
+    '1NF: প্রতিটা ঘরে একটা মান। 2NF: পুরো key-এর ওপর নির্ভর। 3NF: key ছাড়া কিছুর ওপর না। দ্রুত পরীক্ষা: এক জায়গার মান কয়েক জায়গায় লেখা থাকলে normalized না।',
+    'Denormalization-এর আসল জায়গা বারবার করা বড় হিসাব (rating, মোট বিক্রি), সাধারণ JOIN না; তিন রূপ: copy করা field, counter, পুরো read model বা materialized view।',
+    'Copy মিলিয়ে রাখো একই transaction-এ বা worker দিয়ে, counter বাড়াও atomic ভাবে (count = count + 1), আর একটা পুনর্গণনার কাজ রাখো।',
+    'Order-এর দাম, নাম আর ঠিকানা snapshot: সেই মুহূর্তের সত্যি, কখনো বদলাবে না। পরীক্ষা: মূল বদলালে এটাও কি বদলানো উচিত?',
+    'System of record সত্যি, বাকিরা derived data যা আবার বানানো যায়। ক্রম: normalized দিয়ে শুরু, মাপো, তারপর দরকারের জায়গায় denormalize।',
+  ]}
+/>
+
+## এরপর কী
+
+তিনটা lesson ধরে data কীভাবে সাজাবে তা দেখলে: table না document, সম্পর্ক কোথায়, copy রাখবে কি না। সব জায়গায় একটা জিনিস চুপচাপ কাজ করছিল: query। কখনো SQL-এর JOIN আর GROUP BY, কখনো MongoDB-র find আর `$lookup`।
+
+একই প্রশ্ন ("seller-ভিত্তিক এই মাসের বিক্রি") SQL-এ এক রকম লেখা হয়, MongoDB-তে আরেক রকম, আর JavaScript-এর loop-এ আরেক রকম। কোনটা কেন দ্রুত, আর "কী চাই বলো, কীভাবে আনবে database ঠিক করুক" কথাটার মানে আসলে কী: পরের lesson-এ।
+
+পরের lesson: <LessonLink id="m05-l04-query-languages" />।

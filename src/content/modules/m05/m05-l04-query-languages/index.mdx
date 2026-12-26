@@ -1,0 +1,341 @@
+import { PipelineStepper, WhereWorkLab } from './diagrams';
+import { declarativeCode, declarativeInput, declarativeOutput, declarativePython, mapreduceCode, mapreduceInput, mapreduceOutput, mapreducePython, pipelineCode, pipelineInput, pipelineOutput, pipelinePython } from './code';
+
+## আজকের সমস্যা
+
+Seller dashboard-এ নতুন chart: "এই মাসে প্রতিদিন কত টাকার বিক্রি, বাতিল order বাদে"। দলের তিনজন তিনভাবে লিখল।
+
+- **প্রথমজন** (Node.js-এ অভ্যস্ত): `SELECT * FROM orders` দিয়ে সব order আনল, তারপর JavaScript-এ loop চালিয়ে seller আর status দেখে দিন ধরে যোগ করল। Local-এ 500টা order-এ মুহূর্তে চলে।
+- **দ্বিতীয়জন:** একটা SQL query, `WHERE`, `GROUP BY` আর `SUM` দিয়ে।
+- **তৃতীয়জন** (আগে MongoDB-তে কাজ করেছে): একটা aggregation pipeline লিখে দেখাল যে MongoDB-তেও একই কাজ হয়।
+
+Production-এ table-এ 20 লাখ order। প্রথমজনের dashboard খুলতে কয়েক সেকেন্ড, আর পঞ্চাশজন seller একসাথে খুললে app server-এর memory ফুরিয়ে যায়।
+
+প্রশ্ন: **"কী চাই" বলা আর "কীভাবে করবে" বলার মধ্যে পার্থক্য কী, আর কাজটা database-এর ভেতরে করালে কেন এত দ্রুত?**
+
+## এক লাইনে উত্তর
+
+<Term name="Imperative">Computer-কে ধাপে ধাপে বলে দেওয়া কীভাবে কাজ করবে: কোন ক্রমে কোন data পড়বে, কোন শর্ত দেখবে, কোথায় loop করবে।</Term> code-এ তুমি বলো **কীভাবে**। <Term name="Declarative Query">যে query শুধু বলে কী ফলাফল চাই (কোন শর্ত, কীভাবে সাজানো বা দলে ভাগ করা), কিন্তু কীভাবে বের করবে তা database-এর ওপর ছেড়ে দেয়।</Term> query-তে তুমি বলো **কী**, আর database নিজে index, ক্রম আর পদ্ধতি বাছে, কাজটা data-র কাছেই করে, আর ফেরত পাঠায় শুধু উত্তর। SQL আর MongoDB-র aggregation pipeline দুটোই declarative; চেহারা আলাদা, ধারণা এক।
+
+## সহজ উদাহরণ
+
+রেস্টুরেন্টে তুমি বলো: "একটা চিকেন বিরিয়ানি, কম ঝাল।" এটা declarative: কী চাও বললে। রান্নাঘর ঠিক করে কোন চুলা খালি, কোন পাত্র, কে রাঁধবে। আজ ভিড় হলে দুজন মিলে রাঁধে, কাল নতুন চুলা এলে সেটা ব্যবহার করে; তোমার অর্ডার একই থাকে।
+
+Imperative হলে তোমাকে রান্নাঘরে ঢুকে বলতে হতো: "তিন নম্বর চুলা জ্বালাও, বড় পাতিলে দুই চামচ তেল..." রান্নাঘর বদলালে তোমার নির্দেশও ভাঙবে। আর পুরো বাজার তোমার টেবিলে এনে বাছাই করার মতো, যেটা প্রথম developer করেছে: 20 লাখ order টেবিলে এনে নিজে বাছাই।
+
+উদাহরণ কোথায় মেলে না: রান্নাঘর যেকোনো অদ্ভুত অনুরোধ বুঝতে পারে, কিন্তু query language-এর শব্দভাণ্ডার সীমিত। খুব অদ্ভুত হিসাব SQL-এ লেখা যায় না বা কষ্টকর; তখন code লাগে (অংশ 8)।
+
+## ধাপে ধাপে
+
+### 1. একই প্রশ্ন, দুই ভাষায়
+
+Imperative, JavaScript-এ:
+
+```ts
+const byDay = new Map<number, number>();
+for (const o of allOrders) {
+  if (o.sellerId === 7 && o.status === 'delivered') {
+    byDay.set(o.day, (byDay.get(o.day) ?? 0) + o.total);
+  }
+}
+```
+
+তুমি ঠিক করে দিয়েছ: প্রতিটা order একে একে দেখো, এই ক্রমে, এই শর্তে, এই Map-এ যোগ করো। Computer ঠিক এটাই করবে, অন্য কিছু না।
+
+Declarative, SQL-এ:
+
+```sql
+SELECT day, SUM(total) AS sales
+FROM orders
+WHERE seller_id = 7 AND status = 'delivered'
+GROUP BY day
+ORDER BY day;
+```
+
+এখানে শুধু ফলাফলের বর্ণনা: কোন row, কীভাবে দলে ভাগ, কী যোগ, কীভাবে সাজানো। কোন index ব্যবহার করবে, কোন ক্রমে পড়বে, কয়টা CPU core লাগাবে: কিছুই বলা নেই।
+
+### 2. Declarative কেন জেতে: চারটা কারণ
+
+**1. Database plan বাছে।** <LessonLink id="m05-l01-sql-vs-nosql" section="8. পুরোনো গল্প: relational কেন জিতেছিল" />-এ query optimizer-এর কথা পড়েছ। `(seller_id, day)`-তে index থাকলে database সোজা seller 7-এর row-গুলোতে যায়, 20 লাখের বাকিগুলো ছোঁয়ই না। কাল নতুন index যোগ করলে একই query কোনো বদল ছাড়াই দ্রুত হবে। Loop-এর code কখনো নিজে থেকে index ব্যবহার শিখবে না।
+
+**2. ক্রমের প্রতিশ্রুতি নেই, তাই database নিজের ভেতর গোছাতে পারে।** SQL-এ `ORDER BY` না দিলে ফলাফল কোন ক্রমে আসবে, তার কোনো নিশ্চয়তা নেই। শুনতে অসুবিধা মনে হয়, কিন্তু এটাই স্বাধীনতা: database disk-এ জায়গা বাঁচাতে row সরাতে পারে, কোনো query ভাঙবে না। Imperative code যদি ক্রমের ওপর নির্ভর করে, database কখনো নিশ্চিত হতে পারে না কোনটা নিরাপদে সরানো যায়।
+
+**3. ভাগ করে চালানো যায়।** CPU এখন গতিতে না, core-এর সংখ্যায় বাড়ে। "এই শর্তের row-গুলোর যোগফল" কথাটা চার ভাগে ভাগ করে চার core-এ চালিয়ে শেষে যোগ করা যায়; PostgreSQL বড় scan-এ নিজেই এটা করে (parallel query)। একটা loop যা নির্দিষ্ট ক্রমে চলার কথা বলে, তাকে নিরাপদে ভাগ করা অনেক কঠিন।
+
+**4. কাজ হয় data-র কাছে।** এটাই আজকের সমস্যার সবচেয়ে বড় কারণ। প্রথম developer-এর পদ্ধতিতে 20 লাখ row network দিয়ে app-এ আসে: 400 MB। SQL-এ app-এ আসে 31টা row: প্রায় 1 KB। Network আর app-এর memory দুটোই বাঁচে।
+
+### 3. তুমি আগে থেকেই declarative লেখো
+
+Browser-এ একটা menu-র selected item নীল করতে চাইলে CSS লেখো:
+
+```css
+li.selected > p { background-color: blue; }
+```
+
+এটা declarative: "যে `p`-এর parent `li`-তে `selected` class আছে, তার রং নীল"। একই কাজ DOM API দিয়ে imperative-ভাবে করলে দুটো nested loop, `className` মেলানো, `setAttribute`। আর সমস্যা: user অন্য item-এ click করলে CSS নিজে থেকে নীল রং সরিয়ে দেয়, কিন্তু loop-এর code আবার না চালালে পুরোনো item নীলই থেকে যায়।
+
+React-ও একই ধারণা। তুমি লেখো "এই state-এ UI দেখতে এমন"; কোন DOM node বদলাবে, কোনটা রাখবে, React নিজে ঠিক করে। jQuery-র যুগে প্রতিটা বদল হাতে করতে হতো। SQL বনাম loop ঠিক React বনাম jQuery-র মতো।
+
+### 4. SQL query-র অংশগুলো, আর তারা আসলে কোন ক্রমে চলে
+
+SQL পড়ে মনে হয় `SELECT` আগে, কিন্তু database ধারণাগতভাবে এই ক্রমে ভাবে:
+
+| ক্রম | অংশ | কাজ | Dashboard query-তে |
+|---|---|---|---|
+| 1 | `FROM` / `JOIN` | কোন table থেকে, কোনগুলো জুড়ে | `orders` |
+| 2 | `WHERE` | কোন row থাকবে (দলের আগে) | seller 7, delivered |
+| 3 | `GROUP BY` | কীভাবে দলে ভাগ | day |
+| 4 | `HAVING` | কোন দল থাকবে (দলের পরে) | ধরো `HAVING SUM(total) > 100000` |
+| 5 | `SELECT` | কোন column আর হিসাব বের হবে | day, `SUM(total)` |
+| 6 | `ORDER BY` | কীভাবে সাজানো | day |
+| 7 | `LIMIT` | কয়টা | (নেই) |
+
+এই ক্রম জানলে দুটো প্রচলিত বিভ্রান্তি দূর হয়। `WHERE`-এ `SUM()` লেখা যায় না, কারণ তখনো দল তৈরিই হয়নি; দলের ওপর শর্ত `HAVING`-এ। আর `SELECT`-এ দেওয়া নাম (`AS sales`) অনেক database-এ `WHERE`-এ ব্যবহার করা যায় না, কারণ `WHERE` আগে চলে।
+
+এটা **ধারণাগত** ক্রম। Optimizer আসলে কীভাবে চালাবে, তা আলাদা, আর সেটা দেখার উপায় `EXPLAIN` (<LessonLink id="m05-l11-query-optimization" />)।
+
+### 5. MapReduce: মাঝামাঝি একটা পথ
+
+বিশাল data অনেক machine-এ ভাগ করে প্রক্রিয়া করার জন্য Google একটা পদ্ধতি জনপ্রিয় করেছিল: <Term name="MapReduce">বিশাল data অনেক machine-এ ভাগ করে প্রক্রিয়া করার একটা পদ্ধতি: map function প্রতিটা record থেকে (key, value) জোড়া বের করে, reduce function একই key-র সব value মিলিয়ে একটা ফল দেয়।</Term> আমাদের প্রশ্নে:
+
+- **map:** প্রতিটা order দেখো; seller 7-এর delivered হলে `emit(day, total)`।
+- **reduce:** একই day-র সব total পেলে যোগ করে ফেরত দাও।
+
+শর্ত একটা: দুটো function-ই **pure** হতে হবে। শুধু নিজের input দেখবে, অন্য কিছু পড়বে বা বদলাবে না। এর লাভ বিশাল: data যেকোনো ভাবে ভাগ করে যেকোনো machine-এ চালানো যায়, কোনো machine মরলে সেই অংশ আবার চালানো যায়, আর ফল একই আসে। Code sample 3-এ দুই "machine" আলাদা ভাবে অর্ধেক অর্ধেক গুনেছে (178,800 আর 141,800), শেষে আবার reduce করে 320,600, এক machine-এর সাথে হুবহু এক।
+
+MapReduce পুরো declarative না: যুক্তিটা তুমি JavaScript function-এ লেখো। আবার পুরো imperative-ও না: কোথায়, কোন ক্রমে, কয়টা machine-এ চলবে, তা framework ঠিক করে। অসুবিধা: দুটো function ঠিকঠাক মিলিয়ে লেখা একটা query-র চেয়ে কঠিন, আর optimizer-এর হাতে কিছু করার জায়গা কম। তাই MongoDB-র `mapReduce` command 5.0 version থেকে deprecated; তার জায়গায় aggregation pipeline। অনেক machine জুড়ে MapReduce-এর পুরো গল্প <LessonLink id="m13-l08-batch-mapreduce" />-এ।
+
+### 6. Aggregation pipeline: JSON চেহারার SQL
+
+MongoDB-তে dashboard-এর প্রশ্ন:
+
+```js
+db.orders.aggregate([
+  { $match: { sellerId: 7, status: 'delivered', createdAt: { $gte: monthStart } } },
+  { $group: { _id: '$day', sales: { $sum: '$total' } } },
+  { $sort: { _id: 1 } },
+]);
+```
+
+<Term name="Aggregation Pipeline">MongoDB-র declarative query পদ্ধতি: document-গুলো কয়েকটা stage-এর ভেতর দিয়ে যায়, প্রতিটা stage আগেরটার output নিয়ে filter, দলে ভাগ, সাজানো বা রূপান্তর করে।</Term> প্রতিটা stage একটা ছোট কাজ, আর তার output পরের stage-এর input। প্রচলিত stage-গুলো, পাশে SQL-এর সমতুল্য:
+
+| Stage | কাজ | SQL-এ |
+|---|---|---|
+| `$match` | শর্তে filter | `WHERE` (বা `$group`-এর পরে হলে `HAVING`) |
+| `$group` | দলে ভাগ আর হিসাব (`$sum`, `$avg`, `$count`) | `GROUP BY` + aggregate |
+| `$sort`, `$limit` | সাজানো, কয়টা | `ORDER BY`, `LIMIT` |
+| `$project` | কোন field থাকবে, নতুন field হিসাব | `SELECT`-এর column তালিকা |
+| `$lookup` | আরেকটা collection থেকে মিলিয়ে আনা | `LEFT JOIN` |
+| `$unwind` | Array-র প্রতিটা element আলাদা document | (order-এর ভেতরের item আলাদা row হিসেবে পাওয়া) |
+
+নিচে stage ধরে ধরে দেখো document কীভাবে বদলায়।
+
+<PipelineStepper />
+
+দেখলে তো, pipeline আর SQL একই কথা বলছে, একটা JSON-এ, একটা ইংরেজি বাক্যের মতো করে। NoSQL database নিজের পথে হাঁটতে গিয়ে শেষ পর্যন্ত SQL-এর মতো একটা জিনিসই নতুন করে বানিয়েছে। কোন চেহারা ভালো, তা অনেকটা রুচির প্রশ্ন।
+
+### 7. Stage-এর ক্রম আর index
+
+Pipeline-এ stage-এর ক্রম তুমি ঠিক করো, আর সেটা গতিতে বড় পার্থক্য করে।
+
+- **`$match` আগে:** pipeline-এর শুরুতে `$match` থাকলে MongoDB index দিয়ে শুধু মেলা document-গুলো পড়ে: 20 লাখের মধ্যে 4,000।
+- **`$group` আগে, `$match` পরে:** আগে সব seller-এর সব দিনের দল বানাতে হয়, মানে 20 লাখ document-ই পড়তে হয়; তারপর seller 7-এর দলগুলো রাখা। উত্তর একই, কাজ 500 গুণ।
+
+Code sample 2-এ দুই ক্রমেই উত্তর এক, কিন্তু প্রথম stage কত document ছোঁয় দেখো। MongoDB-র optimizer কিছু ক্ষেত্রে নিজে `$match` সামনে সরিয়ে নেয়, কিন্তু সবসময় পারে না; নিয়ম হিসেবে **filter যত আগে, তত ভালো**। SQL-এ এই চিন্তা কম, কারণ সেখানে ক্রম optimizer-ই বাছে। নিচের lab-এ পাঁচটা পদ্ধতি পাশাপাশি।
+
+<WhereWorkLab />
+
+### 8. কখন code-এ লেখাই ঠিক
+
+Declarative সবসময় সম্ভব বা ভালো না:
+
+- **জটিল business নিয়ম, যা query-তে লেখা কষ্টকর বা পড়া যায় না।** যেমন প্রতিটা order-এ নানা ছাড়ের নিয়ম, যা আরেকটা service-এর উত্তরের ওপর নির্ভর করে। তবে তখনো আগে database দিয়ে যতটা পারো কমিয়ে আনো, তারপর অল্প row app-এ এনে নিয়ম চালাও।
+- **বাইরের কিছু ডাকতে হয়:** প্রতিটা row-এর জন্য একটা email পাঠানো বা একটা API ডাকা। এটা query-র কাজ না।
+- **Data ছোট আর সীমিত:** একটা order-এর 5টা item-এর যোগফল app-এ করলে কোনো ক্ষতি নেই।
+
+আর ORM ব্যবহার করলে মনে রেখো: ORM-এর method-ও আসলে SQL বানায়। `findMany()` দিয়ে সব এনে JavaScript-এ `filter()` আর `reduce()` করলে তুমি ঠিক প্রথম developer-এর কাজটাই করছ। Prisma-তে `groupBy` আর `_sum`, বা দরকারে raw SQL দিয়ে কাজটা database-এ পাঠাও।
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা stepper আর একটা lab।
+
+1. Stepper-এ প্রতিটা stage-এর পরে কয়টা document থাকে? কোন stage-এ সবচেয়ে বেশি কমে?
+2. `$group` stage-এ day 2-এর sales কত, আর কোন দুটো order থেকে?
+3. Lab-এ মোট order 1 লাখ থেকে 1 কোটি করো। কোন তিনটা পদ্ধতির সময় সাথে সাথে বাড়ে?
+4. "এই seller-এর order" 500 থেকে 50,000 করো। এবার কাদের সময় বাড়ে?
+5. দুটো pipeline-এর সময় তুলনা করো। পার্থক্যটা কী থেকে আসছে, language থেকে না ক্রম থেকে?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: সব order app-এ আনলে।** 20 লাখ order, প্রতিটা 200 byte, network 1 Gbit/s (125,000 byte প্রতি ms)। Database-এ এক row পড়া 0.001 ms, app-এ এক row decode আর loop 0.002 ms (দুটোই অনুমান)।
+
+<Calc
+  title="Imperative: সব এনে loop"
+  steps={[
+    { label: 'Network-এ data', expression: '20,00,000 × 200 byte', result: '40,00,00,000 byte = 400 MB' },
+    { label: 'Network-এর সময়', expression: '40,00,00,000 ÷ 1,25,000', result: '3,200 ms' },
+    { label: 'Database-এ সব row পড়া', expression: '20,00,000 × 0.001', result: '2,000 ms' },
+    { label: 'App-এর loop', expression: '20,00,000 × 0.002', result: '4,000 ms' },
+    { label: 'মোট', expression: '3,200 + 2,000 + 4,000', result: '9,200 ms ≈ 9.2 s' },
+  ]}
+/>
+
+**হিসাব 2: database-এ, index সহ।** Seller 7-এর এই মাসের order 4,000টা। উত্তর 31 row, প্রতিটা 40 byte।
+
+<Calc
+  title="Declarative: database-এ GROUP BY, index দিয়ে"
+  steps={[
+    { label: 'Index দিয়ে শুধু মেলা row পড়া', expression: '4,000 × 0.001', result: '4 ms' },
+    { label: 'Network-এ উত্তর', expression: '31 × 40 byte', result: '1,240 byte ≈ 0.01 ms' },
+    { label: 'Index ছাড়া (সব row পড়তে হয়)', expression: '20,00,000 × 0.001', result: '2,000 ms' },
+    { label: 'Index-এর লাভ', expression: '2,000 ÷ 4', result: '500 গুণ' },
+  ]}
+/>
+
+খেয়াল করো, index ছাড়া SQL-ও 2 s, কিন্তু তবু 9.2 s-এর চেয়ে ভালো, কারণ network আর app-এর loop বাদ। আর `$group` আগে দেওয়া pipeline-এর দশা ঠিক index ছাড়া SQL-এর মতো।
+
+**হিসাব 3: পঞ্চাশজন seller একসাথে।** Sale-এর দিন সকালে 50 জন seller প্রায় একই সময়ে dashboard খোলে।
+
+<Calc
+  title="Imperative পদ্ধতিতে 50টা dashboard"
+  steps={[
+    { label: 'মোট data', expression: '50 × 400 MB', result: '20 GB' },
+    { label: '1 Gbit/s-এ সময়', expression: '20,00,00,00,000 ÷ 1,25,000 ms', result: '1,60,000 ms = 160 s' },
+    { label: 'Declarative-এ মোট data', expression: '50 × 1,240 byte', result: '62,000 byte ≈ 62 KB' },
+  ]}
+/>
+
+Imperative-এ network প্রায় তিন মিনিট বন্ধ, আর প্রতিটা app server-এর memory-তে লাখো row। Declarative-এ পুরো সকালের dashboard মিলে 62 KB।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Imperative loop বনাম একটা SQL query"
+  code={declarativeCode}
+  input={declarativeInput}
+  output={declarativeOutput}
+  python={declarativePython}
+>
+
+- **Input:** 2,00,000টা বানানো order, 50 জন seller, 31 দিন, প্রতি দশটায় একটা বাতিল।
+- **Imperative:** 2,00,000 row app-এ এসেছে, তারপর loop 31 দিনের হিসাব করেছে।
+- **Declarative:** app-এ এসেছে 31 row। `(seller_id, day)` index দিয়ে database শুধু seller 7-এর row পড়ে।
+- **একই উত্তর:** প্রতিটা দিনের যোগফল দুই পদ্ধতিতে মিলেছে, মাসে মোট 9,473,400 টাকা।
+
+কোথায় লাগে: যেকোনো report, dashboard, total, average। Node.js-এ `pg` দিয়ে এই SQL, বা Prisma-তে `groupBy({ by: ['day'], _sum: { total: true }, where: {...} })`।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Aggregation pipeline: stage-এর ক্রম বদলালে"
+  code={pipelineCode}
+  input={pipelineInput}
+  output={pipelineOutput}
+  python={pipelinePython}
+>
+
+- **`$match` আগে:** প্রথম stage 2,00,000 থেকে 3,640-এ নামায়; `$group` কাজ করে মাত্র 3,640টা নিয়ে।
+- **`$group` আগে:** প্রথম stage সব 2,00,000 document ছুঁয়ে 3,100টা দল বানায় (50 seller × 2 status × 31 দিন), তারপর `$match` 31টা রাখে।
+- **একই উত্তর:** দুই ক্রমেই প্রতিটা দিনের sales এক।
+- আসল MongoDB-তে পার্থক্য আরও বড়: শুরুর `$match` index ব্যবহার করে, বাকি document disk থেকে পড়েই না।
+
+কোথায় লাগে: MongoDB-তে যেকোনো report। প্রথম stage প্রায় সবসময় `$match`, আর সেই field-গুলোতে index।
+
+</CodeSample>
+
+<CodeSample
+  title="3. MapReduce: দুই machine-এ ভাগ করে একই উত্তর"
+  code={mapreduceCode}
+  input={mapreduceInput}
+  output={mapreduceOutput}
+  python={mapreducePython}
+>
+
+- **map:** seller 7-এর delivered order হলে `(day, total)` emit করে।
+- **reduce:** একই দিনের সব total যোগ।
+- **দুই machine:** প্রথম অর্ধেকে day 1 = 178,800, দ্বিতীয়টায় 141,800; আবার reduce করে 320,600, এক machine-এর উত্তরের সাথে হুবহু এক।
+- এটা সম্ভব কারণ map আর reduce pure: কোনো বাইরের অবস্থা পড়ে না বা বদলায় না।
+
+কোথায় লাগে: সরাসরি খুব কম। কিন্তু Hadoop, Spark আর বড় data pipeline এই ধারণার ওপর দাঁড়িয়ে (M13-এ)। আর "pure function হলে ভাগ করা যায়" নিয়মটা যেকোনো parallel কাজে খাটে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Query কীভাবে লিখবে"
+  rows={[
+    {
+      option: 'SQL (declarative)',
+      benefits: 'Optimizer plan আর index বাছে; কাজ data-র কাছে; ভাগ করে চালানো যায়; একই query নতুন index-এ নিজে দ্রুত হয়।',
+      costs: 'জটিল business নিয়ম লেখা কষ্টকর; plan লুকানো, তাই EXPLAIN পড়তে জানতে হয়।',
+      chooseWhen: 'Filter, join, দলে ভাগ, যোগফল: প্রায় সব data প্রশ্ন।',
+    },
+    {
+      option: 'Aggregation pipeline (declarative)',
+      benefits: 'MongoDB-তে SQL-এর মতো ক্ষমতা; প্রতিটা stage আলাদা করে বোঝা আর পরীক্ষা করা যায়।',
+      costs: 'Stage-এর ক্রম তোমার দায়িত্ব; ভুল ক্রমে index কাজে লাগে না; JSON চেহারা লম্বা হয়।',
+      chooseWhen: 'MongoDB-তে যেকোনো report বা হিসাব; শুরুতে $match।',
+    },
+    {
+      option: 'MapReduce',
+      benefits: 'যেকোনো যুক্তি code-এ; pure হওয়ায় অনেক machine-এ ভাগ আর আবার চালানো যায়।',
+      costs: 'দুটো function মিলিয়ে লেখা কঠিন; optimizer-এর সুযোগ কম; MongoDB-তে deprecated।',
+      chooseWhen: 'ধারণা হিসেবে বোঝার জন্য; বিশাল batch কাজ এখন Spark-এর মতো engine-এ।',
+    },
+    {
+      option: 'App-এ loop (imperative)',
+      benefits: 'যেকোনো নিয়ম, যেকোনো বাইরের call; দলের সবাই পড়তে পারে।',
+      costs: 'সব row network দিয়ে আসে; app-এর memory আর CPU খায়; index-এর লাভ নেই।',
+      chooseWhen: 'Data আগেই database দিয়ে ছোট করে আনা হয়েছে, বা প্রতিটা row-এ বাইরের কাজ।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Dashboard আর report:** seller-এর বিক্রি, দিনের order, জনপ্রিয় product: সব `GROUP BY` বা `$group`।
+- **Admin panel-এর filter আর search:** `WHERE` আর `ORDER BY` + `LIMIT`, সাথে pagination (<LessonLink id="m03-l06-pagination" />)।
+- **ORM-এর পেছনে:** Prisma, TypeORM, Mongoose সবাই শেষে SQL বা pipeline বানায়; ভালো ORM code মানে এমন method যা কাজ database-এ পাঠায়।
+- **বড় data:** Spark SQL, BigQuery: অনেক machine জুড়ে চলে, কিন্তু তুমি লেখো সেই একই declarative SQL।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ। ছোট data-তেও "সব এনে loop" অভ্যাস তৈরি হলে data বাড়ার দিন একসাথে অনেক জায়গা ভাঙে। নিয়ম: filter, যোগফল আর সাজানো database-এ; app-এ আসুক শুধু page-এ যা দেখাবে।
+
+## সাধারণ ভুল
+
+1. **`findMany()` বা `SELECT *` দিয়ে সব এনে JavaScript-এ `filter` আর `reduce`।** ছোট data-তে ধরা পড়ে না, বড় হলে network আর memory শেষ।
+2. **Pipeline-এ `$match` শেষে।** আগের stage-গুলো সব document ছোঁয়, index কাজে লাগে না।
+3. **`ORDER BY` ছাড়া ক্রমের ওপর নির্ভর করা।** আজ ঠিক ক্রমে আসছে মানে কাল আসবে না।
+4. **`WHERE`-এ aggregate লেখা।** দলের ওপর শর্ত `HAVING`-এ।
+5. **শুধু ফলাফলের জন্য দরকার, অথচ সব column আনা।** `SELECT *`-এর বদলে যা লাগবে শুধু সেগুলো; network কম, আর কখনো index থেকেই উত্তর আসে।
+6. **নতুন code-এ MongoDB `mapReduce`।** Deprecated; aggregation pipeline ব্যবহার করো।
+7. **ORM কোন query পাঠাচ্ছে না দেখা।** Prisma-তে query log চালু করে দেখো আসলে কী যাচ্ছে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Imperative বলে কীভাবে (ধাপে ধাপে); declarative বলে কী চাই, আর কীভাবে তা database বাছে। SQL আর aggregation pipeline দুটোই declarative।',
+    'Declarative জেতে চার কারণে: optimizer index আর plan বাছে, ক্রমের প্রতিশ্রুতি না থাকায় database নিজের ভেতর গোছাতে পারে, কয়েকটা core-এ ভাগ করা যায়, আর কাজ হয় data-র কাছে।',
+    'CSS আর React-ও declarative: তুমি অবস্থা বর্ণনা করো, browser বা React কাজটা করে।',
+    'SQL-এর ধারণাগত ক্রম: FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT; দলের ওপর শর্ত HAVING-এ।',
+    'MapReduce: pure map আর reduce, তাই ভাগ করে চালানো আর আবার চালানো যায়; MongoDB-তে এর জায়গা নিয়েছে aggregation pipeline।',
+    'Pipeline-এ stage-এর ক্রম তোমার দায়িত্ব: $match আগে, index সহ; app-এ আসুক শুধু উত্তর, কাঁচা data না।',
+  ]}
+/>
+
+## এরপর কী
+
+দোকানের data-র জন্য relational model আর SQL ঠিকঠাক চলছে। কিন্তু একটা নতুন feature আসছে: "যারা এই product কিনেছে, তাদের বন্ধুরা আর কী কিনেছে" আর "এই seller-এর সাথে যুক্ত সন্দেহজনক account-গুলো কারা, তিন ধাপ পর্যন্ত"।
+
+এগুলো সম্পর্ক ধরে ধরে হাঁটার প্রশ্ন: কতগুলো JOIN লাগবে, তা আগে থেকে জানাই নেই। SQL-এ এমন প্রশ্ন লিখতে গেলে কী হয়, আর এমন data-র জন্য তৈরি graph database কীভাবে ভাবে: পরের lesson-এ।
+
+পরের lesson: <LessonLink id="m05-l05-graph-databases" />।

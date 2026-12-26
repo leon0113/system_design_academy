@@ -1,0 +1,383 @@
+import { ReplicationLab } from './diagrams';
+import { stmtrowCode, stmtrowInput, stmtrowOutput, stmtrowPython, newfollowerCode, newfollowerInput, newfollowerOutput, newfollowerPython, failoveridsCode, failoveridsInput, failoveridsOutput, failoveridsPython } from './code';
+
+## আজকের সমস্যা
+
+গত আটটা lesson-এ তোমার database সঠিকভাবে transaction চালাতে শিখেছে, connection-ও গুনে দেয়। কিন্তু সবকিছু এখনো **একটা machine-এ**:
+
+- রাত 2টায় database server-এর disk নষ্ট। Backup সকাল 6টার। মাঝের 20 ঘণ্টার order কোথায়? আর নতুন machine চালু হওয়া পর্যন্ত site বন্ধ।
+- Eid sale-এ product page, search আর order history মিলে প্রতি সেকেন্ডে 7,200টা read। এক machine-এর CPU 3,000-এ গিয়েই হাঁপায়।
+- Bangladesh-এর বাইরের customer-রা বলছে site ধীর, কারণ database Singapore-এ।
+
+<LessonLink id="m01-l13-single-point-of-failure" />-এ দেখেছিলে সমাধানের প্রথম ধাপ copy রাখা। Stateless app server-এর copy মানে একই code আরেকটা machine-এ। কিন্তু database-এর data **প্রতি মুহূর্তে বদলায়**। দুটো copy-কে একই রাখবে কীভাবে? আজ সবচেয়ে প্রচলিত উত্তর।
+
+## এক লাইনে উত্তর
+
+একটা machine **leader**: সব লেখা শুধু সেখানে যায়। বাকিরা **follower**: leader-এর replication log থেকে প্রতিটা change একই ক্রমে নিজের copy-তে বসায়, আর read যেকোনো জায়গা থেকে চলে। Follower-কে sync রাখলে data হারায় না কিন্তু follower আটকালে লেখা আটকায়; async রাখলে লেখা দ্রুত কিন্তু leader মরলে শেষ কিছু লেখা হারাতে পারে। Leader মরলে একটা follower-কে নতুন leader বানানো (failover) সবচেয়ে কঠিন অংশ।
+
+## সহজ উদাহরণ
+
+একটা দোকানের তিন শাখা, একটা মূল খাতা। নিয়ম: নতুন বিক্রি লেখা যায় শুধু প্রধান শাখার খাতায়। প্রধান শাখা প্রতিটা লেখা ক্রম নম্বরসহ একটা পাতায় তুলে অন্য দুই শাখায় পাঠায়; তারা নিজের খাতায় একই ক্রমে বসায়। দাম জানতে চাইলে যেকোনো শাখায় জিজ্ঞেস করা যায়।
+
+প্রধান শাখা পুড়ে গেলে একটা শাখাকে প্রধান ঘোষণা করো। কিন্তু শেষ যে পাতাগুলো পাঠানো হয়নি, সেগুলো পুড়ে গেছে। আর পুরোনো প্রধান যদি হঠাৎ আবার খোলে আর নিজেকে এখনো প্রধান ভাবে, দুই প্রধান দুই রকম লিখবে।
+
+উদাহরণ কোথায় মেলে না: শাখাগুলো মানুষ চালায়, ফোন করে নিশ্চিত হতে পারে কে বেঁচে আছে। Machine-গুলো শুধু network-এ বার্তা পাঠায়, আর উত্তর না এলে বোঝা যায় না অন্যজন মরেছে, নাকি শুধু network ধীর।
+
+## ধাপে ধাপে
+
+### 1. Data ছড়ানোর দুই পথ, আর replication কেন
+
+Data একাধিক machine-এ রাখার দুটো মূল পথ, আর প্রায়ই দুটো একসাথে:
+
+- **Replication:** একই data-র পুরো copy কয়েকটা machine-এ। আজ থেকে তিনটা lesson।
+- **Partitioning (sharding):** data ভাগ করে আলাদা অংশ আলাদা machine-এ, যখন data এক machine-এ আঁটে না (<LessonLink id="m05-l24-partitioning-sharding" />)।
+
+<Term name="Replication">একই data-র copy network-এ যুক্ত কয়েকটা machine-এ রাখা, যাতে একটা নষ্ট হলেও data থাকে, read ভাগ করা যায়, আর ব্যবহারকারীর কাছের machine থেকে উত্তর দেওয়া যায়।</Term>
+
+তিনটা কারণ, তিনটাই আজকের সমস্যার সাথে মেলে:
+
+1. **Machine নষ্ট হলেও চালু থাকা** (availability), আর data না হারানো।
+2. **বেশি read সামলানো:** read-গুলো কয়েকটা machine-এ ভাগ।
+3. **ব্যবহারকারীর কাছে data:** দূরের অঞ্চলে একটা copy, latency কম।
+
+আজ ধরে নিচ্ছি পুরো data এক machine-এ আঁটে। Data যদি কখনো না বদলাত, replication মানে একবার copy করা। সব কঠিনতা **বদলগুলো** সব copy-তে পৌঁছানোয়।
+
+### 2. Leader আর follower
+
+<Term name="Leader (Primary)">Replication-এ যে copy একমাত্র লেখা গ্রহণ করে; প্রতিটা লেখা আগে নিজে বসিয়ে তারপর follower-দের পাঠায়।</Term>
+
+<Term name="Follower (Replica)">Leader-এর পাঠানো change একই ক্রমে নিজের copy-তে বসানো machine; client-দের কাছে শুধু পড়ার জন্য খোলা।</Term>
+
+কাজের ধারা:
+
+1. Client লিখতে চাইলে leader-এর কাছে পাঠায়। Leader নিজের storage-এ লেখে।
+2. Leader প্রতিটা change একটা <Term name="Replication Log">Leader-এর প্রতিটা লেখার ক্রমানুসারে সাজানো বিবরণ, যা follower-রা পড়ে নিজেদের copy-তে একই ক্রমে বসায়।</Term>-এ তোলে আর follower-দের পাঠায়।
+3. প্রতিটা follower log থেকে change নিয়ে **leader যে ক্রমে করেছে সেই ক্রমে** বসায়।
+4. Read যেকোনো জায়গায়: leader বা যেকোনো follower। লেখা শুধু leader-এ।
+
+ক্রমটা কেন জরুরি? "Stock 5 করো" তারপর "Stock 4 করো" উল্টো ক্রমে বসালে follower-এ stock 5, leader-এ 4। একই change, ভিন্ন ক্রম, ভিন্ন data।
+
+একে single-leader, active/passive বা primary-replica replication বলে। পুরোনো লেখায় master/slave নামও দেখবে। PostgreSQL, MySQL, SQL Server, Oracle, MongoDB-র replica set: সবাই এটা built-in দেয়। Kafka-র মতো message broker-ও ভেতরে একই ধারণা ব্যবহার করে (<LessonLink id="m07-l07-kafka" />)।
+
+তোমার Node.js app-এ এর মানে দুটো আলাদা connection pool:
+
+```ts
+import { Pool } from 'pg';
+
+const primary = new Pool({ host: 'db-primary.internal', max: 10 }); // all writes
+const replica = new Pool({ host: 'db-replica.internal', max: 10 }); // reads that can be slightly old
+
+export const createOrder = (o: NewOrder) =>
+  primary.query('INSERT INTO orders (user_id, total) VALUES ($1, $2) RETURNING id', [o.userId, o.total]);
+
+export const listProducts = () => replica.query('SELECT id, name, price FROM products WHERE active');
+```
+
+"Slightly old" শব্দটা খেয়াল করো। Follower কখনো কখনো পিছিয়ে থাকে, আর তার ফল পরের lesson-এর পুরো বিষয়।
+
+### 3. Sync বনাম async
+
+Leader কখন client-কে বলবে "লেখা সফল"?
+
+<Term name="Synchronous Replication">Leader লেখা নিজে বসিয়ে follower-এর কাছে পাঠায়, আর follower নিশ্চিত না করা পর্যন্ত client-কে "সফল" বলে না।</Term>
+
+<Term name="Asynchronous Replication">Leader লেখা নিজে বসিয়েই client-কে "সফল" বলে, follower-এর কাছে পাঠায় কিন্তু তার উত্তরের অপেক্ষা করে না।</Term>
+
+**Sync-এর লাভ:** "সফল" শোনার পর লেখাটা অন্তত দুটো machine-এ আছে। Leader হঠাৎ মরলেও follower-এ আছে।
+
+**Sync-এর দাম:** sync follower উত্তর না দিলে (crash, network, ধীর) leader কোনো লেখা শেষ করতে পারে না। সব লেখা আটকে যায়। আর প্রতিটা লেখায় follower পর্যন্ত একটা round trip যোগ হয়।
+
+তাই **সব** follower sync করা অবাস্তব: যেকোনো একটা নষ্ট হলেই পুরো system থামে। বাস্তবে সাধারণত একটা follower sync, বাকিরা async; sync-টা ধীর বা নষ্ট হলে একটা async follower তার জায়গা নেয়। একে বলে <Term name="Semi-synchronous Replication">একটা follower sync আর বাকিরা async রাখা, যাতে প্রতিটা "সফল" লেখা অন্তত দুটো machine-এ থাকে কিন্তু একটা follower নষ্ট হলে সব লেখা না থামে।</Term>
+
+**পুরো async:** অনেক জায়গায় default। Leader follower-দের জন্য একদম থামে না, follower যত পিছিয়েই থাকুক। দাম: leader মরলে আর ফিরে না এলে, যে লেখাগুলো follower-এ পৌঁছায়নি সেগুলো হারায়, যদিও client "সফল" শুনেছিল। অর্থাৎ <LessonLink id="m05-l12-transactions-acid" section="8. D: Durability মানে commit হলে আর হারাবে না" />-এর durability-র প্রতিশ্রুতি এক machine-এর বাইরে আর পুরো থাকে না।
+
+তবু async খুব প্রচলিত, বিশেষ করে অনেক follower বা দূরের অঞ্চলে follower থাকলে। Replication সাধারণত এক সেকেন্ডের কম সময়ে হয়, কিন্তু **কোনো নিশ্চয়তা নেই**: follower নষ্ট থেকে ফিরছে, system পূর্ণ চাপে, বা network সমস্যা, তখন মিনিটের পর মিনিট পিছিয়ে থাকতে পারে।
+
+বাস্তবে কোথায় কী:
+
+- **PostgreSQL:** default async। `synchronous_standby_names`-এ standby-র নাম দিলে sync; `FIRST 1 (b, c)` মানে তালিকার প্রথম চালু জন sync, `ANY 1 (b, c)` মানে যেকোনো একজনের নিশ্চিতকরণই যথেষ্ট। `synchronous_commit` দিয়ে প্রতি transaction-এ বদলানো যায়।
+- **MySQL:** default async; semisynchronous replication plugin দিয়ে semi-sync।
+- **MongoDB:** লেখার সময় client বলে দেয় কতজনের নিশ্চিতকরণ চাই (`writeConcern`), যেমন `{ w: 'majority' }`।
+- **Redis:** replication async; দরকারে `WAIT` command দিয়ে নির্দিষ্ট সংখ্যক replica-র নিশ্চিতকরণের অপেক্ষা।
+
+### 4. নতুন follower যোগ করা
+
+Read বাড়ছে, নতুন follower লাগবে। Leader-এর data file সরাসরি copy করলে হবে না: copy চলাকালীন লেখা চলছে, তাই file-এর একেক অংশ একেক মুহূর্তের, যোগফল অর্থহীন (হিসাব আর কোড দুটোতেই দেখবে)। Database lock করে copy করলে site বন্ধ, যা উদ্দেশ্যের উল্টো।
+
+পদ্ধতি, downtime ছাড়া:
+
+1. Leader-এর একটা **consistent snapshot** নাও, পুরো database lock না করে (MVCC-র snapshot এখানেই কাজে আসে; backup-এর জন্যও একই জিনিস লাগে)।
+2. Snapshot নতুন machine-এ copy করো।
+3. Snapshot-টা replication log-এর ঠিক কোন **অবস্থানে** নেওয়া, সেটা জানা থাকে। নতুন follower leader-কে বলে "এই অবস্থানের পর থেকে সব change দাও"।
+4. জমে থাকা change বসানো শেষ হলে follower **caught up**: এখন থেকে নতুন change আসামাত্র বসায়।
+
+<Term name="Log Sequence Number (LSN)">Replication log বা WAL-এর ভেতরে একটা নির্দিষ্ট অবস্থান চিহ্নিত করা ক্রমিক নম্বর; snapshot কোন মুহূর্তের, আর follower কতদূর এগিয়েছে, তা এটা দিয়ে বোঝা যায়।</Term> PostgreSQL একে LSN বলে, MySQL binlog coordinates বা GTID।
+
+PostgreSQL-এ `pg_basebackup` snapshot আর অবস্থান দুটোই একসাথে নেয়। Managed database-এ (যেমন cloud-এর RDS) "read replica বানাও" একটা button, পেছনে এই চার ধাপ।
+
+### 5. Follower নষ্ট হলে: catch-up recovery
+
+প্রতিটা follower নিজের disk-এ রাখে leader থেকে পাওয়া change-এর log, আর জানে শেষ কোনটা বসিয়েছে। Follower crash করে ফিরলে, বা network কিছুক্ষণ কাটা থাকলে:
+
+1. নিজের log দেখে শেষ বসানো অবস্থান বের করে।
+2. Leader-কে বলে "এর পর থেকে দাও"।
+3. জমা change বসিয়ে আবার স্বাভাবিক।
+
+এটা তুলনামূলক নির্ঝঞ্ঝাট। একটা ফাঁদ: leader পিছিয়ে থাকা follower-এর জন্য পুরোনো log রেখে দেয় (PostgreSQL-এ replication slot)। Follower দিনের পর দিন বন্ধ থাকলে leader-এর disk সেই log-এ ভরে যেতে পারে। তাই replication lag আর leader-এর disk দুটোই নজরে রাখো।
+
+### 6. Leader নষ্ট হলে: failover
+
+**Failover** (<LessonLink id="m01-l13-single-point-of-failure" />-এ দেখা) database-এ মানে: Leader নষ্ট হলে একটা follower-কে নতুন leader বানানো, client-দের নতুন leader-এ লেখা পাঠাতে বলা, আর বাকি follower-দের নতুন leader থেকে change নিতে বলা।
+
+হাতে (admin সতর্কবার্তা পেয়ে নিজে করে) বা স্বয়ংক্রিয়ভাবে। স্বয়ংক্রিয় failover-এর তিন ধাপ:
+
+1. **Leader মরেছে কিনা বোঝা।** Crash, বিদ্যুৎ, network: কী হয়েছে নিশ্চিত জানার উপায় নেই। তাই প্রায় সবাই timeout ব্যবহার করে: node-গুলো নিয়মিত একে অপরকে বার্তা পাঠায়, কেউ নির্দিষ্ট সময় চুপ থাকলে ধরে নেওয়া হয় মৃত। (MongoDB replica set-এ এই সময়ের default 10 সেকেন্ড।)
+2. **নতুন leader বাছাই।** বাকিদের সংখ্যাগরিষ্ঠের ভোটে, বা আগে থেকে ঠিক করা একটা controller-এর সিদ্ধান্তে। সবচেয়ে ভালো প্রার্থী সাধারণত যে follower সবচেয়ে এগিয়ে, যাতে কম data হারায়। সবাইকে একমত করানো আসলে consensus সমস্যা (<LessonLink id="m10-l12-consensus-coordination" />)।
+3. **System-কে নতুন leader চেনানো।** Client-দের লেখা নতুন ঠিকানায় যাবে (DNS, proxy বা driver-এর মাধ্যমে)। পুরোনো leader ফিরে এলে তাকে বুঝতে হবে সে আর leader না।
+
+কে করে: MongoDB replica set নিজেই করে। PostgreSQL নিজে failover করে না; Patroni-র মতো tool বা managed service (যেমন cloud-এর Multi-AZ) করে। MySQL-এ InnoDB Cluster বা বাইরের tool। Redis-এ Sentinel।
+
+### 7. Failover-এর বিপদ
+
+Failover শুনতে পরিষ্কার, কিন্তু অনেক কিছু ভুল হতে পারে:
+
+**(ক) হারানো লেখা।** Async-এ নতুন leader হয়তো পুরোনো leader-এর শেষ কয়েকটা লেখা পায়নি। পুরোনো leader পরে ফিরে এলে সেই লেখাগুলোর কী হবে? এর মধ্যে নতুন leader হয়তো সাংঘর্ষিক লেখা নিয়েছে। প্রচলিত উত্তর: পুরোনো leader-এর replicate না হওয়া লেখা **ফেলে দাও**। Client যাদের "সফল" বলা হয়েছিল, তাদের order হারাল।
+
+**(খ) বাইরের system-এর সাথে অমিল।** তোমার order id আসে auto-increment থেকে। পুরোনো leader order 4 আর 5 দিয়েছিল, payment service-এ সেই id দিয়ে payment রাখা আছে। নতুন leader-এর counter পিছিয়ে, তাই নতুন দুই customer আবার 4 আর 5 পায়। এখন payment service order 4 খুঁজলে অন্য একজনের payment দেখায়। (কোডের তৃতীয় উদাহরণ ঠিক এটাই।) Database-এর বাইরে, যেমন cache, payment, email-এ id ছড়ালে ফেলে দেওয়া লেখা খুব বিপজ্জনক। এজন্যই অনেকে auto-increment-এর বদলে UUID বা অন্য পদ্ধতি নেয় (<LessonLink id="m10-l17-unique-ids" />)।
+
+**(গ) Split brain।**
+
+**Split brain** (<LessonLink id="m01-l13-single-point-of-failure" />-এ নাম শুনেছ) এখানে মানে: একই সময়ে দুটো node নিজেদের leader ভাবে আর দুজনেই লেখা নেয়; লেখা মেলানোর ব্যবস্থা না থাকলে data হারায় বা নষ্ট হয়।
+
+Network ভাগ হয়ে গেলে পুরোনো leader বেঁচে থাকে কিন্তু বাকিরা তাকে দেখতে পায় না, নতুন leader বানায়। দুজনেই লেখা নেয়। নিরাপত্তার জন্য কিছু system দুই leader ধরা পড়লে একটাকে বন্ধ করে দেয়; একে বলে fencing, বা নাটকীয় নামে STONITH ("Shoot The Other Node In The Head")। কিন্তু নকশা ভুল হলে দুটোই বন্ধ হয়ে যেতে পারে। Fencing token দিয়ে আরও নিরাপদ পদ্ধতি <LessonLink id="m09-l08-distributed-locks-fencing" />-এ।
+
+**(ঘ) Timeout কত?** লম্বা timeout মানে leader সত্যি মরলে বেশিক্ষণ লেখা বন্ধ। ছোট timeout মানে অকারণ failover: একটা load spike বা network-এর হেঁচকিতে leader-এর উত্তর একটু দেরি, আর system তাকে মৃত ঘোষণা করল। System এমনিতেই চাপে থাকলে অকারণ failover পরিস্থিতি আরও খারাপ করে।
+
+এগুলোর কোনো ঝামেলাহীন সমাধান নেই। তাই অনেক team, software পারলেও, failover হাতে করতে পছন্দ করে। এই সমস্যাগুলো (node নষ্ট, অনির্ভরযোগ্য network, consistency বনাম availability) distributed system-এর মূল প্রশ্ন, M10-এ গভীরে।
+
+<ReplicationLab />
+
+### 8. Replication log ভেতরে: চার রকম
+
+Leader follower-কে আসলে কী পাঠায়? চারটা পদ্ধতি।
+
+**1. Statement-based:** leader যে SQL চালিয়েছে (`INSERT`, `UPDATE`, `DELETE`), হুবহু সেটাই পাঠায়, follower আবার চালায়। Compact, কিন্তু ভাঙে:
+
+- `NOW()`, `RAND()`-এর মতো function প্রতিটা machine-এ আলাদা মান দেয়।
+- Auto-increment বা বিদ্যমান data-র ওপর নির্ভর করা statement (`UPDATE … WHERE …`) সব machine-এ **ঠিক একই ক্রমে** চালাতে হয়, একসাথে অনেক transaction থাকলে যা কঠিন।
+- Trigger, stored procedure-এর পার্শ্বপ্রতিক্রিয়া machine-ভেদে আলাদা হতে পারে।
+
+Leader অনির্দিষ্ট function-এর মান বসিয়ে পাঠাতে পারে, কিন্তু ব্যতিক্রম এত বেশি যে এখন অন্য পদ্ধতি পছন্দের। MySQL-এর binlog আগে এই পদ্ধতিতে চলত, এখন default row-based; mixed mode-এ অনির্দিষ্ট statement পেলে row-based-এ চলে যায়। VoltDB statement পাঠায়, কিন্তু transaction-কে deterministic হতে বাধ্য করে (<LessonLink id="m05-l17-serializability" />)।
+
+**2. WAL shipping:** <LessonLink id="m05-l09-btree-index" section="7. জায়গায় লেখার ঝুঁকি: crash আর WAL" />-এ দেখেছ, প্রতিটা লেখা আগে WAL-এ যায়। সেই একই log network-এ follower-কে পাঠাও; follower হুবহু একই data structure বানায়। PostgreSQL-এর streaming replication আর Oracle এটা করে।
+
+দুর্বলতা: WAL খুব নিচু স্তরের, "কোন disk block-এর কোন byte বদলেছে"। তাই storage engine-এর সাথে শক্তভাবে বাঁধা। Leader আর follower-এ database-এর আলাদা version সাধারণত চলে না (PostgreSQL-এ major version মিলতে হয়)। এর বড় প্রভাব: follower আগে নতুন version-এ তুলে তারপর failover করে **downtime ছাড়া upgrade**, এই কৌশল WAL shipping-এ প্রায়ই সম্ভব না।
+
+**3. Logical (row-based):** storage-এর format থেকে আলাদা একটা log, row-এর স্তরে:
+
+- Insert: নতুন row-এর সব column-এর মান।
+- Delete: row চেনার মতো তথ্য, সাধারণত primary key (না থাকলে পুরোনো সব column)।
+- Update: row চেনার তথ্য আর নতুন মান (অন্তত বদলানো column-গুলোর)।
+- কয়েক row-এর transaction মানে কয়েকটা record, শেষে একটা "commit" record।
+
+<Term name="Logical Replication">Storage engine-এর ভেতরের byte-এর বদলে row-স্তরের change (কোন table-এ কোন row যোগ, বদল বা মোছা হলো) পাঠানো replication; তাই leader আর follower-এ আলাদা version, এমনকি আলাদা database-ও চলতে পারে।</Term>
+
+MySQL-এর row-based binlog, PostgreSQL-এর logical replication (publication আর subscription), MongoDB-র oplog এই ধরনের। Storage থেকে আলাদা বলে আলাদা version-এর মাঝে চলে (PostgreSQL major version upgrade-এ logical replication এজন্যই ব্যবহার হয়), আর বাইরের program-ও পড়ে বুঝতে পারে: data warehouse-এ পাঠানো, search index বা cache আপডেট। এর নাম change data capture (<LessonLink id="m13-l13-etl-cdc" />)।
+
+**4. Trigger-based:** database-এর বাইরে, app-এর স্তরে replication। Trigger প্রতিটা change একটা আলাদা table-এ লেখে, একটা বাইরের process সেখান থেকে পড়ে নিজের logic চালিয়ে অন্য জায়গায় পাঠায়। লাগে যখন data-র একটা অংশ মাত্র replicate করতে চাও, এক database থেকে অন্য ধরনের database-এ, বা নিজস্ব conflict-মেলানো logic লাগে। Database-এর built-in পদ্ধতির চেয়ে খরচ বেশি আর bug-প্রবণ, কিন্তু নমনীয়।
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এ async mode, তিনটা order লেখো। Client কয়টার "সফল" শুনল? Node C-এ কখন পৌঁছাল? "সময় এক ধাপ" চেপে দেখো।
+2. আবার তিনটা order লিখে সময় না এগিয়ে "Leader crash" চাপো। কোন order হারাল? এবার একটা নতুন order লেখো: কোন id পেল?
+3. Node A-কে আবার চালু করো। তার log-এর কী হলো?
+4. Reset, তারপর "Sync (B)"। Node B বন্ধ করে একটা order লেখো, কয়েক ধাপ এগোও। Client কি "সফল" শুনল?
+5. একই কাজ "Semi-sync"-এ করো। পার্থক্য কী?
+6. Sync mode-এ লিখে, B-তে পৌঁছানোর পর leader crash করাও। কিছু হারাল?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Read ভাগ করতে কয়টা follower।** ধরো (**অনুমান**) একটা machine প্রতি সেকেন্ডে 3,000 query সামলায়। Sale-এ 7,200 read/s আর 300 write/s। প্রতিটা follower-কেও 300টা লেখা বসাতে হয়।
+
+<Calc
+  title="Sale-এর ভিড়ে follower-এর সংখ্যা"
+  steps={[
+    { label: 'এক machine-এ মোট', expression: '7,200 + 300', result: '7,500 > 3,000' },
+    { label: 'Follower-এ read-এর জায়গা', expression: '3,000 − 300 (replicated writes)', result: '2,700/s' },
+    { label: 'ন্যূনতম follower', expression: '7,200 ÷ 2,700 = 2.67', result: '3' },
+    { label: '70% পর্যন্ত চাপ রাখলে', expression: '7,200 ÷ (2,700 × 0.7) = 3.8', result: '4' },
+  ]}
+/>
+
+খেয়াল করো: follower read বাড়ায়, কিন্তু **লেখা** বাড়ায় না। প্রতিটা লেখা প্রতিটা machine-এ বসাতে হয়। লেখা এক machine-এর বাইরে গেলে লাগবে partitioning।
+
+**হিসাব 2: Sync follower কত দূরে।** Leader-এ commit 1 ms। Sync follower একই data center-এ (round trip 0.5 ms) বনাম অন্য অঞ্চলে (round trip 80 ms, **অনুমান**)।
+
+<Calc
+  title="প্রতিটা লেখার সময়, আর এক connection-এ পরপর লেখা"
+  steps={[
+    { label: 'একই data center', expression: '1 + 0.5', result: '1.5 ms' },
+    { label: 'অন্য অঞ্চল', expression: '1 + 80', result: '81 ms' },
+    { label: 'এক connection-এ প্রতি সেকেন্ডে, কাছে', expression: '1,000 ÷ 1.5', result: '≈ 667' },
+    { label: 'এক connection-এ প্রতি সেকেন্ডে, দূরে', expression: '1,000 ÷ 81', result: '≈ 12' },
+  ]}
+/>
+
+দূরের sync follower প্রতিটা লেখাকে 54 গুণ ধীর করে। তাই দূরের অঞ্চলের follower প্রায় সবসময় async, আর sync রাখা হয় কাছের একটা।
+
+**হিসাব 3: Async-এ কত হারাতে পারে, আর failover-এ কত লেখা ব্যর্থ।** Follower গড়ে 200 ms পিছিয়ে, 500 write/s। Failover: মৃত্যু বুঝতে 10 s, বাছাই 2 s, client-দের নতুন ঠিকানায় যেতে 3 s (**অনুমান**)।
+
+<Calc
+  title="Leader হঠাৎ মরলে"
+  steps={[
+    { label: 'Follower-এ না পৌঁছানো লেখা', expression: '500 × 0.2', result: '≈ 100 order' },
+    { label: 'লেখা বন্ধ থাকার সময়', expression: '10 + 2 + 3', result: '15 s' },
+    { label: 'সেই সময়ে ব্যর্থ লেখা', expression: '500 × 15', result: '7,500' },
+  ]}
+/>
+
+100টা order যাদের customer "সফল" দেখেছে, আর 15 সেকেন্ডে 7,500টা ব্যর্থ চেষ্টা। Timeout 10 থেকে 3 সেকেন্ড করলে ব্যর্থ লেখা কমে, কিন্তু একটা 3 সেকেন্ডের garbage collection pause-ই তখন অকারণ failover ঘটাতে পারে।
+
+**হিসাব 4: নতুন follower কতক্ষণে caught up।** Database 500 GB, snapshot copy 200 MB/s। এর মধ্যে leader প্রতি সেকেন্ডে 20 MB WAL বানায়; follower সেটা 100 MB/s-এ বসাতে পারে (**অনুমান**)।
+
+<Calc
+  title="Snapshot + জমা log"
+  steps={[
+    { label: 'Snapshot copy', expression: '5,00,000 MB ÷ 200', result: '2,500 s ≈ 42 মিনিট' },
+    { label: 'সেই সময়ে জমা log', expression: '20 × 2,500', result: '50,000 MB = 50 GB' },
+    { label: 'জমা log কমার হার', expression: '100 − 20 (still arriving)', result: '80 MB/s' },
+    { label: 'Catch up', expression: '50,000 ÷ 80', result: '625 s ≈ 10 মিনিট' },
+  ]}
+/>
+
+প্রায় 52 মিনিট পর নতুন follower কাজের যোগ্য। আর follower যদি leader-এর লেখার গতির চেয়ে ধীরে বসায় (ধরো 15 MB/s), সে **কখনোই** ধরতে পারবে না। Sale শুরুর ঠিক আগে নতুন follower যোগ করলে এই হিসাব মাথায় রাখো।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Statement বনাম row: random() দুবার চললে"
+  code={stmtrowCode}
+  input={stmtrowInput}
+  output={stmtrowOutput}
+  python={stmtrowPython}
+>
+
+- **Input:** দুটো SQLite database, leader আর follower। লেখা: order 1-কে একটা random voucher code দাও।
+- **Statement-based:** follower একই SQL আবার চালায়, `random()` আবার চলে, ভিন্ন সংখ্যা। দুই copy আলাদা: `false`।
+- **Row-based:** leader-এ তৈরি row-এর মানগুলোই পাঠানো হয়। দুই copy এক: `true`।
+- একই ফাঁদ `NOW()`, auto-increment-এর ক্রম, আর `LIMIT` ছাড়া `ORDER BY`-এ।
+
+কোথায় লাগে: MySQL-এ `binlog_format` দেখার সময়; আর নিজে কখনো "event পাঠিয়ে অন্য service-এ আবার হিসাব" বানালে, ফল পাঠাও, হিসাবের নির্দেশ না।
+
+</CodeSample>
+
+<CodeSample
+  title="2. নতুন follower: এলোমেলো copy বনাম snapshot + LSN"
+  code={newfollowerCode}
+  input={newfollowerInput}
+  output={newfollowerOutput}
+  python={newfollowerPython}
+>
+
+- **Input:** দুটো wallet, প্রতিটা change A থেকে B-তে 10 সরায়; মোট সবসময় 200 থাকার কথা।
+- **এলোমেলো copy:** A copy হলো (100), তারপর একটা transfer, তারপর B copy (110)। Follower-এ মোট 210: টাকা জন্মাল।
+- **Snapshot at LSN 1:** এক মুহূর্তের স্থির ছবি, সাথে অবস্থান। তারপর LSN 1-এর পরের 2টা change replay। ফল leader-এর সাথে হুবহু: 70, 130।
+- মূল কথা: snapshot-এর সাথে log-এর অবস্থান না থাকলে কোথা থেকে replay শুরু করবে জানা যায় না।
+
+কোথায় লাগে: read replica বানানো, backup থেকে restore করে তারপর WAL replay (point-in-time recovery, <LessonLink id="m12-l07-backup-disaster-recovery" />)।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Failover-এর পর id আবার দেওয়া"
+  code={failoveridsCode}
+  input={failoveridsInput}
+  output={failoveridsOutput}
+  python={failoveridsPython}
+>
+
+- **Input:** async replication; leader order 1-5 নিশ্চিত করেছে, follower-এ 1-3। Payment service-এ order 4 আর 5-এর payment রাখা।
+- **Failover:** follower নতুন leader, তার counter 3 থেকে চলে। Order 4 আর 5 হারাল।
+- **নতুন customer c9, c10:** id পেল 4 আর 5। Payment service order 4 খুঁজলে c4-এর payment দেখায়: অন্যের টাকার তথ্য ভুল জনের কাছে।
+- প্রতিকার: database-এর বাইরে যাওয়া id কখনো এমন counter থেকে না, যা failover-এ পিছিয়ে যেতে পারে।
+
+কোথায় লাগে: order, invoice, payment-এর id নকশা; আর failover-এর আগে-পরে বাইরের system মিলিয়ে দেখার checklist।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Replication-এর mode"
+  rows={[
+    {
+      option: 'Async',
+      benefits: 'লেখা সবচেয়ে দ্রুত; follower পিছিয়ে বা নষ্ট হলেও leader থামে না; দূরের অঞ্চলে follower রাখা যায়।',
+      costs: 'Leader মরলে "সফল" বলা শেষ কিছু লেখা হারাতে পারে; follower-এ পুরোনো data পড়া যায়।',
+      chooseWhen: 'বেশিরভাগ web app-এর default; read replica; দূরের অঞ্চল।',
+    },
+    {
+      option: 'Semi-sync (একটা sync, বাকিরা async)',
+      benefits: 'প্রতিটা "সফল" লেখা অন্তত দুটো machine-এ; একটা follower নষ্ট হলেও লেখা চলে।',
+      costs: 'প্রতিটা লেখায় কাছের follower পর্যন্ত round trip; সেটিং আর নজরদারি বেশি।',
+      chooseWhen: 'Order, payment-এর মতো data যেখানে হারানো চলবে না।',
+    },
+    {
+      option: 'সব follower sync',
+      benefits: 'সব copy সবসময় এক।',
+      costs: 'যেকোনো একটা follower নষ্ট বা ধীর হলে সব লেখা থামে।',
+      chooseWhen: 'প্রায় কখনো না; এর বদলে majority-ভিত্তিক পদ্ধতি (consensus)।',
+    },
+    {
+      option: 'Automatic বনাম manual failover',
+      benefits: 'Automatic: রাত 3টায় মানুষ ছাড়াই সেকেন্ডে ফেরে। Manual: ভুল failover আর split brain-এর ঝুঁকি কম।',
+      costs: 'Automatic: অকারণ failover, split brain, হারানো লেখা। Manual: মানুষ না জাগা পর্যন্ত লেখা বন্ধ।',
+      chooseWhen: 'পরীক্ষিত tool (managed service, Patroni, MongoDB) থাকলে automatic; নইলে manual আর ভালো runbook।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **তোমার e-commerce:** একটা leader, একটা কাছের sync বা async standby (failover-এর জন্য), আর এক-দুটো read replica (product list, search, report)।
+- **Managed PostgreSQL/MySQL:** cloud-এর Multi-AZ মানে একটা sync standby আর স্বয়ংক্রিয় failover; read replica আলাদা, সাধারণত async।
+- **MongoDB:** replica set (সাধারণত 3 node) default-এ; driver নিজেই নতুন primary খুঁজে নেয়, `readPreference` দিয়ে secondary থেকে পড়া।
+- **Redis:** replica আর Sentinel; cache-এ কিছু লেখা হারানো সাধারণত চলে, session বা queue-তে ভেবে দেখো।
+- **Report আর analytics:** ভারী query আলাদা replica-তে, যাতে checkout-এর leader-এ চাপ না পড়ে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** 100 user-এ read replica লাগবে না। কিন্তু **backup আর একটা standby** (বা managed service-এর Multi-AZ) প্রথম দিন থেকেই ভালো বীমা, কারণ disk নষ্ট হওয়া traffic-এর ওপর নির্ভর করে না।
+
+## সাধারণ ভুল
+
+1. **Replica-কে backup ভাবা।** ভুল করে `DELETE FROM orders` চালালে সেটাও সাথে সাথে সব replica-তে যায়। Backup আলাদা জিনিস।
+2. **লেখার পরপরই replica থেকে পড়া।** User order দিয়ে "My orders"-এ গিয়ে দেখল নেই। (পরের lesson-এর বিষয়।)
+3. **Async-এ "সফল" মানে চিরস্থায়ী ধরা।** Leader মরলে শেষ কিছু লেখা যেতে পারে; টাকার জায়গায় semi-sync বা majority write concern।
+4. **Auto-increment id বাইরের system-এ ছড়ানো** আর failover-এ id আবার দেওয়ার কথা না ভাবা।
+5. **Replication lag আর leader-এর disk নজরে না রাখা।** বন্ধ follower-এর জন্য জমা log leader-এর disk ভরিয়ে দিতে পারে।
+6. **Failover কখনো পরীক্ষা না করা।** প্রথমবার সত্যিকারের দুর্ঘটনায় জানা গেল app নতুন leader-এর ঠিকানা খুঁজে পায় না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Replication: একই data কয়েকটা machine-এ, তিন কারণে: নষ্ট হলেও চালু, বেশি read, ব্যবহারকারীর কাছে data। লেখা বাড়াতে লাগে partitioning।',
+    'Leader-based: লেখা শুধু leader-এ; follower-রা replication log থেকে একই ক্রমে বসায়; read যেকোনো জায়গায়।',
+    'Sync: হারায় না কিন্তু follower আটকালে লেখা আটকায়। Async: দ্রুত কিন্তু leader মরলে "সফল" লেখাও হারাতে পারে। Semi-sync: একটা sync, বাকিরা async।',
+    'নতুন follower: consistent snapshot + log-এর অবস্থান (LSN), তারপর catch-up। Follower নষ্ট হলে নিজের log থেকে catch-up।',
+    'Failover: timeout, নতুন leader বাছাই, নতুন ঠিকানা। বিপদ: হারানো লেখা, id আবার দেওয়া, split brain, ভুল timeout। Log-এর চার রকম: statement, WAL, logical (row), trigger।',
+  ]}
+/>
+
+## এরপর কী
+
+Async follower থেকে পড়লে মাঝে মাঝে পুরোনো data আসে, সেটা আমরা মেনে নিয়েছি। কিন্তু "মাঝে মাঝে পুরোনো" দেখতে কেমন? User নিজের দেওয়া review দেখতে পায় না, page refresh করলে order একবার দেখা যায় একবার যায় না, আর একটা প্রশ্নের উত্তর তার প্রশ্নের আগে দেখা যায়। এই অদ্ভুত আচরণগুলোর নাম আর সমাধান।
+
+পরের lesson: <LessonLink id="m05-l20-replication-lag" />।

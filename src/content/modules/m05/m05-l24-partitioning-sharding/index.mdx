@@ -1,0 +1,353 @@
+import { ShardLab } from './diagrams';
+import { assignCode, assignInput, assignOutput, assignPython, routerCode, routerInput, routerOutput, routerPython, compoundCode, compoundInput, compoundOutput, compoundPython } from './code';
+
+## আজকের সমস্যা
+
+তোমার e-commerce এখন বড়। Orders table 2 TB, মাসে বাড়ছে 150 GB। Sale-এর সময় সেকেন্ডে 20,000 order লেখা।
+
+গত চার lesson-এ replication শিখেছ: leader, follower, multi-leader, leaderless। কিন্তু প্রতিটা নকশায় একটা জিনিস একই থাকে:
+
+- **প্রতিটা replica পুরো data রাখে।** 2 TB-এর table-এর প্রতিটা copy-ও 2 TB। Disk শেষ হলে সব replica-রই শেষ।
+- **প্রতিটা লেখা প্রতিটা replica-তে বসে।** Follower পড়া ভাগ করে, লেখা না (<LessonLink id="m05-l19-leader-follower-replication" section="1. Data ছড়ানোর দুই পথ, আর replication কেন" />)।
+
+তাহলে data যখন এক machine-এ ধরে না, বা লেখা এক machine সামলাতে পারে না? Data-কে **টুকরো** করতে হবে।
+
+## এক লাইনে উত্তর
+
+Partitioning (sharding) মানে বড় data-কে কয়েকটা টুকরোয় ভাগ করা, যাতে প্রতিটা record ঠিক একটা টুকরোয় থাকে আর টুকরোগুলো আলাদা machine-এ বসে; তাতে data আর লেখার চাপ দুটোই ভাগ হয়। কোন record কোন টুকরোয়, তা ঠিক করে key: key-এর range দিয়ে ভাগ করলে পরিসরের query দ্রুত কিন্তু hot spot-এর ঝুঁকি, key-এর hash দিয়ে ভাগ করলে সমান ভাগ কিন্তু পরিসরের query সব টুকরোয় যায়। আর একটা key-তেই বেশি চাপ হলে (hot key) কোনো ভাগই বাঁচায় না।
+
+## সহজ উদাহরণ
+
+পুরোনো দিনের ছাপা encyclopedia: 20 খণ্ড, প্রথম খণ্ডে "অ" থেকে "উ", শেষ খণ্ডে "শ" থেকে "হ"। কোনো শব্দ খুঁজতে জানো কোন খণ্ড তাক থেকে নামাবে। এটা **key range** দিয়ে ভাগ।
+
+এখন ধরো বিশাল একটা library-তে বই রাখা হয় বইয়ের নম্বরের একটা গাণিতিক হিসাব দিয়ে বের করা তাকে। পাশাপাশি নম্বরের দুটো বই একদম আলাদা তাকে, কিন্তু প্রতিটা তাকে সমান বই। এটা **hash** দিয়ে ভাগ।
+
+উদাহরণ কোথায় মেলে না: encyclopedia-র খণ্ড একবার ছাপা হলে আর বদলায় না। Database-এ নতুন data সারাক্ষণ আসে, কিছু টুকরো দ্রুত বড় হয়, আর টুকরো বাড়ানো-কমানোর সময় data এক machine থেকে আরেকটায় সরাতে হয়।
+
+## ধাপে ধাপে
+
+### 1. Partition কী, আর নামের গোলমাল
+
+<Term name="Partitioning">বড় dataset-কে কয়েকটা টুকরোয় (partition বা shard) ভাগ করা, যাতে প্রতিটা record ঠিক একটা টুকরোয় থাকে আর টুকরোগুলো আলাদা machine-এ রাখা যায়; একে sharding-ও বলে।</Term>
+
+প্রতিটা partition কার্যত নিজেই একটা ছোট database। কিছু database একসাথে কয়েকটা partition ছোঁয়া কাজও সমর্থন করে, তবে তা কঠিন আর দামি।
+
+একই জিনিসের অনেক নাম, তাই docs পড়তে গিয়ে গুলিয়ে যায়:
+
+| System | নাম |
+|---|---|
+| MongoDB, Elasticsearch | shard |
+| HBase | region |
+| Bigtable | tablet |
+| Cassandra | vnode (token range) |
+| Couchbase | vBucket |
+
+"Network partition" (network-এর বিচ্ছিন্নতা) সম্পূর্ণ আলাদা জিনিস, শুধু নাম মেলে (<LessonLink id="m10-l02-unreliable-networks" />)।
+
+মূল উদ্দেশ্য **scalability**। আলাদা partition আলাদা machine-এ বসে, যারা কিছু share করে না (shared-nothing)। তাই data অনেক disk-এ ছড়ায়, আর query-র চাপ অনেক CPU-তে। এক partition-এর query নিজের machine-এ স্বাধীনভাবে চলে, তাই machine যোগ করলে throughput বাড়ে। কয়েক partition-জোড়া বড় query-ও ভাগ করে চালানো যায়, তবে তা অনেক কঠিন।
+
+### 2. Partition আর replication একসাথে
+
+Partitioning সাধারণত replication-এর **সাথে** থাকে: প্রতিটা partition-এর কয়েকটা copy, আলাদা node-এ। প্রতিটা record একটাই partition-এ, কিন্তু সেই partition কয়েকটা node-এ।
+
+Leader-follower হলে প্রতিটা partition-এর leader একটা node-এ, follower-রা অন্যগুলোয়। একটা node কিছু partition-এর leader, আর কিছুর follower। ফলে লেখার চাপ (leader-দের কাজ) সব node-এ ছড়ায়, আর একটা node নষ্ট হলে শুধু তার leader-partition-গুলোর failover লাগে।
+
+গত চার lesson-এর replication-এর সব কথা প্রতিটা partition-এর জন্য খাটে। Partition-এর নকশা replication-এর নকশা থেকে প্রায় স্বাধীন, তাই এই lesson-এ replication আলাদা করে ভাবব না।
+
+### 3. লক্ষ্য: সমান ভাগ, আর hot spot
+
+Partitioning-এর লক্ষ্য data আর query-র চাপ node-গুলোয় সমানভাবে ছড়ানো। সব ঠিক থাকলে 10টা node 10 গুণ data আর 10 গুণ পড়া-লেখা সামলায়।
+
+<Term name="Skew">Partition-গুলোর মধ্যে data বা চাপ অসমভাবে ভাগ হওয়া, যাতে কিছু partition অন্যদের চেয়ে অনেক বেশি কাজ পায়।</Term>
+
+<Term name="Hot Spot">যে partition-এ অন্যদের তুলনায় অস্বাভাবিক বেশি চাপ; বাকি node অলস থাকলেও পুরো system তার গতিতে আটকে যায়।</Term>
+
+চরম ক্ষেত্রে সব চাপ এক partition-এ: 10-এর মধ্যে 9টা node অলস, আর bottleneck সেই এক ব্যস্ত node।
+
+সবচেয়ে সরল উপায় record এলোমেলো node-এ বসানো। Data সমান ছড়াবে, কিন্তু একটা নির্দিষ্ট record খুঁজতে জানবে না সে কোথায়, তাই সব node-কে একসাথে জিজ্ঞেস করতে হবে। ভালো উপায় লাগে: key থেকে সরাসরি partition বের করা।
+
+### 4. Key range দিয়ে ভাগ
+
+প্রতিটা partition-কে key-এর একটা টানা পরিসর দাও, encyclopedia-র খণ্ডের মতো। সীমাগুলো জানলে যেকোনো key কোন partition-এ সাথে সাথে বলা যায়।
+
+<Term name="Key Range Partitioning">প্রতিটা partition-কে key-এর একটা টানা পরিসর দেওয়া (যেমন তারিখ 1 থেকে 8, 9 থেকে 16); partition-এর ভেতরে key সাজানো থাকে, তাই পরিসরের query দ্রুত।</Term>
+
+- **সীমা সমান দূরত্বে হতে হবে এমন না।** Data অসমভাবে ছড়ানো থাকলে (যেমন বাংলায় "স"-দিয়ে-শুরু নাম অনেক বেশি) সীমা data অনুযায়ী বসাতে হয়। কে বসায়, মানুষ না database নিজে, <LessonLink id="m05-l26-rebalancing-routing" />-এ।
+- **Partition-এর ভেতরে key সাজানো** (<LessonLink id="m05-l08-lsm-tree" />-এর SSTable-এর মতো)। তাই পরিসর পড়া (range scan) দ্রুত: "এই মাসের সব order" একটা বা দুটো partition-এ পরপর।
+- ব্যবহার: Bigtable, HBase, MongoDB-র ranged sharding, Google Spanner, CockroachDB।
+
+**দুর্বলতা: hot spot।** ধরো key হলো order-এর তারিখ-সময়, আর প্রতিটা partition কয়েক দিনের মালিক। নতুন order সবসময় আজকের। তাই **সব লেখা** আজকের partition-এ যায়, বাকিরা অলস (হিসাব 2, lab-এ "তারিখের range")। Order id-ও একই সমস্যা: auto-increment id সবসময় সবচেয়ে বড়, তাই শেষ partition-এ।
+
+**প্রতিকার:** key-এর শুরুতে সময় ছাড়া অন্য কিছু রাখো। যেমন key = (seller_id, created_at): প্রথমে seller, তারপর সময়। অনেক seller একসাথে বিক্রি করে, তাই লেখা ছড়ায়। দাম: "সব seller-এর এই এক ঘণ্টার order" চাইলে প্রতিটা seller-এর জন্য আলাদা পরিসর-query।
+
+### 5. Key-এর hash দিয়ে ভাগ
+
+Skew আর hot spot-এর ঝুঁকির জন্য অনেক distributed database key-এর **hash** দিয়ে partition ঠিক করে।
+
+<Term name="Hash Partitioning">Key-এর hash হিসাব করে, প্রতিটা partition-কে hash-মানের একটা পরিসর দেওয়া; পাশাপাশি key-ও ছড়িয়ে যায়, তাই চাপ সমান হয়, কিন্তু key-এর ক্রম হারায়।</Term>
+
+একটা ভালো 32-bit hash function যেকোনো string নিয়ে 0 থেকে 2³² − 1-এর মধ্যে একটা আপাত এলোমেলো সংখ্যা দেয়। দুটো string প্রায় একই হলেও ("1000001" আর "1000002") hash একদম আলাদা (code 1)।
+
+- **Cryptographic শক্তি লাগে না।** MongoDB-র hashed sharding MD5-ভিত্তিক, Cassandra-র default partitioner Murmur3।
+- **ভাষার built-in hash সাবধানে।** Java-র `Object.hashCode()` বা Ruby-র `Object#hash` একই key-তে আলাদা process-এ আলাদা মান দিতে পারে; partition-এ তা চলে না, কারণ প্রতিটা app server-কে একই উত্তর দিতে হবে। JavaScript-এ সাধারণ object-এর কোনো built-in hash নেই, তাই Node.js-এ `crypto` বা নির্দিষ্ট algorithm (FNV, Murmur) নাও।
+- প্রতিটা partition পায় hash-এর একটা পরিসর; যে key-এর hash সেই পরিসরে, সে সেই partition-এ।
+
+এখানে আরেকটা নাম শুনবে: **consistent hashing**। এটা partition-এর সীমা বসানো আর বদলানোর একটা নির্দিষ্ট কৌশল (বিশেষ করে cache-এ জনপ্রিয়); "consistent" শব্দের সাথে replica-র consistency বা ACID-এর সম্পর্ক নেই। Database-এ partition যোগ-বিয়োগের সময় এর ভূমিকা <LessonLink id="m05-l26-rebalancing-routing" /> আর <LessonLink id="m10-l11-consistent-hashing" />-এ।
+
+**দাম: পরিসরের query হারায়।** পাশাপাশি key এখন সব partition-এ ছড়ানো, তাদের ক্রম নেই। MongoDB-তে hashed shard key-এর ওপর পরিসর-query সব shard-এ পাঠাতে হয়।
+
+**মাঝামাঝি পথ: compound key।** Cassandra-য় primary key কয়েকটা column দিয়ে: প্রথম অংশ (**partition key**, <LessonLink id="m05-l06-kv-widecolumn-timeseries" section="3. Wide-column: partition আর তার ভেতরের ক্রম" />) hash করে partition ঠিক হয়, বাকি column দিয়ে partition-এর ভেতরে row সাজানো থাকে। প্রথম column-এর ওপর পরিসর-query চলে না, কিন্তু প্রথম column-এর একটা নির্দিষ্ট মান দিলে বাকি column-এ পরিসর পড়া দ্রুত। যেমন `(seller_id, created_at)`: আলাদা seller আলাদা partition-এ, কিন্তু এক seller-এর সব order এক partition-এ সময়ের ক্রমে (code 3)।
+
+<ShardLab />
+
+<LessonVideo title="Video: Partitioning, range বনাম hash, hot spot আর hot key" />
+
+### 6. Hash-ও বাঁচায় না: hot key
+
+Hash hot spot অনেক কমায়, কিন্তু পুরো সরায় না। সব পড়া-লেখা যদি **একই key-তে** হয়, সব একই partition-এ যায়: একই key-এর hash সবসময় একই।
+
+এটা বিরল মনে হলেও না। Social media-য় লাখো follower-এর একজন celebrity কিছু post করলে সেই একটা post-এর id-তে মন্তব্যের ঝড়। তোমার app-এ: flash sale-এ একজন বড় seller-এর একটা product-এ মিনিটে হাজার order। Order-গুলো seller_id দিয়ে shard করা থাকলে সেই seller-এর shard একা ভেঙে পড়ে, বাকিরা প্রায় খালি (হিসাব 3)।
+
+বেশিরভাগ database এমন skew নিজে থেকে সামলাতে পারে না; দায়িত্ব app-এর। একটা কৌশল: পরিচিত hot key-এর শেষে একটা ছোট random সংখ্যা জোড়া (যেমন 00 থেকে 99), তাতে লেখা 100টা আলাদা key-তে ছড়ায়। দাম: পড়ার সময় 100টা key পড়ে মেলাতে হয়, আর কোন key ভাগ করা হয়েছে তার হিসাব রাখতে হয়। এর পুরো আলোচনা <LessonLink id="m06-l09-hot-keys" />-এ। কিছু system আবার কোনো একজন celebrity-কে আলাদা shard-ই দিয়ে দেয়।
+
+### 7. Shard key বাছাই
+
+Sharding-এর সবচেয়ে গুরুত্বপূর্ণ সিদ্ধান্ত **কোন column দিয়ে ভাগ** (shard key বা partition key)। পরে বদলানো খুব দামি, কারণ প্রায় সব data সরাতে হয়। প্রশ্নগুলো:
+
+1. **চাপ কি সমান ছড়াবে?** Key-এর অনেক আলাদা মান থাকা চাই (cardinality বেশি)। "দেশ" দিয়ে ভাগ করলে বাংলাদেশের shard একাই অর্ধেক।
+2. **বেশিরভাগ query কি key দিয়ে আসে?** তাহলে query একটা shard-এই শেষ। Seller dashboard-এর app-এ seller_id ভালো; customer-এর "আমার order" page বেশি হলে user_id।
+3. **Key কি একদিকে বাড়ে?** Timestamp বা auto-increment id range partitioning-এ hot spot বানায়; hash partitioning-এ সমস্যা না।
+4. **কোন data একসাথে লাগে?** একসাথে পড়া data একই shard key-তে রাখো: user-এর order আর order-এর item দুটোই user_id দিয়ে ভাগ করলে একই shard-এ।
+
+### 8. Shard ছাড়ানো query: join, scatter-gather, transaction
+
+Sharding-এর পর যে কাজ এক shard-এ শেষ হয় না, সেগুলো কঠিন:
+
+**Join।** Order আর user আলাদা key-তে আলাদা shard-এ থাকলে database এক query-তে join করতে পারে না। প্রতিকার: **denormalization** (<LessonLink id="m05-l03-normalization-denormalization" section="4. Denormalization-এর তিন রূপ" />), যেমন order-এর সাথে user-এর নাম আর ঠিকানার copy রাখা; বা সম্পর্কিত table একই key দিয়ে ভাগ করা (co-location), যাতে join এক shard-এর ভেতরেই হয়।
+
+**Scatter-gather।** Shard key ছাড়া query (যেমন "সারা shop-এর সবচেয়ে নতুন 50 order") সব shard-এ যায়, প্রতিটার উত্তর এনে মেলাতে হয় (code 2)।
+
+<Term name="Scatter-Gather">যে query কোনো একটা partition-এ সীমিত না, সেটা সব partition-এ একসাথে পাঠিয়ে উত্তরগুলো এনে মেলানো; সবচেয়ে ধীর partition-এর অপেক্ষা করতে হয়।</Term>
+
+দাম শুধু বাড়তি কাজ না, **tail latency**: query শেষ হয় সবচেয়ে ধীর shard উত্তর দিলে। প্রতিটা shard 1% সময় ধীর হলে, 32টা shard-এর query-তে প্রায় 28% সময় অন্তত একটা ধীর (হিসাব 4; percentile-এর ধারণা <LessonLink id="m01-l05-latency-throughput-percentiles" />)।
+
+**Transaction।** একটা কাজ দুই shard-এ লিখলে (যেমন দুই user-এর wallet দুই shard-এ) এক shard-এর transaction যথেষ্ট না। দরকার distributed transaction (<LessonLink id="m10-l14-two-phase-commit" />) বা saga (<LessonLink id="m10-l15-saga" />)। সবচেয়ে ভালো: data এমনভাবে ভাগ করো যাতে বেশিরভাগ transaction এক shard-এ থাকে।
+
+Secondary index (যেমন order-কে status দিয়ে খোঁজা) partition-এ কীভাবে কাজ করে, তা আলাদা প্রশ্ন: <LessonLink id="m05-l25-partition-secondary-indexes" />।
+
+### 9. Resharding কেন কঠিন
+
+Data বাড়ে, একটা shard ভরে যায়, বা চাপ অসমান হয়। তখন shard বাড়াতে হয় আর data সরাতে হয়: **resharding**।
+
+প্রথমে মাথায় আসা নিয়ম `hash(key) % N` এখানে বিপজ্জনক: N = 4 থেকে 5 করলে প্রায় 80% key অন্য shard-এ চলে যায় (হিসাব 5)। এত data একসাথে সরানো মানে দিনের পর দিন ভারী network আর disk। ভালো কৌশল (নির্দিষ্ট সংখ্যক partition আগে থেকে, dynamic partition, consistent hashing) আর query কীভাবে ঠিক shard খোঁজে, <LessonLink id="m05-l26-rebalancing-routing" />-এ।
+
+### 10. এক server-এর partitioning বনাম কয়েক server-এর sharding
+
+শব্দ দুটো গুলিয়ে যায়, তাই পরিষ্কার করি:
+
+- **PostgreSQL-এর declarative partitioning** (`PARTITION BY RANGE`, `LIST` বা `HASH`) একটা বড় table-কে কয়েকটা ছোট table-এ ভাগ করে, কিন্তু **একই server-এ**। লাভ: পুরোনো মাসের partition পুরো drop করা যায়, query শুধু দরকারি partition পড়ে (partition pruning), index ছোট থাকে। লেখার ক্ষমতা বা disk বাড়ে না।
+- **কয়েক server-এ sharding:** PostgreSQL-এ Citus extension (distribution column দিয়ে), MySQL-এ Vitess, MongoDB-র sharded cluster, Cassandra আর DynamoDB-তে partition key। অথবা app নিজে router বানায় (code 2), যা সবচেয়ে বেশি কাজের আর ভুলের।
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এর default ("তারিখের range", 4 shard): কোন shard-এ সব লেখা? "সব seller-এর গত ঘণ্টার order" কয়টা shard ছোঁয়?
+2. "Order id-এর hash"-এ যাও। চাপ কেমন? এবার দুটো query-ই কয়টা shard ছোঁয়?
+3. "Seller id-এর hash" নাও। সাধারণ দিনে ভাগ কেমন, আর seller 42-এর query কয়টা shard ছোঁয়?
+4. এখন "Flash sale" চালু করো। কোন shard লাল? Shard 8টা করলে সমস্যা মেটে?
+5. "তারিখের range"-এ shard 8টা করো। লাভ হলো?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: কখন shard লাগবে।** ধরো (**অনুমান**) একটা database server-এ 4 TB disk আর সে সেকেন্ডে 8,000 লেখা সামলাতে পারে। Orders table 2 TB, মাসে 150 GB বাড়ে; sale-এ 20,000 লেখা/s।
+
+<Calc
+  title="Disk আর লেখার সীমা"
+  steps={[
+    { label: 'Disk ভরতে বাকি', expression: '(4,000 − 2,000) ÷ 150', result: '≈ 13 মাস' },
+    { label: 'লেখার জন্য ন্যূনতম machine', expression: '20,000 ÷ 8,000', result: '2.5, মানে 3টা shard' },
+    { label: '50% খালি রেখে', expression: '20,000 ÷ (8,000 × 0.5)', result: '5টা shard' },
+  ]}
+/>
+
+Replica যোগ করে এর কোনোটা মেটে না: প্রতিটা replica-ও 2 TB রাখে আর 20,000 লেখা বসায়।
+
+**হিসাব 2: range-এর hot spot।** 4টা shard, মিনিটে 6,000 নতুন order, প্রতিটা shard (**অনুমান**) মিনিটে 2,000 নিতে পারে।
+
+<Calc
+  title="তারিখের range বনাম hash"
+  steps={[
+    { label: 'তারিখের range: আজকের shard', expression: 'সব নতুন order', result: '6,000/মিনিট (সীমার 3 গুণ)' },
+    { label: 'বাকি তিনটা shard', expression: '—', result: '0' },
+    { label: 'Hash: প্রতি shard', expression: '6,000 ÷ 4', result: '1,500/মিনিট (সীমার নিচে)' },
+  ]}
+/>
+
+**হিসাব 3: hash থাকলেও hot key।** Seller id-এর hash, 4 shard। Flash sale-এ 40% order seller 42-এর; বাকি 60% প্রায় সমানভাবে ছড়ানো।
+
+<Calc
+  title="Seller 42-এর shard"
+  steps={[
+    { label: 'Seller 42-এর order', expression: '6,000 × 0.40', result: '2,400' },
+    { label: 'বাকিদের মধ্যে এই shard-এর ভাগ', expression: '(6,000 − 2,400) ÷ 4', result: '900' },
+    { label: 'মোট', expression: '2,400 + 900', result: '3,300/মিনিট' },
+    { label: 'গড়ের কত গুণ', expression: '3,300 ÷ 1,500', result: '2.2×, সীমা 2,000 ছাড়িয়ে' },
+  ]}
+/>
+
+Shard 8টা করলেও seller 42-এর 2,400 এক shard-এ থাকে, তাই সমস্যা মেটে না।
+
+**হিসাব 4: scatter-gather-এর tail latency।** প্রতিটা shard 99% সময় দ্রুত উত্তর দেয় (নিজের p99-এর নিচে)। Query সব shard-এর অপেক্ষা করে।
+
+<Calc
+  title="অন্তত একটা shard ধীর হওয়ার সম্ভাবনা"
+  steps={[
+    { label: '8টা shard', expression: '1 − 0.99⁸', result: '≈ 7.7%' },
+    { label: '32টা shard', expression: '1 − 0.99³²', result: '≈ 27.5%' },
+  ]}
+/>
+
+এক shard-এ যেটা 1% অভিজ্ঞতা, 32 shard-এর query-তে প্রায় প্রতি চারবারে একবার। তাই ঘনঘন চলা query shard key দিয়ে আনো।
+
+**হিসাব 5: hash % N-এ shard বাড়ালে।** 4 থেকে 5। একটা key একই shard-এ থাকে যদি h % 4 = h % 5। 0 থেকে 19 (4 আর 5-এর ল.সা.গু 20) পর্যন্ত গুনে দেখি।
+
+<Calc
+  title="কয়টা key জায়গায় থাকে"
+  steps={[
+    { label: 'h % 4 = h % 5 হয়', expression: 'শুধু h = 0, 1, 2, 3', result: '20-এর মধ্যে 4' },
+    { label: 'জায়গায় থাকে', expression: '4 ÷ 20', result: '20%' },
+    { label: 'সরে যায়', expression: '1 − 0.20', result: '80%' },
+  ]}
+/>
+
+2 TB-এর 80% মানে 1.6 TB সরানো, শুধু একটা shard যোগ করতে। আদর্শ হলো শুধু নতুন shard-এর ন্যায্য ভাগ (1/5 = 20%) সরানো।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Range বনাম hash: নতুন order কোথায় যায়"
+  code={assignCode}
+  input={assignInput}
+  output={assignOutput}
+  python={assignPython}
+>
+
+- **Input:** 4টা shard; id 1 থেকে 10 লাখ আগে থেকে আছে; এক মিনিটের 6,000 নতুন order (id 1,000,001 থেকে)।
+- **Range:** [0, 0, 0, 6000]: সব নতুন id শেষ shard-এ।
+- **Hash:** প্রায় 1,500 করে প্রতিটায়।
+- **পাশাপাশি চারটা id** hash-এ shard 1, 2, 3, 3-এ: ক্রম হারায়, তাই "id 1,000,001 থেকে 1,000,100" পড়তে সব shard লাগে।
+
+কোথায় লাগে: shard key আর নিয়ম বাছার আগে আসল key-এর নমুনা নিয়ে এমন একটা গণনা চালিয়ে দেখো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Shard router: এক shard-এর query আর scatter-gather"
+  code={routerCode}
+  input={routerInput}
+  output={routerOutput}
+  python={routerPython}
+>
+
+- **Input:** 12টা order, চারজন seller (42, 6, 9, 13), seller_id-এর hash দিয়ে 4টা shard।
+- **Seller 42:** তার সব order shard 2-এ, তাই query শুধু সেখানে।
+- **সারা shop-এর নতুন 3টা:** চারটা shard-কেই জিজ্ঞেস, প্রতিটা নিজের নতুন 3টা দিল (মোট 10 row), মিলিয়ে রাখা হলো 512, 511, 510।
+- প্রতিটা shard থেকে শুধু top 3 আনাই যথেষ্ট, পুরো data না।
+
+কোথায় লাগে: app-level sharding-এ (যেমন কয়েকটা PostgreSQL server) এই router তোমার data layer-এ থাকে; Citus বা Vitess এটা database-এর ভেতরে করে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Compound key: hash-এ partition, ভেতরে সময়ের ক্রম"
+  code={compoundCode}
+  input={compoundInput}
+  output={compoundOutput}
+  python={compoundPython}
+>
+
+- **Input:** seller 42-এর ছয়টা order এলোমেলো সময়ে লেখা, আর seller 7-এর একটা।
+- **Partition:** seller_id-এর hash ঠিক করে: seller 42 partition 5-এ, seller 7 partition 4-এ।
+- **ভেতরে:** লেখা এলোমেলো হলেও রাখা হয়েছে সময়ের ক্রমে: 09:55 থেকে 10:40।
+- **10:00 থেকে 10:30:** এক partition-এ চারটা পরপর row।
+
+কোথায় লাগে: Cassandra, ScyllaDB, DynamoDB-তে (partition key আর sort key) এক user বা এক seller-এর timeline, chat-এর message, sensor-এর মাপ।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="কীভাবে ভাগ করবে"
+  rows={[
+    {
+      option: 'Key range',
+      benefits: 'পরিসরের query (এই মাসের order) এক বা দুই partition-এ; partition-এর ভেতরে সাজানো।',
+      costs: 'Timestamp বা বাড়তে থাকা id-তে সব লেখা এক partition-এ (hot spot); সীমা data অনুযায়ী ঠিক রাখতে হয়।',
+      chooseWhen: 'পরিসরের query প্রধান আর key-এর শুরুতে ছড়ানো কিছু রাখা যায় (seller_id, time)।',
+    },
+    {
+      option: 'Key-এর hash',
+      benefits: 'চাপ সমান; বাড়তে থাকা id-তেও hot spot নেই।',
+      costs: 'Key-এর পরিসর-query সব partition-এ; একই key-এর hot key থেকেই যায়।',
+      chooseWhen: 'বেশিরভাগ কাজ এক key ধরে (user, cart, session)।',
+    },
+    {
+      option: 'Compound key (hash + ভেতরে ক্রম)',
+      benefits: 'ছড়ানো লেখা, আবার এক key-এর ভেতরে পরিসর পড়া দ্রুত।',
+      costs: 'প্রথম অংশ ছাড়া query চলে না; এক key খুব বড় হলে partition ফুলে যায়।',
+      chooseWhen: 'এক entity-র timeline: seller-এর order, user-এর message।',
+    },
+    {
+      option: 'Shard না করে বড় server আর replica',
+      benefits: 'Join, transaction, constraint সব আগের মতো; সরল।',
+      costs: 'Disk আর লেখার সীমা এক machine-এর; বড় server দামি।',
+      chooseWhen: 'যতক্ষণ এক machine ধরে, সাধারণত কয়েক TB আর কয়েক হাজার লেখা/s পর্যন্ত।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **MongoDB sharded cluster:** ranged বা hashed shard key; query router (`mongos`) ঠিক shard-এ পাঠায়।
+- **Cassandra, ScyllaDB, DynamoDB:** partition key আর sort/clustering key, প্রায় সবসময় hash।
+- **PostgreSQL:** এক server-এ declarative partitioning (পুরোনো data সামলাতে), কয়েক server-এ Citus।
+- **MySQL:** Vitess; বড় social আর e-commerce কোম্পানিতে app-level sharding-ও প্রচলিত।
+- **Elasticsearch:** প্রতিটা index কয়েকটা shard-এ; shard সংখ্যা আগে ঠিক করতে হয় (<LessonLink id="m13-l05-elasticsearch" />)।
+- **Kafka:** topic-এর partition, key দিয়ে বাছা; একই key-এর message একই partition-এ, ক্রমসহ।
+
+**তোমার ছোট app-এ কি লাগবে?** প্রায় নিশ্চিত না। Sharding শেষ উপায়: আগে index, query ঠিক করা, cache, read replica, বড় server, পুরোনো data archive। কয়েক TB আর সেকেন্ডে কয়েক হাজার লেখার নিচে একটা ভালো PostgreSQL বা MongoDB replica set অনেক দূর যায়। তবে শুরু থেকেই একটা অভ্যাস কাজের: data এমনভাবে রাখো যাতে বেশিরভাগ query একটা স্বাভাবিক key (user_id, seller_id) দিয়ে আসে। পরে shard করতে হলে সেটাই shard key।
+
+## সাধারণ ভুল
+
+1. **খুব আগে sharding।** Join, transaction, migration সব কঠিন হয়, অথচ এক machine-ই যথেষ্ট ছিল।
+2. **Timestamp বা auto-increment id-কে range shard key করা।** সব লেখা এক shard-এ।
+3. **কম মানের key (দেশ, status) দিয়ে ভাগ।** কয়েকটা shard বিশাল, বাকিরা ছোট।
+4. **ঘনঘন query-র key ভুলে shard key বাছা।** প্রতিটা page load scatter-gather, tail latency বাড়ে।
+5. **`hash % N` দিয়ে শুরু।** Shard যোগ করলে প্রায় সব data সরে।
+6. **Hash থাকলে hot key হবে না ভাবা।** একই key সবসময় একই shard-এ।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Replication পড়া ভাগ করে, partitioning ভাগ করে data আর লেখা। প্রতিটা record একটা partition-এ, আর প্রতিটা partition সাধারণত replicate করা।',
+    'Key range: পরিসরের query দ্রুত, কিন্তু timestamp বা বাড়তে থাকা id-তে hot spot। Hash: সমান ভাগ, কিন্তু পরিসরের query সব partition-এ। Compound key দুটোর মাঝামাঝি।',
+    'Hash-ও hot key ঠেকায় না: একই key সবসময় একই partition-এ। প্রতিকার app-এর দায়িত্ব।',
+    'Shard key বাছাই সবচেয়ে বড় সিদ্ধান্ত: অনেক আলাদা মান, ঘনঘন query-র key, একসাথে লাগা data একসাথে।',
+    'Shard ছাড়ানো query কঠিন: join (denormalize বা co-locate), scatter-gather (tail latency), transaction (2PC বা saga)। hash % N-এ resharding-এ প্রায় সব data সরে।',
+  ]}
+/>
+
+## এরপর কী
+
+Data ভাগ হলো primary key দিয়ে। কিন্তু customer যদি "সব pending order" বা "লাল রঙের সব জুতা" খোঁজে? এগুলো primary key না, secondary index। আর partition করা database-এ secondary index দুই রকমে রাখা যায়, প্রতিটার নিজের দাম।
+
+পরের lesson: <LessonLink id="m05-l25-partition-secondary-indexes" />।

@@ -1,0 +1,435 @@
+import { PoolLab } from './diagrams';
+import { reuseCode, reuseInput, reuseOutput, reusePython, queueCode, queueInput, queueOutput, queuePython, leakCode, leakInput, leakOutput, leakPython } from './code';
+
+## আজকের সমস্যা
+
+গত lesson-এর হিসাব 3-এ একটা লম্বা report-এর পেছনে checkout-গুলো দাঁড়িয়ে ছিল, আর 0.1 সেকেন্ডে app-এর 20টা database connection শেষ। তারপর product page-এর সাধারণ read-ও আটকে গেল, যদিও তার কোনো lock লাগে না।
+
+তোমার e-commerce app-এ এমন ঘটনা আরও আছে:
+
+- Eid sale-এর রাতে traffic বাড়ল, autoscaling 4টা Node.js server থেকে 15টায় নিল। হঠাৎ log ভরে গেল `sorry, too many clients already` error-এ। Server বাড়িয়ে উল্টো ফল।
+- একটা endpoint-এ error হলে connection ফেরত যায় না। দুপুর থেকে app ধীরে ধীরে মন্থর, বিকেলে পুরো থেমে গেল, restart দিলে আবার ঠিক।
+- একজন developer বলল "pool size 10 কম, 200 করে দিই"। Database আরও ধীর হয়ে গেল।
+
+তিনটাই একই জিনিসের ভুল হিসাব: **database connection**। আজ connection-এর দাম, pool কীভাবে কাজ করে, আর সঠিক সংখ্যা কীভাবে হিসাব করে বের করবে।
+
+## এক লাইনে উত্তর
+
+Database connection খোলা দামি (network handshake, TLS, login, PostgreSQL-এ একটা নতুন process), আর database একসাথে সীমিত কয়টাই নিতে পারে। তাই app কয়েকটা connection খুলে রাখে আর request-গুলো সেগুলো ধার নিয়ে ফেরত দেয়: এটাই **connection pool**। Pool size হিসাব করো Little's law দিয়ে (request/s × connection ধরে রাখার সময়), মোট connection (server × pool size) database-এর সীমার নিচে রাখো, আর অনেক server বা serverless হলে মাঝে PgBouncer-এর মতো বাইরের pooler বসাও।
+
+## সহজ উদাহরণ
+
+একটা অফিসে 10টা গাড়ি আর অনেক কর্মী। কাউকে বাইরে যেতে হলে সে নতুন গাড়ি কেনে না; পার্কিং থেকে একটা নেয়, কাজ শেষে ফেরত রাখে। গাড়ি সব বাইরে থাকলে পরেরজন অপেক্ষা করে।
+
+- গাড়ি কেনা = নতুন connection খোলা: দামি আর সময়সাপেক্ষ।
+- পার্কিং = pool।
+- কেউ গাড়ি ফেরত না দিলে (leak) একসময় পার্কিং খালি, কেউ আর বেরোতে পারে না।
+- 100টা গাড়ি কিনলেও লাভ নেই যদি অফিসের সামনের রাস্তা একসাথে 20টার বেশি গাড়ি নিতে না পারে: সবাই জ্যামে আটকে থাকবে। Database-এর CPU সেই রাস্তা।
+
+উদাহরণ কোথায় মেলে না: অফিসের গাড়ি একটাই পার্কিং-এ থাকে। তোমার app-এ প্রতিটা server-এর **নিজের** পার্কিং, আর সব পার্কিং-এর গাড়ি মিলে database-এর একই রাস্তায় নামে। কেউ একা হিসাব করলে মোটটা ভুলে যায়।
+
+## ধাপে ধাপে
+
+### 1. একটা connection আসলে কী
+
+<Term name="Database Connection">App আর database-এর মধ্যে একটা খোলা আলাপের লাইন: একটা TCP connection, তার ওপর TLS, login করা একটা user, আর database-এর দিকে সেই client-এর জন্য রাখা memory ও অবস্থা (চলমান transaction, setting)।</Term>
+
+তোমার Node.js app যখন PostgreSQL-এ connect করে, পেছনে ঘটে:
+
+1. **TCP handshake:** একটা network round trip।
+2. **TLS handshake:** encryption চালু করতে আরও এক বা দুই round trip (<LessonLink id="m02-l06-tls-https" />)।
+3. **Login:** username, password যাচাই (SCRAM-এ কয়েকবার আদান-প্রদান)।
+4. **Server-এর দিকে নতুন process:** PostgreSQL প্রতিটা connection-এর জন্য একটা আলাদা operating system process চালায়, নিজের memory-সহ।
+
+তারপর query চলে। এক connection-এ একবারে একটাই query বা transaction; একই connection-এ দুটো কাজ একসাথে চলে না।
+
+MySQL প্রতিটা connection-এর জন্য একটা thread রাখে, MongoDB-ও প্রতি connection-এ server-এর দিকে কিছু resource রাখে। Process-এর চেয়ে thread হালকা, কিন্তু মূল কথা একই: **connection ফ্রি না, আর database একসাথে অসীম connection নিতে পারে না।**
+
+PostgreSQL-এর `max_connections` সাধারণত default-এ 100। MySQL-এরটা default-এ 151। তার কয়েকটা আবার admin-এর জন্য রাখা থাকে।
+
+### 2. প্রতি request-এ নতুন connection: কোথায় ভাঙে
+
+সবচেয়ে সরল code: request এলে connect, query, disconnect।
+
+```ts
+import { Client } from 'pg';
+
+app.get('/products/:id', async (req, res) => {
+  const client = new Client(); // a brand new connection for every request
+  await client.connect();
+  const { rows } = await client.query('SELECT * FROM products WHERE id = $1', [req.params.id]);
+  await client.end();
+  res.json(rows[0]);
+});
+```
+
+ধরো connect করতে 8 ms আর query 2 ms। তাহলে:
+
+- প্রতিটা request-এর 80% সময় connect করতে চলে যায়।
+- Database-এর দিকে প্রতি সেকেন্ডে শত শত process জন্মায় আর মরে, যা CPU খায়।
+- Traffic-এর ঢেউ এলে connection-এর ঢেউ: একসাথে অনেক connect চেষ্টা, `max_connections` পার হলে error।
+
+### 3. Pool: খুলে রাখো, ধার দাও, ফেরত নাও
+
+<Term name="Connection Pool">App-এর ভেতরে খুলে রাখা কয়েকটা database connection-এর সংগ্রহ; প্রতিটা request একটা ধার নেয়, কাজ শেষে ফেরত দেয়, আর সব ব্যস্ত থাকলে পরের request queue-তে অপেক্ষা করে।</Term>
+
+Pool-এর জীবনচক্র:
+
+1. **শুরুতে:** বেশিরভাগ pool lazy, কোনো connection আগে খোলে না। প্রথম request এলে একটা খোলে।
+2. **ধার:** request এলে অলস connection থাকলে সেটা দেয়; না থাকলে আর সর্বোচ্চ সংখ্যায় না পৌঁছালে নতুন খোলে।
+3. **সব ব্যস্ত আর সর্বোচ্চে:** request একটা queue-তে অপেক্ষা করে, কেউ ফেরত দিলে queue-র প্রথমজন পায় (FIFO)।
+4. **ফেরত:** connection বন্ধ হয় না, অলস হয়ে pool-এ ফেরে।
+5. **অলস বেশিক্ষণ:** idle timeout পার হলে pool সেটা বন্ধ করে, যাতে রাতে অকারণে connection খোলা না থাকে।
+
+node-postgres-এ:
+
+```ts
+import { Pool } from 'pg';
+
+export const pool = new Pool({
+  max: 10, // the default: at most 10 connections from this process
+  idleTimeoutMillis: 10_000, // the default: close a connection idle for 10 s
+  connectionTimeoutMillis: 2_000, // default is 0 = wait forever; set a limit
+});
+
+// A single query: the pool borrows and returns a connection for you
+const { rows } = await pool.query('SELECT * FROM products WHERE id = $1', [7]);
+```
+
+Transaction-এর জন্য নিজে ধার নিতে হয় (`pool.connect()`, শেষে `release()`), কারণ সব statement একই connection-এ যেতে হবে (<LessonLink id="m05-l12-transactions-acid" section="3. Node.js-এ: একটা connection, একটা transaction" />)।
+
+FastAPI-তে একই ধারণা, যেমন SQLAlchemy-র engine নিজেই একটা pool রাখে:
+
+```python
+from sqlalchemy.ext.asyncio import create_async_engine
+
+engine = create_async_engine(
+    "postgresql+asyncpg://shop@db/shop",
+    pool_size=10,      # connections kept open (default 5)
+    max_overflow=0,    # extra connections beyond pool_size (default 10)
+    pool_timeout=2,    # seconds to wait for a free connection
+    pool_pre_ping=True,
+)
+```
+
+### 4. Default-গুলো জানো
+
+প্রতিটা library-র default আলাদা, আর সেগুলো তোমার server সংখ্যা জানে না:
+
+| Library | Pool-এর default সর্বোচ্চ | অপেক্ষার default সীমা |
+|---|---|---|
+| node-postgres `Pool` | `max` 10 | `connectionTimeoutMillis` 0, মানে চিরকাল |
+| MongoDB Node.js driver | `maxPoolSize` 100 (`minPoolSize` 0) | `waitQueueTimeoutMS` 0, মানে সীমা নেই |
+| Prisma 6 | physical CPU × 2 + 1 | (pool timeout আলাদা setting) |
+| Prisma 7, pg adapter | `max` 10 | adapter-এর setting |
+| SQLAlchemy `QueuePool` | `pool_size` 5 + `max_overflow` 10 | `pool_timeout` |
+
+দুটো জিনিস চোখে রাখো:
+
+- **MongoDB-র 100:** প্রতিটা `MongoClient` আলাদা pool। 20টা pod মানে সম্ভাব্য 2,000 connection।
+- **অপেক্ষার সীমা 0:** pool ফুরোলে request চিরকাল দাঁড়িয়ে থাকে। User-এর browser timeout হয়ে যায়, কিন্তু server-এর ভেতরে request তখনো লাইনে। সীমা দাও, আর সীমা পার হলে দ্রুত error (503) ফেরত দাও।
+
+### 5. Pool size কত: Little's law
+
+<Term name="Little's Law">একটা system-এ গড়ে যতগুলো কাজ চলমান থাকে = প্রতি সেকেন্ডে যতগুলো আসে × প্রতিটা গড়ে কতক্ষণ থাকে।</Term>
+
+```text
+connections busy on average = requests per second × seconds each request holds a connection
+```
+
+একটা server-এ 400 request/s, প্রতিটা connection ধরে রাখে 20 ms (0.02 s): গড়ে 400 × 0.02 = **8টা** connection ব্যস্ত। Pool 10 হলে 80% ব্যস্ত।
+
+গড় 8, তাহলে 8 দিলেই চলবে? না। Request সমানভাবে আসে না, কখনো একসাথে 12টা আসে। 80% ব্যস্ত pool-এ অনেক request-কে একটু অপেক্ষা করতে হয় (হিসাব 2-এ সংখ্যা), আর 100%-এর কাছে গেলে অপেক্ষা হঠাৎ লাফিয়ে বাড়ে। গড়ের ওপর কিছুটা জায়গা রাখো।
+
+আর গড় যদি pool size-এর **বেশি** হয় (ধরো 12টা দরকার, আছে 10টা), তাহলে request যত আসে তার চেয়ে কম শেষ হয়: queue প্রতি সেকেন্ডে বাড়তেই থাকে, latency সীমাহীন। এখানে pool বাড়াও, নয়তো hold time কমাও।
+
+### 6. বড় pool কেন দ্রুত না
+
+"Pool 200 করে দিই" কেন ভুল? কারণ connection শুধু একটা লাইন; আসল কাজ করে database-এর CPU আর disk।
+
+- 16 core-এর database একসাথে মোটামুটি 16টা query সত্যিকারে চালাতে পারে। 200টা একসাথে এলে বাকিরা CPU-র পালার অপেক্ষায়, আর বারবার পালা বদলের (context switch) খরচ।
+- বেশি connection মানে বেশি process, বেশি memory, lock আর cache-এর জন্য বেশি কাড়াকাড়ি।
+- ফল: প্রতিটা query ধীর হয়, মোট throughput বাড়ে না, অনেক সময় কমে।
+
+একটা প্রচলিত শুরুর **অনুমান** (PostgreSQL community আর HikariCP-এর লেখায় পাওয়া): database-এ মোট সক্রিয় connection ≈ (core × 2) + disk-এর সংখ্যা। এটা একটা সূচনা-বিন্দু, নিয়ম না; load test দিয়ে মেপে ঠিক করো। মূল কথা: **database-এর দিকের মোট connection ছোট রাখো, queue-টা app-এর দিকে থাকুক।**
+
+### 7. সব server মিলে: মোট connection
+
+প্রতিটা Node.js process-এর নিজের pool। তাই:
+
+```text
+total connections = number of app processes × pool size per process
+```
+
+এখানেই আজকের সমস্যার প্রথম ঘটনা:
+
+- 4টা server × pool 10 = 40। ঠিক আছে।
+- Autoscaling 15টায় নিল (<LessonLink id="m09-l09-auto-scaling" />): 15 × 10 = 150 > 100। ভিড়ের মুহূর্তে নতুন server-গুলো connect করতে গিয়ে `too many clients`।
+- Rolling deploy-এর সময় পুরোনো আর নতুন server কিছুক্ষণ একসাথে চলে: সংখ্যা প্রায় দ্বিগুণ।
+- Node.js cluster বা PM2-তে প্রতি server-এ 4টা process মানে আরও 4 গুণ।
+- Migration script, cron job, admin tool, monitoring: সবাই connection চায়।
+
+তাই pool size ঠিক করো উল্টো দিক থেকে: database কতগুলো ভালোভাবে নিতে পারে, তা থেকে admin-এর জন্য কিছু রেখে, বাকিটা সর্বোচ্চ process সংখ্যা দিয়ে ভাগ করো।
+
+<PoolLab />
+
+### 8. Connection ধরে রাখার সময় কমাও
+
+Little's law বলে ব্যস্ত connection = হার × সময়। হার তোমার হাতে নেই, সময় আছে। Hold time অর্ধেক করলে একই pool দ্বিগুণ request সামলায়।
+
+Connection কোথায় অকারণে আটকে থাকে:
+
+- **Transaction-এর ভেতরে বাইরের call:** `BEGIN`, তারপর payment gateway-কে HTTP call (800 ms), তারপর `COMMIT`। পুরো 800 ms connection আর lock দুটোই আটকা। বাইরের call transaction-এর আগে বা পরে করো।
+- **Transaction-এর ভেতরে ভারী JavaScript:** PDF বানানো, বড় JSON প্রক্রিয়া। Data পড়ে connection ফেরত দাও, তারপর হিসাব।
+- **Slow query:** index নেই বলে 300 ms। <LessonLink id="m05-l11-query-optimization" />-এর কাজ এখানে সরাসরি pool বাঁচায়।
+- **Lock-এর অপেক্ষা:** গত lesson-এর মতো, অপেক্ষায় থাকা transaction connection ধরে রাখে।
+
+PostgreSQL-এ একটা বিশেষ অবস্থা আছে:
+
+<Term name="Idle in Transaction">PostgreSQL-এ একটা connection যেখানে `BEGIN` হয়েছে কিন্তু `COMMIT` বা `ROLLBACK` হয়নি, আর এখন কোনো query-ও চলছে না; connection, lock আর পুরোনো row version সব আটকে রাখে।</Term>
+
+`pg_stat_activity`-তে `state = 'idle in transaction'` দেখলে খুঁজে বের করো কোন code `COMMIT` ভুলে গেছে বা মাঝখানে অপেক্ষা করছে। Server setting `idle_in_transaction_session_timeout` এমন session নিজে থেকে বন্ধ করে দেয়।
+
+### 9. Leak: ফেরত না দেওয়া connection
+
+<Term name="Connection Leak">Code একটা connection ধার নিয়ে কোনো পথে (প্রায়ই error-এর পথে) ফেরত দেয় না; pool-এর সংখ্যা ধীরে ধীরে কমে, একসময় শূন্য হয়ে সব request আটকে যায়।</Term>
+
+লক্ষণ: app সকালে ঠিক, ধীরে ধীরে মন্থর, তারপর হঠাৎ সব request timeout; restart দিলে আবার ঠিক। CPU কম, database-ও প্রায় অলস, তবু কিছু চলে না।
+
+সমাধান একটাই অভ্যাস: ধার নেওয়ার ঠিক পরেই `try`, আর `finally`-তে `release()`। আরও ভালো: নিজে ধার না নিয়ে `pool.query()` ব্যবহার করো, আর transaction-এর জন্য একটা helper বানাও (গত lesson-এর `serializable()`-এর মতো) যেটা ধার নেওয়া-ফেরত দেওয়া একবারই ঠিকভাবে করে।
+
+### 10. বাইরের pooler: PgBouncer
+
+App-এর ভেতরের pool একটা process-এর connection সামলায়। কিন্তু 30টা process × 10 = 300 connection তবু database-এ যায়। সমাধান: app আর database-এর মাঝে একটা আলাদা pooler, যে হাজার client নেয় কিন্তু database-এ অল্প কয়েকটা connection খোলে।
+
+<Term name="PgBouncer">PostgreSQL-এর জন্য একটা হালকা আলাদা connection pooler; app-গুলো এর সাথে connect করে, আর এটা database-এর অল্প কয়েকটা আসল connection ঘুরিয়ে ফিরিয়ে ব্যবহার করে।</Term>
+
+PgBouncer-এর তিনটা mode, প্রশ্নটা হলো আসল connection একটা client-কে কতক্ষণের জন্য দেওয়া হবে:
+
+- **Session (default):** client যতক্ষণ connected, ততক্ষণ একটা আসল connection তার। সবচেয়ে নিরাপদ, কিন্তু connection বাঁচায় কম।
+- **Transaction:** আসল connection শুধু একটা transaction-এর জন্য; শেষ হলেই অন্য client পায়। সবচেয়ে বেশি সাশ্রয়, আর বেশিরভাগ web app এটাই চায়।
+- **Statement:** প্রতিটা statement-এর পরেই ফেরত; বহু-statement transaction নিষেধ।
+
+Transaction mode-এ যা ভাঙে, কারণ পরের transaction অন্য আসল connection-এ যেতে পারে:
+
+- `SET` দিয়ে session setting (যেমন `SET search_path`, `SET statement_timeout`); বদলে `SET LOCAL` transaction-এর ভেতরে।
+- `LISTEN`/`NOTIFY`-এর `LISTEN`।
+- Session-level advisory lock (`pg_advisory_lock`); transaction-level (`pg_advisory_xact_lock`, গত দুই lesson-এ যেটা দেখেছ) চলে।
+- SQL-এর `PREPARE`। Driver-এর protocol-level prepared statement PgBouncer সমর্থন করে যখন `max_prepared_statements` শূন্যের বেশি (docs অনুযায়ী default 200); তোমার version-এ চালু আছে কিনা দেখে নিও।
+- `WITH HOLD` cursor, session-এর temp table।
+
+PgBouncer-এর default: `default_pool_size` 20 (প্রতি database-user জোড়ায় আসল connection), `max_client_conn` 100। এগুলো নিজের হিসাবে বদলাতে হয়।
+
+Cloud-এ managed বিকল্পও আছে (যেমন AWS-এর RDS Proxy), আর অনেক managed PostgreSQL service নিজেই একটা pooler দেয়।
+
+### 11. Serverless-এ connection
+
+Serverless function-এ (<LessonLink id="m11-l06-serverless" />) প্রতিটা চলমান instance আলাদা process, তাই আলাদা pool। ভিড়ে platform 500টা instance চালালে, প্রতিটায় pool 1 হলেও 500 connection। আর instance হঠাৎ জমে গেলে (freeze) তার connection database-এ খোলাই পড়ে থাকে।
+
+তাই serverless-এ নিয়ম:
+
+- প্রতি instance-এ pool খুব ছোট (1-2), আর handler-এর বাইরে বানাও যাতে একই instance-এর পরের call পুনরায় ব্যবহার করে।
+- মাঝে বাইরের pooler বাধ্যতামূলক ধরে নাও।
+- অথবা HTTP-ভিত্তিক database driver, যা provider দেয়, যেখানে connection-এর ঝামেলা provider সামলায়।
+
+### 12. Timeout আর নজরদারি
+
+তিনটা timeout তিন জায়গায়:
+
+1. **Pool-এর acquire timeout** (`connectionTimeoutMillis`, `waitQueueTimeoutMS`, `pool_timeout`): connection-এর অপেক্ষার সীমা। পার হলে দ্রুত 503, যাতে queue অসীম না হয়।
+2. **Query-র timeout** (PostgreSQL-এ `statement_timeout`): একটা query অনন্তকাল connection আটকে রাখতে পারবে না।
+3. **Idle in transaction timeout:** ভুলে যাওয়া transaction নিজে থেকে বন্ধ।
+
+কী মাপবে: pool-এ মোট, ব্যস্ত, অলস connection আর queue-তে কয়জন (node-postgres-এ `pool.totalCount`, `pool.idleCount`, `pool.waitingCount`); acquire-এর অপেক্ষার সময়; database-এর দিকে `pg_stat_activity`-তে state অনুযায়ী connection সংখ্যা। `waitingCount` নিয়মিত শূন্যের বেশি থাকা মানে pool ছোট, নয়তো hold time বেশি।
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এ default অবস্থায় প্রতি server-এ কয়টা connection ব্যস্ত? Little's law দিয়ে হাতে মিলিয়ে দেখো (মোট request ÷ server × hold time)।
+2. Hold time 20 থেকে 30 ms করো। কী হলো, আর queue কত বাড়ল? এবার pool size বাড়িয়ে বা server বাড়িয়ে ঠিক করো।
+3. Server 4 থেকে 15 করো, pool 10 রেখে। Database-এর সীমা কী বলছে? Pool size কত করলে আবার ঠিক হয়?
+4. Pool size 50 করো। অপেক্ষা কমল, কিন্তু database-এর দিকে কোন সতর্কবার্তা এল?
+5. Leak 1% করো। কত সেকেন্ডে pool খালি? Request কমালে কি সমস্যা মিটে যায়, নাকি শুধু দেরিতে আসে?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: প্রতি request-এ নতুন connection।** ধরো (**অনুমান**) connect 8 ms, query 2 ms, একটা server-এ প্রতি সেকেন্ডে 500 request।
+
+<Calc
+  title="Pool ছাড়া বনাম pool"
+  steps={[
+    { label: 'Pool ছাড়া এক request', expression: '8 + 2', result: '10 ms' },
+    { label: 'Pool-এ এক request (connection আগে থেকে খোলা)', expression: 'শুধু query', result: '2 ms' },
+    { label: 'Pool ছাড়া database-এ নতুন process', expression: '500 request/s × 1', result: '500 process/s' },
+    { label: '100 request পরপর, pool-এ (একবার connect)', expression: '8 + 100 × 2', result: '208 ms বনাম 1,000 ms' },
+  ]}
+/>
+
+প্রতিটা request 5 গুণ ধীর, আর database প্রতি সেকেন্ডে 500টা process বানাচ্ছে আর ভাঙছে। Pool দিয়ে একবার connect, তারপর শুধু কাজ।
+
+**হিসাব 2: Little's law আর অপেক্ষা।** মোট 1,600 request/s, 4টা server, প্রতিটা request 20 ms connection ধরে রাখে।
+
+<Calc
+  title="Pool 10 বনাম pool 12"
+  steps={[
+    { label: 'প্রতি server-এ request', expression: '1,600 ÷ 4', result: '400/s' },
+    { label: 'গড়ে ব্যস্ত connection', expression: '400 × 0.020', result: '8' },
+    { label: 'Pool 10: অপেক্ষা করতে হয় (Erlang C)', expression: 'C(10, 8)', result: '≈ 40.9%, গড় ≈ 4.1 ms' },
+    { label: 'Pool 12: অপেক্ষা করতে হয়', expression: 'C(12, 8)', result: '≈ 14.0%, গড় ≈ 0.7 ms' },
+  ]}
+/>
+
+গড়ে 8টা ব্যস্ত, তবু 10-এর pool-এ প্রায় অর্ধেক request-কে লাইনে দাঁড়াতে হয়। আর মাত্র 2টা connection যোগে অপেক্ষা প্রায় 6 গুণ কমে। (Erlang C এলোমেলো আগমন ধরে নেয়, একটা মডেল; সূত্রটা lab-এর `pool-model.ts`-এ।)
+
+**হিসাব 3: মোট connection আর database-এর সীমা।** Database 16 core, `max_connections` 100।
+
+<Calc
+  title="Autoscaling আর deploy-এ connection"
+  steps={[
+    { label: 'স্বাভাবিক দিন', expression: '4 server × 10', result: '40' },
+    { label: 'Sale-এ autoscaling', expression: '15 × 10', result: '150 > 100' },
+    { label: 'Sale-এর মাঝে rolling deploy (পুরোনো + নতুন)', expression: '(15 + 15) × 10', result: '300' },
+    { label: 'শুরুর অনুমান: সক্রিয় connection', expression: '16 × 2 + 1', result: '≈ 33' },
+  ]}
+/>
+
+শেষ লাইন বলে database 33-এর মতো সক্রিয় connection-এ সবচেয়ে ভালো চলবে, অথচ app চাইছে 150-300। এটাই PgBouncer-এর জায়গা: app-এর 300 client, database-এ 30-এর মতো আসল connection। নয়তো autoscaling-এর সর্বোচ্চ (ধরো 15) দিয়ে ভাগ: প্রতি server-এ pool 2।
+
+**হিসাব 4: Leak কত দ্রুত মারে।** একটা server-এ 200 request/s, pool 10, আর একটা error পথে 1% request connection ফেরত দেয় না।
+
+<Calc
+  title="Pool খালি হতে সময়"
+  steps={[
+    { label: 'প্রতি সেকেন্ডে হারানো connection', expression: '200 × 0.01', result: '2' },
+    { label: 'Pool খালি', expression: '10 ÷ 2', result: '5 সেকেন্ড' },
+  ]}
+/>
+
+1% শুনতে কম, কিন্তু ভিড়ে 5 সেকেন্ডে server অচল। রাতে traffic কম থাকলে একই bug ঘণ্টা পরে দেখা দেয়, তাই "মাঝে মাঝে হয়" মনে হয়।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. প্রতিবার নতুন connection বনাম ধার নেওয়া"
+  code={reuseCode}
+  input={reuseInput}
+  output={reuseOutput}
+  python={reusePython}
+>
+
+- **Input:** 100টা request পরপর; connect 8 ms, query 2 ms, একটা কাল্পনিক ঘড়িতে।
+- **Pool ছাড়া:** 100 বার connect, মোট 1,000 ms।
+- **Pool:** প্রথম request connect করে, তারপর সবাই সেটাই ধার নেয়। মোট 208 ms, connection খোলা হয়েছে 1টা।
+- Pool-এর মূল কৌশল দুই লাইন: `idle.pop() ?? connect()` আর কাজ শেষে `idle.push(c)`।
+
+কোথায় লাগে: প্রতিটা backend-এ, database বা Redis যাই হোক। Redis client-ও সাধারণত একটা connection খুলে রেখে বারবার ব্যবহার করে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Pool ভরা: FIFO queue আর acquire timeout"
+  code={queueCode}
+  input={queueInput}
+  output={queueOutput}
+  python={queuePython}
+>
+
+- **Input:** pool-এ 3টা connection, 6টা request একসাথে, প্রতিটা 100 ms ধরে রাখে।
+- **Timeout ছাড়া:** প্রথম তিনজন সাথে সাথে, পরের তিনজন 100 ms অপেক্ষা করে আগেরজনদের ফেরত দেওয়া connection পায়।
+- **Timeout 50 ms:** পরের তিনজন 50 ms পরে error পায়। খারাপ শোনায়, কিন্তু ভিড়ে এটাই ভালো: অসীম লাইনের বদলে দ্রুত "এখন ব্যস্ত" (503), আর client পরে আবার চেষ্টা করতে পারে।
+
+কোথায় লাগে: production-এ সবসময় `connectionTimeoutMillis` (বা driver-এর সমতুল্য) দিয়ে রাখো; default-এর অসীম অপেক্ষা ভিড়ে memory আর request দুটোই জমায়।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Leak: শুধু সফল পথে release"
+  code={leakCode}
+  input={leakInput}
+  output={leakOutput}
+  python={leakPython}
+>
+
+- **Input:** pool 5, 24টা request, প্রতি চতুর্থটা error।
+- **শুধু সফল পথে release:** request 4, 8, 12, 16, 20-এ error, প্রতিবার একটা connection হারায়। পাঁচটাই শেষ, request 21 থেকে "no connection"।
+- **`finally`-তে release:** error হোক বা না হোক connection ফেরে; শেষে 5টাই খালি।
+
+কোথায় লাগে: যেখানেই নিজে `pool.connect()` করছ। Code review-তে নিয়ম: প্রতিটা `connect()`-এর পরের লাইনে `try`, আর `finally`-তে `release()`।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Connection সামলানোর উপায়"
+  rows={[
+    {
+      option: 'প্রতি request-এ নতুন connection',
+      benefits: 'Code সবচেয়ে ছোট; কোনো অবস্থা জমে না।',
+      costs: 'প্রতিটা request-এ handshake আর login-এর দেরি; database-এ process-এর ঝড়; ভিড়ে সীমা পার।',
+      chooseWhen: 'কখনো কখনো চলা script বা CLI tool; web server-এ না।',
+    },
+    {
+      option: 'App-এর ভেতরের pool (pg Pool, MongoDB driver, SQLAlchemy)',
+      benefits: 'Connection বারবার ব্যবহার; queue আর timeout; বাড়তি কোনো server লাগে না।',
+      costs: 'প্রতি process আলাদা pool, মোট সংখ্যা server-এর সাথে গুণ হয়; leak-এর ঝুঁকি।',
+      chooseWhen: 'সব long-running server-এ, সবসময়।',
+    },
+    {
+      option: 'বাইরের pooler, transaction mode (PgBouncer, managed proxy)',
+      benefits: 'হাজার client, database-এ অল্প আসল connection; autoscaling আর serverless নিরাপদ।',
+      costs: 'বাড়তি একটা component আর network hop; session setting, LISTEN, session advisory lock ভাঙে।',
+      chooseWhen: 'অনেক server বা process, autoscaling, serverless, বা মোট connection database-এর সীমার কাছে।',
+    },
+    {
+      option: 'Database-এর max_connections বাড়ানো',
+      benefits: 'Error তাৎক্ষণিক চলে যায়।',
+      costs: 'প্রতিটা connection-এ memory আর process; সক্রিয় connection বেশি হলে সব query ধীর।',
+      chooseWhen: 'অল্প পরিমাণে, হিসাব করে; মূল সমাধান হিসেবে না।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **তোমার Express বা Fastify server:** পুরো app-এ একটা `Pool` (module-এর ভেতরে একবার বানাও, প্রতি request-এ না), `max` হিসাব করে, `connectionTimeoutMillis` দিয়ে।
+- **MongoDB আর Mongoose:** process-এ একটাই connection (Mongoose-এর `mongoose.connect` একবার), `maxPoolSize` server সংখ্যা দেখে কমাও; Next.js-এর dev mode-এ hot reload প্রতিবার নতুন client বানালে connection জমে, তাই global-এ cache করো।
+- **Prisma:** `PrismaClient` একটাই instance; প্রতি request-এ `new PrismaClient()` বানালে প্রতিবার নতুন pool।
+- **Kubernetes-এ:** replica সংখ্যা × process × pool size হিসাব করে PgBouncer বা managed pooler।
+- **Serverless (Vercel, Lambda):** ছোট pool, handler-এর বাইরে client, আর বাইরের pooler বা HTTP driver।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** App-এর ভেতরের pool তো লাগবেই, প্রায় সব driver সেটা নিজেই দেয়; শুধু একটা instance রাখো, `release` ঠিক রাখো, timeout দাও। PgBouncer লাগবে যখন server বা process অনেক, বা serverless-এ যাচ্ছ।
+
+## সাধারণ ভুল
+
+1. **প্রতি request-এ নতুন `Pool` বা `PrismaClient` বানানো।** Pool-এর পুরো লাভ শেষ, আর connection জমে।
+2. **`release()` শুধু সফল পথে।** Error-এর পথে leak; `finally` ব্যবহার করো।
+3. **Pool size বাড়িয়ে সমস্যা ঢাকা।** Slow query বা transaction-এর ভেতরের HTTP call আসল কারণ হলে বড় pool database-কে আরও চাপে ফেলে।
+4. **মোট সংখ্যা না গোনা।** Server × process × pool size, plus deploy-এর সময় দ্বিগুণ, plus cron আর admin।
+5. **Acquire timeout না দেওয়া।** Default-এ অসীম অপেক্ষা; ভিড়ে request জমে memory শেষ।
+6. **PgBouncer transaction mode-এ `SET` বা session advisory lock।** পরের query অন্য connection-এ যায়, setting বা lock হারায়, আর কোনো error-ও আসে না।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Connection দামি: TCP, TLS, login, PostgreSQL-এ প্রতিটার জন্য আলাদা process। Pool খুলে রাখে, ধার দেয়, ফেরত নেয়; সব ব্যস্ত হলে FIFO queue।',
+    "Pool size: Little's law, ব্যস্ত connection = request/s × hold time। গড়ের ওপর জায়গা রাখো; গড় pool-এর বেশি হলে queue অসীম।",
+    'মোট connection = process × pool size; autoscaling আর deploy-এ গুণ হয়। Database-এর দিকে সক্রিয় connection ছোট রাখো (core-এর কাছাকাছি), বড় pool দ্রুত না।',
+    'Hold time কমাও: transaction-এর ভেতরে HTTP call বা ভারী কাজ না; finally-তে release; idle in transaction খোঁজো; তিন রকম timeout দাও।',
+    'অনেক server বা serverless হলে PgBouncer transaction mode (বা managed proxy); সেখানে SET, LISTEN, session advisory lock চলে না।',
+  ]}
+/>
+
+## এরপর কী
+
+এখন তোমার একটা database সঠিকভাবে transaction চালায় আর connection-ও হিসাব করে দেয়। কিন্তু সবকিছু এখনো **একটা machine-এর** ওপর। সেই machine-এর disk নষ্ট হলে কী হবে? আর পড়ার request এত বেশি যে এক machine-এর CPU আর পারছে না? Data-র কয়েকটা কপি কয়েকটা machine-এ রাখার পথ: replication।
+
+পরের lesson: <LessonLink id="m05-l19-leader-follower-replication" />।

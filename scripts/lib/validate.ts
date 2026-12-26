@@ -3,6 +3,9 @@ import { LESSON_TEMPLATE_HEADINGS, type InterviewQuestion, type LessonMeta, type
 import { headingId } from '../../src/lib/heading-id.ts';
 import { mdxSectionHeadings } from '../../src/lib/mdx-text.ts';
 
+/** Lesson ids look like m05-l22-leaderless-quorum. */
+const LESSON_ID = /^m\d{2}-l\d{2}-/;
+
 export interface LessonFiles {
   dirName: string;
   meta: LessonMeta | undefined;
@@ -79,6 +82,8 @@ export function validateLesson(files: LessonFiles, curriculumIds: Set<string>, e
     if (meta.hasVideo && !mdx.includes('<LessonVideo')) errors.push('index.mdx must render <LessonVideo /> because the lesson has a video');
     for (const link of mdx.matchAll(/<LessonLink\s+id="([^"]+)"/g)) {
       if (!curriculumIds.has(link[1] ?? '')) errors.push(`<LessonLink id="${link[1]}"> is not in the curriculum`);
+      // Problems and projects are in the curriculum too, but LessonLink can only open a lesson.
+      else if (!LESSON_ID.test(link[1] ?? '')) errors.push(`<LessonLink id="${link[1]}"> is not a lesson (problems and projects cannot be linked this way)`);
     }
     for (const link of mdx.matchAll(/\]\(\/lessons\/([^)#]+)/g)) {
       errors.push(`markdown link to /lessons/${link[1]}: use <LessonLink id="${link[1]}" /> so unwritten lessons never become broken links`);

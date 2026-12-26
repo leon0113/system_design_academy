@@ -1,0 +1,65 @@
+{
+  "lessonId": "m05-l22-leaderless-quorum",
+  "scenes": [
+    {
+      "id": "intro",
+      "file": "intro.mp3",
+      "textHash": "a88d227823f3f911",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 9.56,
+      "generatedAt": "2026-12-25T18:08:15.335Z"
+    },
+    {
+      "id": "down",
+      "file": "down.mp3",
+      "textHash": "fb05ec17f4750509",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 13.87,
+      "generatedAt": "2026-12-25T18:08:28.154Z"
+    },
+    {
+      "id": "read",
+      "file": "read.mp3",
+      "textHash": "18084e9b53fc5899",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 16.43,
+      "generatedAt": "2026-12-25T18:08:41.189Z"
+    },
+    {
+      "id": "overlap",
+      "file": "overlap.mp3",
+      "textHash": "d86bf9e10d804668",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 16.25,
+      "generatedAt": "2026-12-25T18:08:55.951Z"
+    },
+    {
+      "id": "sloppy",
+      "file": "sloppy.mp3",
+      "textHash": "1912284d098729a2",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 13.69,
+      "generatedAt": "2026-12-25T18:09:07.298Z"
+    },
+    {
+      "id": "recap",
+      "file": "recap.mp3",
+      "textHash": "3e8491094b8e65ec",
+      "provider": "fish",
+      "voiceId": "933563129e564b19a115bedd57b7406a",
+      "model": "s3-pro-free",
+      "durationSeconds": 12.77,
+      "generatedAt": "2026-12-25T18:09:19.355Z"
+    }
+  ]
+}

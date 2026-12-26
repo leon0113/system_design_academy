@@ -1,0 +1,438 @@
+import { M05ArchitectureDiagram, RebalanceLab, RoutingLab, SplitLab } from './diagrams';
+import { modfixedCode, modfixedInput, modfixedOutput, modfixedPython, ringCode, ringInput, ringOutput, ringPython, movedCode, movedInput, movedOutput, movedPython } from './code';
+
+## আজকের সমস্যা
+
+Orders এখন 4টা node-এ ভাগ করা। Eid sale-এর আগে হিসাব বলছে লেখা দেড় গুণ হবে, আর disk-ও প্রায় ভরা। তাই 5ম node লাগবে।
+
+কিছু data নতুন node-এ সরাতে হবে। কিন্তু কোনগুলো? <LessonLink id="m05-l24-partitioning-sharding" section="9. Resharding কেন কঠিন" />-এ দেখেছ `hash % N`-এ 4 থেকে 5 করলে প্রায় 80% data সরে। 2 TB-এর 80% মানে 1.6 TB network দিয়ে টানা, sale-এর ঠিক আগে।
+
+আর এটা একবারের ঘটনা না। Node নষ্ট হয়, নতুন machine আসে, data বাড়ে। প্রতিবার data সরাতে হবে, database চালু রেখে। আর data সরার পর app কীভাবে জানবে, `cart:42` এখন কোন node-এ?
+
+## এক লাইনে উত্তর
+
+Key থেকে node সরাসরি হিসাব কোরো না। Key থেকে partition হিসাব করো, যা কখনো বদলায় না, আর partition থেকে node-এর একটা ছোট তালিকা রাখো, যা বদলায়। Node যোগ হলে শুধু কিছু পুরো partition নতুন node-এ যায়, ন্যূনতম data সরে। আর সেই তালিকা একটা জায়গায় (coordination service) বা gossip দিয়ে সবাই জানে, যাতে প্রতিটা request ঠিক node-এ পৌঁছায়।
+
+## সহজ উদাহরণ
+
+একটা গুদামে 1,000টা নম্বর দেওয়া বাক্স, 10টা তাকে, প্রতি তাকে 100টা বাক্স। প্রতিটা জিনিস কোন বাক্সে যাবে তা ঠিক হয় তার barcode দিয়ে, আর সেটা কখনো বদলায় না। দেয়ালে একটা তালিকা: কোন বাক্স কোন তাকে।
+
+নতুন তাক এলে প্রতিটা পুরোনো তাক থেকে কয়েকটা বাক্স তুলে নতুন তাকে রাখো, আর দেয়ালের তালিকা বদলাও। কোনো বাক্স খুলে জিনিস আবার সাজাতে হয় না।
+
+উল্টো দিকে, "barcode-এর শেষ অঙ্ক দেখে তাক" নিয়ম থাকলে, তাক 10 থেকে 11 হতেই প্রায় প্রতিটা জিনিসের তাক বদলায়। পুরো গুদাম আবার সাজাও।
+
+উদাহরণ কোথায় মেলে না: গুদামের বাক্সের আকার স্থির, কিন্তু database-এর partition data বাড়ার সাথে বড় হয়। বাক্স খুব বড় হয়ে গেলে তাকে সরানোই কঠিন। আর গুদামে তালিকা একটা দেয়ালে; distributed system-এ সবাইকে একই তালিকা জানানোই একটা কঠিন সমস্যা।
+
+## ধাপে ধাপে
+
+### 1. Rebalancing আর তার তিন শর্ত
+
+সময়ের সাথে database-এ তিনটা জিনিস বদলায়: query বাড়ে, তাই CPU লাগে; data বাড়ে, তাই disk আর RAM লাগে; আর machine নষ্ট হয়, তাই অন্যদের তার কাজ নিতে হয়। তিনটাতেই data আর request এক node থেকে আরেকটায় সরাতে হয়।
+
+<Term name="Rebalancing">Node যোগ, বাদ বা নষ্ট হলে partition আর তার request এক node থেকে আরেক node-এ সরিয়ে আবার ন্যায্য ভাগ করা।</Term>
+
+যে নিয়মেই ভাগ করো, rebalancing-কে তিনটা শর্ত মানতে হয়:
+
+1. **শেষে ভাগ ন্যায্য:** data, পড়া আর লেখার চাপ node-গুলোয় সমান।
+2. **চলার সময় database চালু:** পড়া-লেখা থামবে না।
+3. **দরকারের চেয়ে বেশি data সরবে না:** যাতে কাজ দ্রুত শেষ হয়, আর network ও disk অন্য request-এর জন্য খালি থাকে।
+
+### 2. যা করবে না: hash % N
+
+প্রশ্ন উঠতে পারে, hash-এর range ভাগ না করে সোজা `hash(key) % N` কেন না? 10টা node থাকলে `% 10` দেয় 0 থেকে 9, প্রতিটা একটা node।
+
+সমস্যা শর্ত 3-এ। ধরো একটা key-এর hash = 987654। 10টা node-এ সে node 4-এ (987654 % 10 = 4)। 11টা হলে node 8-এ (987654 % 11 = 8)। 12টা হলে node 6-এ (987654 % 12 = 6)। প্রতিবার node যোগ করলেই প্রায় সব key ঘোরে। 10 থেকে 11-এ 90.9% data সরে, অথচ নতুন node-এর ন্যায্য ভাগ মাত্র 9.1% (হিসাব 1, code 1)।
+
+দরকার এমন নিয়ম যেখানে শুধু ততটুকুই সরে, যতটুকু নতুন node-এর পাওনা।
+
+### 3. পথ 1: নির্দিষ্ট সংখ্যক partition, node-এর চেয়ে অনেক বেশি
+
+শুরুতেই node-এর চেয়ে অনেক বেশি partition বানাও। যেমন 10টা node, 1,000টা partition, প্রতি node-এ প্রায় 100টা।
+
+- **Key → partition কখনো বদলায় না।** Partition-এর সংখ্যা স্থির, তাই key-এর hash থেকে partition-এর হিসাবও স্থির।
+- **বদলায় শুধু partition → node।** নতুন node এলে সে প্রতিটা পুরোনো node থেকে কয়েকটা **পুরো** partition "চুরি" করে, যতক্ষণ না ভাগ আবার সমান হয়। Node বাদ গেলে উল্টোটা।
+- **সরে প্রায় ন্যূনতম:** নতুন node শুধু তার ন্যায্য ভাগ পায়, পুরোনোদের মধ্যে কোনো অদলবদল হয় না (code 1, lab)।
+- **সরানো সাথে সাথে হয় না।** বড় partition copy করতে সময় লাগে। ততক্ষণ পুরোনো node-ই সেই partition-এর পড়া-লেখা সামলায়; copy শেষ হলে মালিকানা বদলায়।
+- **অসমান machine-ও চলে:** শক্তিশালী node-কে বেশি partition দাও, সে বেশি চাপ নেবে।
+
+ব্যবহার: Elasticsearch-এ index-এর primary shard-এর সংখ্যা index বানানোর সময় ঠিক হয়, আর node যোগ হলে পুরো shard সরে। Redis Cluster-এ ঠিক 16,384টা hash slot, key-এর slot = CRC16(key) mod 16384, আর resharding মানে slot এক node থেকে আরেকটায় সরানো। Couchbase-এ 1,024টা vBucket। Riak-ও একই নিয়ম মানে।
+
+**দ্বিধা: কয়টা partition?** সংখ্যাটা সাধারণত শুরুতে ঠিক হয়, পরে আর বদলায় না। তাই:
+
+- Partition-এর সংখ্যাই সর্বোচ্চ node-এর সংখ্যা। 64টা partition হলে 65তম node কাজ পাবে না। তাই ভবিষ্যতের কথা ভেবে বেশি রাখো।
+- কিন্তু প্রতিটা partition-এর নিজের খরচ আছে (file, metadata, memory), তাই অযথা বেশি রাখা ক্ষতিকর।
+- প্রতিটা partition মোট data-র স্থির ভগ্নাংশ, তাই data বাড়লে partition-ও বড় হয়। 1,000 partition-এ 2 TB হলে প্রতিটা 2 GB; 200 TB হলে প্রতিটা 200 GB। এত বড় partition সরানো বা নষ্ট node থেকে ফেরানো খুব ধীর (হিসাব 2)।
+
+Data কতটা বাড়বে আগে থেকে না জানলে "ঠিক মাপের" সংখ্যা বাছা কঠিন।
+
+<RebalanceLab />
+
+### 4. পথ 2: dynamic partitioning, data অনুযায়ী ভাগ
+
+Key range partitioning-এ (<LessonLink id="m05-l24-partitioning-sharding" section="4. Key range দিয়ে ভাগ" />) স্থির সীমার স্থির partition খুব অসুবিধার: সীমা ভুল হলে সব data এক partition-এ, বাকিগুলো খালি। হাতে হাতে সীমা বদলানো ক্লান্তিকর।
+
+<Term name="Dynamic Partitioning">Partition একটা নির্দিষ্ট আকার ছাড়ালে database নিজেই সেটাকে দুই ভাগ করে, আর খুব ছোট হলে পাশেরটার সাথে জোড়া দেয়; ফলে partition-এর সংখ্যা data-র আকারের সাথে বাড়ে-কমে।</Term>
+
+- HBase-এ একটা partition (region) default-এ 10 GB ছাড়ালে মাঝখান থেকে দুই ভাগ হয়। এটা B-tree-র page ভাঙার মতোই (<LessonLink id="m05-l09-btree-index" />)।
+- ভাঙার পর এক অর্ধেক অন্য node-এ সরানো যায়, ভাগ সমান রাখতে।
+- **লাভ:** partition-এর সংখ্যা data-র সাথে মানিয়ে নেয়। অল্প data-য় অল্প partition, খরচ কম; বিশাল data-য় অনেক partition, কিন্তু প্রতিটার আকার একটা সীমার মধ্যে।
+- **ফাঁদ: খালি database শুরু হয় একটা partition দিয়ে।** কোথায় সীমা টানবে তা data আসার আগে জানা নেই। প্রথম ভাঙন পর্যন্ত সব লেখা এক node-এ, বাকিরা অলস (lab-এ data কম রেখে দেখো)।
+
+<Term name="Pre-splitting">খালি database-এ শুরুতেই কয়েকটা partition বানিয়ে রাখা, যাতে প্রথম দিন থেকেই লেখা কয়েকটা node-এ ছড়ায়; key range-এ এর জন্য key কেমন ছড়াবে আগে থেকে জানতে হয়।</Term>
+
+HBase আর MongoDB দুটোই pre-splitting দেয়। আর dynamic partitioning শুধু key range-এর জন্য না: MongoDB range আর hashed দুই ধরনের shard key-তেই chunk ভাঙে। DynamoDB-ও partition নিজে ভাঙে: একটা partition মোটামুটি 10 GB data, আর সেকেন্ডে সর্বোচ্চ 3,000 read unit বা 1,000 write unit নিতে পারে; এর বেশি লাগলে নতুন partition।
+
+<SplitLab />
+
+### 5. পথ 3: node-প্রতি নির্দিষ্ট সংখ্যক partition (token ring)
+
+আরও একটা পথ: partition-এর সংখ্যা node-এর সংখ্যার সাথে বাঁধা, প্রতি node-এ নির্দিষ্ট কয়েকটা। এটাই Cassandra-র নিয়ম।
+
+<Term name="Virtual Node">একটা physical node hash-এর ring-এ একটা না, কয়েকটা এলোমেলো জায়গায় (token) বসে, প্রতিটা একটা ছোট পরিসরের মালিক; সংক্ষেপে vnode।</Term>
+
+- প্রতিটা node ring-এ T-টা এলোমেলো token বসায়। একটা key যায় তার hash-এর পরের প্রথম token-এর node-এ।
+- নতুন node এলে সে নিজের T-টা token বসায়। প্রতিটা token একটা পুরোনো পরিসরকে দুই ভাগ করে, আর এক ভাগ নতুন node নেয়। তাই নতুন node প্রতিটা পুরোনো node থেকে একটু একটু নেয়।
+- **Data বাড়লে** node একই থাকলে partition বড় হয়; **node বাড়লে** partition আবার ছোট হয়। বেশি data সাধারণত বেশি node আনে, তাই partition-এর আকার মোটামুটি স্থির থাকে।
+- **এলোমেলো token-এ ভাগ অসমান হতে পারে।** একটা token হলে একজন বিশাল পরিসর পেতে পারে (code 2-তে T = 1-এ সবচেয়ে ভারী node ন্যায্য ভাগের 2.42 গুণ)। Token বেশি হলে গড়ে সমান হয়। পুরোনো Cassandra-য় প্রতি node-এ 256টা token ছিল; Cassandra 4.0 থেকে default 16, সাথে একটা token বাছাইয়ের algorithm যা এলোমেলোর বদলে ভাগ সমান রাখতে token বসায়।
+
+এটাই **consistent hashing**-এর মূল ধারণার সবচেয়ে কাছের রূপ, যা load balancer-এ দেখেছ (<LessonLink id="m04-l03-lb-algorithms" />)। গভীরে <LessonLink id="m10-l11-consistent-hashing" />-এ।
+
+### 6. তিন পথ পাশাপাশি
+
+| | Partition-এর সংখ্যা | Partition-এর আকার | উদাহরণ |
+|---|---|---|---|
+| নির্দিষ্ট সংখ্যক | স্থির, শুরুতে ঠিক | Data-র সাথে বাড়ে | Elasticsearch, Redis Cluster, Couchbase |
+| Dynamic | Data-র সাথে বাড়ে | একটা সীমার মধ্যে | HBase, MongoDB, DynamoDB |
+| Node-প্রতি নির্দিষ্ট | Node-এর সাথে বাড়ে | Data ÷ node, মোটামুটি স্থির | Cassandra |
+
+### 7. Automatic নাকি manual?
+
+Rebalancing কে শুরু করবে: system নিজে, নাকি মানুষ? মাঝামাঝিও আছে: Couchbase আর Riak নিজে একটা পরিকল্পনা বানায়, কিন্তু একজন admin "হ্যাঁ" বললে তবেই চালায়।
+
+পুরো automatic আরামের, কিন্তু অপ্রত্যাশিত। Rebalancing ভারী কাজ: request-এর পথ বদলায়, বিপুল data network দিয়ে যায়। অসাবধানে চালালে network আর node ভারী হয়ে সাধারণ request-ও ধীর হয়।
+
+সবচেয়ে বড় বিপদ automatic failure detection-এর সাথে জোড়া লাগলে:
+
+1. একটা node ভারী চাপে সাময়িক ধীর।
+2. বাকিরা ভাবে সে মরে গেছে, আর তার partition সরানো শুরু করে।
+3. সরানোর কাজ সেই ধীর node-এর ওপর (data পাঠাতে হয়), বাকি node আর network-এর ওপর আরও চাপ দেয়।
+4. আরও node ধীর হয়, আরও "মৃত" ঘোষণা: **cascading failure** (<LessonLink id="m01-l03-reliability" />)। Replication-এর failover-এ একই ফাঁদ দেখেছ (<LessonLink id="m05-l19-leader-follower-replication" section="7. Failover-এর বিপদ" />)।
+
+তাই বাস্তবে:
+
+- **মানুষকে মাঝে রাখা:** ধীর, কিন্তু অবাক হওয়ার সম্ভাবনা কম।
+- **একটু অপেক্ষা:** Elasticsearch-এ node চলে গেলে তার shard অন্যত্র বানানোর আগে default-এ 1 মিনিট অপেক্ষা করে (`index.unassigned.node_left.delayed_timeout`), যাতে restart হওয়া node ফিরে এলে অযথা সব copy না হয়।
+- **গতি সীমিত রাখা:** সরানোর হার বেঁধে দাও, যাতে সাধারণ request-এর জন্য জায়গা থাকে (হিসাব 4)। MongoDB-র balancer-কে নির্দিষ্ট সময়ের window-তে সীমিত রাখা যায়, যেমন রাতে।
+
+### 8. Request routing: কোন node-এ যাব?
+
+Data ভাগ হলো, সরলও। এখন app `cart:42` পড়তে চায়। কোন IP আর port-এ যাবে? Partition সরলে উত্তর বদলায়।
+
+এটা আসলে একটা বড় সমস্যার অংশ, **service discovery** (<LessonLink id="m11-l04-service-discovery" />): network-এ থাকা যেকোনো software খুঁজে পাওয়া। তিনটা পথ:
+
+1. **যেকোনো node-এ পাঠাও:** client যেকোনো node-এ যায় (যেমন round-robin load balancer দিয়ে)। সে partition-এর মালিক হলে নিজে উত্তর দেয়, নইলে মালিকের কাছে forward করে উত্তর এনে দেয়।
+2. **আলাদা routing স্তর:** সব request আগে একটা routing স্তরে যায়, যে জানে কোন partition কোথায়। সে নিজে কোনো data রাখে না, শুধু partition-জানা load balancer।
+3. **Client নিজেই জানে:** client partition আর node-এর map রাখে, আর সোজা মালিকের কাছে যায়, মাঝে কেউ নেই।
+
+তিনটাতেই আসল প্রশ্ন একটা: যে route ঠিক করে (node, router বা client), সে partition সরার খবর কীভাবে পায়? সবাইকে একমত থাকতে হবে, নইলে request ভুল node-এ যায়।
+
+<RoutingLab />
+
+### 9. Map কে রাখে: coordination service নাকি gossip
+
+<Term name="Coordination Service">ছোট কিন্তু গুরুত্বপূর্ণ cluster metadata (কোন partition কোন node-এ, কে leader) নির্ভরযোগ্যভাবে রাখা আর বদল হলে সবাইকে জানানোর আলাদা system, যেমন ZooKeeper বা etcd; ভেতরে consensus দিয়ে নিজের কয়েকটা copy একমত রাখে।</Term>
+
+- প্রতিটা node নিজেকে coordination service-এ নথিভুক্ত করে। সেখানেই partition → node-এর আসল map।
+- Router বা client সেই map-এ subscribe করে। Partition সরলে বা node আসা-যাওয়া করলে service তাদের জানায়।
+- ব্যবহার: HBase আর SolrCloud ZooKeeper ব্যবহার করে। Kafka আগে ZooKeeper-এ map রাখত, কিন্তু 4.0 থেকে ZooKeeper পুরো বাদ, নিজের ভেতরের Raft-ভিত্তিক controller (KRaft) দিয়ে। Vitess তার topology রাখে etcd, ZooKeeper বা Consul-এ। MongoDB-র নিজের config server, আর routing স্তর হিসেবে `mongos`।
+- একমত হওয়ার (consensus) protocol ঠিকভাবে বানানো খুব কঠিন, তাই বেশিরভাগ system একটা পরীক্ষিত service-এর ওপর ভর করে। এর ভেতরের গল্প <LessonLink id="m10-l12-consensus-coordination" /> আর <LessonLink id="m10-l13-raft" />-এ।
+
+<Term name="Gossip Protocol">প্রতিটা node নিয়মিত কয়েকটা এলোমেলো node-এর সাথে নিজের জানা cluster-এর খবর বিনিময় করে, ফলে কোনো কেন্দ্রীয় service ছাড়াই খবর অল্প সময়ে সবার কাছে ছড়িয়ে যায়।</Term>
+
+Cassandra আর Riak অন্য পথে যায়: node-রা gossip দিয়ে cluster-এর অবস্থা ছড়ায়, আর request যেকোনো node-এ যেতে পারে, সে forward করে (পথ 1)। বাইরের service-এর ওপর নির্ভরতা নেই, কিন্তু জটিলতা database node-এর ভেতরে। Cassandra-র driver আবার নিজেও ring জানে ("token-aware"), তাই সোজা মালিকের কাছে যায় (পথ 3)।
+
+Redis Cluster-এ node-রা gossip করে, আর client slot-এর map রাখে। Client-এর map পুরোনো হলে node উত্তর দেয় `MOVED <slot> <node>`, client map বদলে আবার পাঠায় (code 3)। Slot সরার মাঝপথে আরেকটা সাময়িক উত্তর `ASK`, যাতে শুধু সেই একটা request নতুন node-এ যায়।
+
+মূল কথা: **পুরোনো খবরে request ভুল জায়গায় গেলেও চুপচাপ ভুল কাজ হয় না।** পুরোনো মালিক জানে সে partition ছেড়ে দিয়েছে, তাই forward করে বা ঠিক ঠিকানা বলে দেয়।
+
+আর router বা node-এর IP? সেগুলো partition-এর মতো ঘনঘন বদলায় না, তাই সাধারণত DNS দিয়েই চলে (<LessonLink id="m02-l02-dns" />)।
+
+### 10. বড় বিশ্লেষণী query: কয়েক node-এ একসাথে
+
+এতক্ষণের query ছোট: এক key পড়া বা লেখা, বড়জোর scatter-gather। বেশিরভাগ NoSQL database এটুকুই দেয়।
+
+কিন্তু "গত বছর category অনুযায়ী মোট বিক্রি, শুধু ঢাকার order"-এর মতো বিশ্লেষণী query-তে join, filter, group আর যোগফল সব আছে, আর পুরো 2 TB পড়তে হয়।
+
+<Term name="MPP">Massively Parallel Processing: একটা বড় বিশ্লেষণী query-কে কয়েকটা ধাপ আর টুকরোয় ভেঙে cluster-এর অনেক node-এ একসাথে চালানো, তারপর আংশিক ফল জোড়া দেওয়া; data warehouse-এ এভাবে query চলে।</Term>
+
+প্রতিটা node নিজের partition পড়ে নিজের আংশিক যোগফল বানায়, তারপর একটা ধাপে সব জোড়া হয়। Query optimizer ঠিক করে কোন ধাপ কোথায় চলবে। 8টা node মানে মোটামুটি 8 গুণ দ্রুত scan (হিসাব 6)। এর বিস্তারিত data warehouse আর column storage-এর lesson-এ (<LessonLink id="m13-l06-oltp-olap-warehouse" />, <LessonLink id="m13-l07-column-storage" />)।
+
+### 11. M05-এর শেষে দোকান
+
+Module-এর শুরুতে ছিল "database (একটাই)"। এখন:
+
+```text
+Customer ──▶ L7 load balancer ──▶ app × 4 (stateless)
+                                     ├──▶ Redis (session)
+                                     └──▶ PgBouncer (transaction mode)
+                                            ├──▶ লেখা ──▶ PostgreSQL leader (ACID)
+                                            │               └──▶ standby (sync, অন্য zone)
+                                            └──▶ পড়া ──▶ read replica × 2 (async, leader থেকে copy)
+                                                         (নিজের লেখার পরপর পড়া leader থেকে)
+```
+
+- **কেন PostgreSQL:** সম্পর্কে ভরা data আর টাকার হিসাব; product-এর ভিন্ন ভিন্ন attribute JSONB-তে (lesson 1-3)।
+- **Index আর query:** দরকারি B-tree index, `EXPLAIN` দেখে ঠিক করা query (lesson 7-11)।
+- **লেখার নিরাপত্তা:** transaction, ঠিক isolation level, stock-এ atomic update বা lock (lesson 12-17)।
+- **Connection:** PgBouncer (lesson 18)।
+- **Copy:** sync standby failover-এর জন্য, async replica পড়ার জন্য, read-your-writes app-এ (lesson 19-20)। অন্য replication ধরন (multi-leader, leaderless) দোকানের দরকার নেই, কিন্তু কখন লাগে তা জানা (21-23)।
+- **Sharding এখনো না:** এক leader-এর disk আর লেখার ক্ষমতা যথেষ্ট। দিন এলে পরিকল্পনা তৈরি: orders user_id দিয়ে, node-এর চেয়ে অনেক বেশি partition আগে থেকে, seller-এর জন্য আলাদা index table outbox দিয়ে (24-26)।
+
+<M05ArchitectureDiagram />
+
+বাকি দুর্বলতা: product page আর category list প্রতিবার database-এ যায়, যদিও তারা খুব কম বদলায়। Replica পড়া সামলাচ্ছে, কিন্তু sale-এর ভিড়ে একই product হাজারবার পড়া অপচয়।
+
+## নিজে চালিয়ে দেখো
+
+1. RebalanceLab-এ "hash % N", 4 node। "Node যোগ করো" চাপো। কত % সরল, আর ন্যূনতম কত?
+2. "নির্দিষ্ট 64টা partition"-এ যাও, একই কাজ করো। এবার? Node 8 পর্যন্ত যোগ করে দেখো প্রতিটায় কয়টা partition।
+3. "Node-প্রতি token", token 1টা। সবচেয়ে ভারী node ন্যায্য ভাগের কত গুণ? 256টা করো।
+4. SplitLab-এ data 5 GB, pre-split 1টা: কয়টা node কাজ পায়? Pre-split 4 করো। তারপর data 400 GB পর্যন্ত টানো।
+5. RoutingLab-এ তিন পথের প্রতিটায় "Partition সরার খবর পৌঁছেছে" বন্ধ করে দেখো request কোন পথে ঘোরে।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: hash % N, 10 থেকে 11 node।** 2 TB data। একটা key জায়গায় থাকে যদি h % 10 = h % 11; 10 আর 11-এর ল.সা.গু 110।
+
+<Calc
+  title="কত data সরে"
+  steps={[
+    { label: '0 থেকে 109-এ যেগুলো জায়গায় থাকে', expression: 'শুধু h = 0 থেকে 9', result: '110-এর মধ্যে 10টা' },
+    { label: 'সরে', expression: '1 − 10/110', result: '90.9%' },
+    { label: 'GB-তে', expression: '2,000 × 0.909', result: '≈ 1,818 GB' },
+    { label: 'ন্যূনতম (নতুন node-এর ভাগ)', expression: '2,000 ÷ 11', result: '≈ 182 GB' },
+  ]}
+/>
+
+প্রায় 10 গুণ বাড়তি data টানা, শুধু ভুল নিয়মের জন্য।
+
+**হিসাব 2: নির্দিষ্ট 1,000 partition।** 10টা node, 2 TB।
+
+<Calc
+  title="11তম node এলে, আর data বাড়লে"
+  steps={[
+    { label: 'প্রতি node-এ', expression: '1,000 ÷ 10', result: '100 partition' },
+    { label: 'নতুন node-এর ন্যায্য ভাগ', expression: '⌊1,000 ÷ 11⌋', result: '90 partition (9% data)' },
+    { label: 'এখন প্রতি partition', expression: '2,000 GB ÷ 1,000', result: '2 GB' },
+    { label: 'Data 200 TB হলে প্রতি partition', expression: '200,000 GB ÷ 1,000', result: '200 GB' },
+    { label: 'সর্বোচ্চ node', expression: 'partition-এর সংখ্যা', result: '1,000' },
+  ]}
+/>
+
+2 GB-এর partition সরানো কয়েক সেকেন্ডের কাজ; 200 GB-এর partition কয়েক ঘণ্টার।
+
+**হিসাব 3: dynamic partition, 10 GB সীমা।** Data 2 TB, শুরুতে একটা partition, প্রতিটা ভাঙন দুই ভাগে।
+
+<Calc
+  title="কয়টা partition"
+  steps={[
+    { label: 'ন্যূনতম', expression: '2,000 ÷ 10', result: '200' },
+    { label: 'দুই ভাগে ভাঙলে সংখ্যা 2-এর ঘাত', expression: '128 × 10 = 1,280 GB < 2,000; 256 × 10 = 2,560 GB ≥ 2,000', result: '256টা' },
+    { label: 'প্রতিটার আকার', expression: '2,000 ÷ 256', result: '≈ 7.8 GB' },
+  ]}
+/>
+
+আর একদম শুরুতে: প্রথম 10 GB পর্যন্ত সব লেখা একটা partition-এ, মানে একটা node-এ।
+
+**হিসাব 4: সরাতে কত সময়।** 11তম node-এ 182 GB যাবে। সাধারণ request যাতে ভোগে না, তাই সরানোর গতি বেঁধে দেওয়া হলো (**অনুমান**) 100 MB/s।
+
+<Calc
+  title="Rebalancing-এর সময়"
+  steps={[
+    { label: '100 MB/s-এ', expression: '182,000 MB ÷ 100', result: '1,820 s ≈ 30 মিনিট' },
+    { label: '50 MB/s-এ (দিনের ভিড়ে)', expression: '182,000 MB ÷ 50', result: '3,640 s ≈ 61 মিনিট' },
+    { label: 'hash % N হলে, 100 MB/s-এ', expression: '1,818,000 MB ÷ 100', result: '18,180 s ≈ 5 ঘণ্টা' },
+  ]}
+/>
+
+এই পুরো সময় database চালু থাকে, আর পুরোনো মালিক partition সামলায়। তাই sale-এর আগের রাতে না, এক সপ্তাহ আগে node যোগ করো।
+
+**হিসাব 5: ভুল "মৃত্যু"-র দাম।** 10টা node, প্রতিটা 85% ব্যস্ত, প্রতিটায় 200 GB। একটা node ভারে ধীর, বাকিরা তাকে মৃত ধরে নিল।
+
+<Calc
+  title="বাকি 9টার ওপর"
+  steps={[
+    { label: 'প্রতিটার নতুন চাপ', expression: '85% × 10 ÷ 9', result: '≈ 94.4%' },
+    { label: 'প্রতিটায় আসবে', expression: '200 GB ÷ 9', result: '≈ 22 GB' },
+    { label: 'ফল', expression: '94.4% চাপ + 22 GB copy-র disk আর network', result: 'আরও node ধীর হওয়ার ঝুঁকি' },
+  ]}
+/>
+
+আর "মৃত" node আসলে বেঁচে ছিল। Automatic rebalancing-এ অপেক্ষার সময় আর গতির সীমা এই কারণেই।
+
+**হিসাব 6: MPP scan।** 2 TB পড়তে হবে; একটা node (**অনুমান**) 500 MB/s পড়তে পারে।
+
+<Calc
+  title="এক node বনাম 8 node"
+  steps={[
+    { label: 'এক node', expression: '2,000,000 MB ÷ 500', result: '4,000 s ≈ 67 মিনিট' },
+    { label: '8 node, প্রতিটা 250 GB', expression: '250,000 MB ÷ 500', result: '500 s ≈ 8.3 মিনিট' },
+  ]}
+/>
+
+আংশিক ফল জোড়ার সময় এর তুলনায় সামান্য, কারণ প্রতিটা node পাঠায় শুধু category-প্রতি একটা যোগফল।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. hash % N বনাম নির্দিষ্ট partition: 5ম node এলে"
+  code={modfixedCode}
+  input={modfixedInput}
+  output={modfixedOutput}
+  python={modfixedPython}
+>
+
+- **Input:** 10,000টা order key, MD5 hash; 4 থেকে 5 node।
+- **hash % N:** 80% key সরে।
+- **256টা partition:** নতুন node সবচেয়ে ভারী node-দের কাছ থেকে 51টা partition নিল; 19.7% key সরল, ন্যায্য ভাগ 20%-এর প্রায় সমান।
+- **শেষে:** [51, 51, 51, 52, 51], প্রায় সমান।
+
+কোথায় লাগে: নিজে sharding বানালে (যেমন কয়েকটা PostgreSQL) শুরুতেই অনেক "logical shard" বানিয়ে কয়েকটা করে এক server-এ রাখো; পরে server যোগ করলে শুধু logical shard সরাও।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Token ring: token কম হলে অসমান ভাগ"
+  code={ringCode}
+  input={ringInput}
+  output={ringOutput}
+  python={ringPython}
+>
+
+- **Input:** একই 10,000 key; প্রতিটা node T-টা token বসায়; 4 থেকে 5 node।
+- **T = 1:** সবচেয়ে ভারী node ন্যায্য ভাগের 2.42 গুণ, আর নতুন node ভাগ্যক্রমে 38% নিল।
+- **T = 256:** 1.02 গুণ, 19.5% সরল, প্রায় আদর্শ।
+- **সবসময়:** key শুধু নতুন node-এ গেছে।
+
+কোথায় লাগে: Cassandra-র `num_tokens` setting ঠিক এই T।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Partition-জানা client আর MOVED redirect"
+  code={movedCode}
+  input={movedInput}
+  output={movedOutput}
+  python={movedPython}
+>
+
+- **Input:** 16টা slot তিনটা node-এ; `cart:42` আছে slot 8-এ, node C-তে।
+- **প্রথম GET:** client নিজের map দেখে সোজা C-তে, এক hop।
+- **Slot 8 সরল C থেকে A-তে:** আগে data copy, তারপর মালিকানা বদল। Client জানে না।
+- **দ্বিতীয় GET:** C বলে "MOVED 8 A"; client map বদলে A-তে যায়।
+- **তৃতীয় GET:** সোজা A-তে।
+
+কোথায় লাগে: Redis Cluster-এর প্রতিটা client library এটাই করে।
+
+</CodeSample>
+
+Node.js-এ ioredis-এর cluster client নিজেই slot হিসাব করে, map রাখে আর MOVED বা ASK পেলে আবার পাঠায়:
+
+```ts
+import { Cluster } from 'ioredis';
+
+// a few seed nodes are enough; the client learns the full slot map from them
+const redis = new Cluster([
+  { host: '10.0.0.11', port: 6379 },
+  { host: '10.0.0.12', port: 6379 },
+]);
+
+await redis.set('cart:42', '3 items');
+// keys with the same {hash tag} land in the same slot, so multi-key commands work
+await redis.mset('{user:42}:cart', '3 items', '{user:42}:wishlist', '5 items');
+```
+
+## Trade-off
+
+<TradeoffTable
+  caption="Partition-কে node-এ বসানোর নিয়ম"
+  rows={[
+    {
+      option: 'hash % N',
+      benefits: 'বোঝা আর লেখা সবচেয়ে সোজা; কোনো metadata নেই।',
+      costs: 'Node বদলালে প্রায় সব data সরে।',
+      chooseWhen: 'Node-এর সংখ্যা কখনো বদলাবে না, বা সব data ফেলে আবার বানানো চলে।',
+    },
+    {
+      option: 'নির্দিষ্ট সংখ্যক partition',
+      benefits: 'পুরো partition সরে, ন্যূনতম data; অসমান machine-এ বেশি-কম partition দেওয়া যায়।',
+      costs: 'সংখ্যা শুরুতে বাছতে হয়; সেটাই সর্বোচ্চ node; data বাড়লে partition বিশাল।',
+      chooseWhen: 'Data কতটা বাড়বে মোটামুটি জানা; hash partitioning; নিজে বানানো sharding।',
+    },
+    {
+      option: 'Dynamic partitioning',
+      benefits: 'Partition-এর আকার সবসময় একটা সীমার মধ্যে; data-র সাথে সংখ্যা মানায়; key range-এও চলে।',
+      costs: 'খালি database-এ এক node-এ সব লেখা, pre-split না করলে; ভাঙন আর সরানোর কাজ চলতেই থাকে।',
+      chooseWhen: 'Data-র আকার অনিশ্চিত, বা key range partitioning।',
+    },
+    {
+      option: 'Node-প্রতি token (ring)',
+      benefits: 'Partition-এর আকার মোটামুটি স্থির; নতুন node সবার কাছ থেকে একটু করে নেয়।',
+      costs: 'Token কম হলে অসমান; ring-এর metadata; শুধু hash partitioning-এ।',
+      chooseWhen: 'Node প্রায়ই যোগ-বিয়োগ হয়, কেন্দ্রীয় সমন্বয় ছাড়া চলতে চাও (Cassandra-ধাঁচ)।',
+    },
+  ]}
+/>
+
+Routing-এর তিন পথ:
+
+| পথ | লাভ | দাম |
+|---|---|---|
+| যেকোনো node forward করে | Client সরল; বাইরের service লাগে না (gossip) | প্রায়ই একটা বাড়তি hop; node-এর ভেতরে জটিলতা |
+| আলাদা routing স্তর | Client সরল; map এক জায়গায় | বাড়তি hop; router-কেও চালাতে আর বাড়াতে হয় |
+| Client নিজে জানে | সবচেয়ে কম hop | প্রতিটা client library-কে cluster বুঝতে হয় |
+
+## বাস্তবে কোথায় লাগে
+
+- **Managed database (DynamoDB, Atlas, Cloud Spanner):** rebalancing আর routing তোমার চোখের আড়ালে; তুমি বাছো শুধু partition key।
+- **Redis Cluster:** 16,384 slot, gossip, MOVED/ASK; slot সরাতে `redis-cli --cluster reshard`।
+- **Elasticsearch:** index বানানোর সময় primary shard-এর সংখ্যা ঠিক করো; পরে বদলাতে split/shrink API বা নতুন index-এ reindex।
+- **Kafka:** topic-এর partition বাড়ানো যায়, কিন্তু তাতে key → partition-এর হিসাব বদলায়, একই key-এর পুরোনো আর নতুন message আলাদা partition-এ পড়ে। তাই শুরুতেই যথেষ্ট partition রাখা হয়।
+- **নিজে বানানো sharding (কয়েকটা PostgreSQL):** শুরুতেই অনেক logical shard, একটা shard → server তালিকা (config বা etcd-এ), আর app-এর data layer-এ router।
+
+**তোমার ছোট app-এ কি লাগবে?** না। Managed database নিলে এর প্রায় সবটাই provider সামলায়। কিন্তু দুটো জিনিস মনে রাখো: কখনো `hash % N` দিয়ে নিজের shard বা cache server বাছবে না, আর partition বা shard-এর সংখ্যা যেখানে শুরুতে ঠিক করতে হয় (Elasticsearch, Kafka), সেখানে ভবিষ্যতের কথা ভেবে বাছবে।
+
+## সাধারণ ভুল
+
+1. **`hash % N` দিয়ে shard বা cache server বাছা।** একটা server যোগ করতেই প্রায় সব data বা cache সরে বা বাতিল।
+2. **খুব কম partition দিয়ে শুরু।** পরে node যোগ করেও কাজে লাগানো যায় না।
+3. **অযথা বিশাল সংখ্যক partition।** প্রতিটার metadata আর file-এর খরচ জমে।
+4. **খালি database-এ pre-split না করে বড় import।** সব লেখা এক node-এ।
+5. **Automatic rebalancing-এ অপেক্ষা আর গতির সীমা না রাখা।** একটা ধীর node থেকে পুরো cluster-এ cascading failure।
+6. **ভিড়ের ঠিক আগে node যোগ।** Rebalancing ঘণ্টা ধরে চলে, আর ঠিক তখন সবচেয়ে ভারী সময়।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Rebalancing-এর তিন শর্ত: শেষে ভাগ ন্যায্য, চলার সময় database চালু, দরকারের বেশি data সরবে না। hash % N তৃতীয়টা ভাঙে।',
+    'Key → partition স্থির রাখো, partition → node-এর তালিকা বদলাও। নির্দিষ্ট সংখ্যক partition-এ পুরো partition সরে; সংখ্যাটাই সর্বোচ্চ node।',
+    'Dynamic partitioning আকার ধরে ভাঙে আর জোড়ে; খালি database-এ pre-split লাগে। Node-প্রতি token (Cassandra) partition-এর আকার মোটামুটি স্থির রাখে; token কম হলে অসমান।',
+    'Automatic rebalancing আর failure detection একসাথে cascading failure আনতে পারে: অপেক্ষা, গতির সীমা, দরকারে মানুষ।',
+    'Routing: যেকোনো node, routing স্তর, বা partition-জানা client। Map থাকে coordination service-এ (ZooKeeper, etcd, KRaft) বা gossip-এ; পুরোনো খবরে forward বা MOVED।',
+  ]}
+/>
+
+## এরপর কী
+
+M05 শেষ। Database এখন index-ওয়ালা, transaction-নিরাপদ, copy-করা, আর দরকারে ভাগ করার পরিকল্পনা তৈরি। কিন্তু প্রতিটা product page এখনো database পর্যন্ত যায়, যদিও product-এর দাম দিনে একবারও বদলায় না। Sale-এ একই product হাজারবার পড়া হয়।
+
+এই বারবার পড়া জিনিস database-এর অনেক কাছে, memory-তে রেখে দিলে? পরের module শুরু: <LessonLink id="m06-l01-why-cache" />।

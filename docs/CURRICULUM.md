@@ -10,7 +10,7 @@ Order shown is the suggested order. No lesson is locked. ⭐ = high priority. Pr
 
 ## M01 Fundamentals ⭐
 
-13 lessons, about 190 minutes.
+13 lessons, about 194 minutes.
 
 **Running example at the end:** 100 user, এক server → database আলাদা server-এ → বেশি server যোগ করার প্রস্তুতি
 
@@ -22,7 +22,7 @@ Order shown is the suggested order. No lesson is locked. ⭐ = high priority. Pr
 | 4 | `m01-l04-describing-load` | Scalability: Load কীভাবে মাপি | Beginner | 14 | `m01-l03-reliability` |  | DDIA |
 | 5 | `m01-l05-latency-throughput-percentiles` | Latency, Throughput আর p95/p99 | Beginner | 18 | `m01-l04-describing-load` |  | DDIA |
 | 6 | `m01-l06-availability-nines` | Availability আর Nines-এর হিসাব | Beginner | 14 | `m01-l05-latency-throughput-percentiles` |  | SDI |
-| 7 | `m01-l07-maintainability` | Maintainability: Operability, Simplicity, Evolvability | Beginner | 12 | `m01-l03-reliability` |  | DDIA |
+| 7 | `m01-l07-maintainability` | Maintainability: Operability, Simplicity, Evolvability | Beginner | 16 | `m01-l03-reliability` |  | DDIA |
 | 8 | `m01-l08-estimation-numbers` | Estimation-এর আগে যে সংখ্যাগুলো জানতে হয় | Beginner | 15 | `m01-l05-latency-throughput-percentiles` |  | SDI |
 | 9 | `m01-l09-back-of-envelope` | Back-of-the-envelope Estimation | Intermediate | 20 | `m01-l08-estimation-numbers`<br>`m01-l06-availability-nines` |  | SDI |
 | 10 | `m01-l10-separate-database` | Database-কে আলাদা Server-এ নেওয়া | Beginner | 12 | `m01-l01-one-server-app` |  | SDI |
@@ -84,7 +84,7 @@ Order shown is the suggested order. No lesson is locked. ⭐ = high priority. Pr
 
 ## M05 Databases ⭐
 
-26 lessons, about 430 minutes.
+26 lessons, about 474 minutes.
 
 **Running example at the end:** Index করা database, transaction-সহ order, read replica, পরে order table shard করা
 
@@ -94,38 +94,38 @@ Order shown is the suggested order. No lesson is locked. ⭐ = high priority. Pr
 | 2 | `m05-l02-data-relationships` | Data Modeling: One-to-many, Many-to-many | Beginner | 18 | `m05-l01-sql-vs-nosql` |  | DDIA |
 | 3 | `m05-l03-normalization-denormalization` | Normalization আর Denormalization | Beginner | 16 | `m05-l02-data-relationships` |  | DDIA, SDI |
 | 4 | `m05-l04-query-languages` | Declarative Query: SQL আর Aggregation Pipeline | Intermediate | 15 | `m05-l02-data-relationships` |  | DDIA |
-| 5 | `m05-l05-graph-databases` | Graph Database | Intermediate | 16 | `m05-l04-query-languages` |  | DDIA |
-| 6 | `m05-l06-kv-widecolumn-timeseries` | Key-Value, Wide-Column আর Time-Series Database | Intermediate | 16 | `m05-l01-sql-vs-nosql` |  | DDIA |
-| 7 | `m05-l07-log-and-hash-index` | Database ভেতরে: Append-only Log আর Hash Index | Intermediate | 16 | `m05-l01-sql-vs-nosql` |  | DDIA |
-| 8 | `m05-l08-lsm-tree` | SSTable আর LSM Tree | Advanced | 18 | `m05-l07-log-and-hash-index` | Yes | DDIA, SDI |
-| 9 | `m05-l09-btree-index` | Indexing আর B-Tree | Intermediate | 18 | `m05-l07-log-and-hash-index` | Yes | DDIA |
-| 10 | `m05-l10-index-types` | B-Tree vs LSM, আর অন্য Index-গুলো | Intermediate | 16 | `m05-l08-lsm-tree`<br>`m05-l09-btree-index` |  | DDIA |
-| 11 | `m05-l11-query-optimization` | Query Optimization আর EXPLAIN | Intermediate | 18 | `m05-l10-index-types` |  | not in books |
-| 12 | `m05-l12-transactions-acid` | Transaction, ACID আর BASE | Intermediate | 16 | `m05-l03-normalization-denormalization` |  | DDIA |
-| 13 | `m05-l13-read-committed` | Isolation ১: Read Committed | Intermediate | 15 | `m05-l12-transactions-acid` |  | DDIA |
-| 14 | `m05-l14-snapshot-isolation` | Isolation ২: Snapshot Isolation আর MVCC | Advanced | 16 | `m05-l13-read-committed` |  | DDIA |
-| 15 | `m05-l15-lost-updates-locking` | Lost Update, Optimistic আর Pessimistic Locking | Advanced | 18 | `m05-l14-snapshot-isolation` |  | DDIA |
-| 16 | `m05-l16-write-skew-phantoms` | Write Skew আর Phantom | Advanced | 16 | `m05-l15-lost-updates-locking` | Yes | DDIA |
-| 17 | `m05-l17-serializability` | Serializability: Serial Execution, 2PL, SSI | Advanced | 20 | `m05-l16-write-skew-phantoms` |  | DDIA |
-| 18 | `m05-l18-connection-pooling` | Connection Pooling | Intermediate | 14 | `m05-l12-transactions-acid` |  | not in books |
-| 19 | `m05-l19-leader-follower-replication` | Replication: Leader আর Follower | Intermediate | 18 | `m05-l12-transactions-acid`<br>`m01-l13-single-point-of-failure` |  | DDIA, SDI |
-| 20 | `m05-l20-replication-lag` | Replication Lag-এর সমস্যা | Intermediate | 16 | `m05-l19-leader-follower-replication` | Yes | DDIA |
-| 21 | `m05-l21-multi-leader-replication` | Multi-Leader Replication আর Write Conflict | Advanced | 16 | `m05-l20-replication-lag` |  | DDIA |
-| 22 | `m05-l22-leaderless-quorum` | Leaderless Replication আর Quorum | Advanced | 18 | `m05-l21-multi-leader-replication` | Yes | DDIA, SDI |
-| 23 | `m05-l23-concurrent-writes` | Concurrent Write: LWW আর Version Vector | Advanced | 16 | `m05-l22-leaderless-quorum` |  | DDIA, SDI |
-| 24 | `m05-l24-partitioning-sharding` | Partitioning আর Sharding | Intermediate | 18 | `m05-l19-leader-follower-replication` | Yes | DDIA, SDI |
-| 25 | `m05-l25-partition-secondary-indexes` | Partition আর Secondary Index | Advanced | 14 | `m05-l24-partitioning-sharding`<br>`m05-l10-index-types` |  | DDIA |
-| 26 | `m05-l26-rebalancing-routing` | Rebalancing আর Request Routing | Advanced | 16 | `m05-l24-partitioning-sharding` |  | DDIA |
+| 5 | `m05-l05-graph-databases` | Graph Database: সম্পর্ক ধরে হাঁটা | Intermediate | 17 | `m05-l04-query-languages`<br>`m05-l02-data-relationships` |  | DDIA |
+| 6 | `m05-l06-kv-widecolumn-timeseries` | Key-Value, Wide-Column আর Time-Series Database | Intermediate | 18 | `m05-l01-sql-vs-nosql` |  | DDIA |
+| 7 | `m05-l07-log-and-hash-index` | Database ভেতরে: Append-only Log আর Hash Index | Intermediate | 17 | `m05-l01-sql-vs-nosql`<br>`m01-l08-estimation-numbers` |  | DDIA |
+| 8 | `m05-l08-lsm-tree` | SSTable আর LSM Tree | Advanced | 19 | `m05-l07-log-and-hash-index` | Yes | DDIA, SDI |
+| 9 | `m05-l09-btree-index` | Indexing আর B-Tree | Intermediate | 20 | `m05-l07-log-and-hash-index`<br>`m05-l08-lsm-tree`<br>`m01-l08-estimation-numbers` | Yes | DDIA |
+| 10 | `m05-l10-index-types` | B-Tree vs LSM, আর অন্য Index-গুলো | Intermediate | 20 | `m05-l08-lsm-tree`<br>`m05-l09-btree-index` |  | DDIA |
+| 11 | `m05-l11-query-optimization` | Query Optimization আর EXPLAIN | Intermediate | 20 | `m05-l10-index-types` |  | not in books |
+| 12 | `m05-l12-transactions-acid` | Transaction, ACID আর BASE | Intermediate | 20 | `m05-l03-normalization-denormalization`<br>`m05-l09-btree-index`<br>`m03-l08-idempotency` |  | DDIA |
+| 13 | `m05-l13-read-committed` | Isolation ১: Read Committed | Intermediate | 18 | `m05-l12-transactions-acid` |  | DDIA |
+| 14 | `m05-l14-snapshot-isolation` | Isolation ২: Snapshot Isolation আর MVCC | Advanced | 20 | `m05-l13-read-committed`<br>`m05-l10-index-types`<br>`m05-l09-btree-index` |  | DDIA |
+| 15 | `m05-l15-lost-updates-locking` | Lost Update, Optimistic আর Pessimistic Locking | Advanced | 20 | `m05-l14-snapshot-isolation`<br>`m05-l12-transactions-acid`<br>`m05-l13-read-committed` |  | DDIA |
+| 16 | `m05-l16-write-skew-phantoms` | Write Skew আর Phantom | Advanced | 20 | `m05-l15-lost-updates-locking`<br>`m05-l14-snapshot-isolation`<br>`m05-l12-transactions-acid` | Yes | DDIA |
+| 17 | `m05-l17-serializability` | Serializability: Serial Execution, 2PL, SSI | Advanced | 20 | `m05-l16-write-skew-phantoms`<br>`m05-l15-lost-updates-locking`<br>`m05-l14-snapshot-isolation`<br>`m05-l13-read-committed` |  | DDIA |
+| 18 | `m05-l18-connection-pooling` | Connection Pooling | Intermediate | 16 | `m05-l12-transactions-acid`<br>`m05-l17-serializability` |  | not in books |
+| 19 | `m05-l19-leader-follower-replication` | Replication: Leader আর Follower | Intermediate | 20 | `m05-l12-transactions-acid`<br>`m01-l13-single-point-of-failure`<br>`m05-l09-btree-index` |  | DDIA, SDI |
+| 20 | `m05-l20-replication-lag` | Replication Lag-এর সমস্যা | Intermediate | 18 | `m05-l19-leader-follower-replication` | Yes | DDIA |
+| 21 | `m05-l21-multi-leader-replication` | Multi-Leader Replication আর Write Conflict | Advanced | 18 | `m05-l20-replication-lag`<br>`m05-l19-leader-follower-replication`<br>`m05-l15-lost-updates-locking` |  | DDIA |
+| 22 | `m05-l22-leaderless-quorum` | Leaderless Replication আর Quorum | Advanced | 18 | `m05-l21-multi-leader-replication`<br>`m05-l20-replication-lag`<br>`m05-l19-leader-follower-replication` | Yes | DDIA, SDI |
+| 23 | `m05-l23-concurrent-writes` | Concurrent Write: LWW আর Version Vector | Advanced | 18 | `m05-l22-leaderless-quorum`<br>`m05-l21-multi-leader-replication` |  | DDIA, SDI |
+| 24 | `m05-l24-partitioning-sharding` | Partitioning আর Sharding | Intermediate | 18 | `m05-l19-leader-follower-replication`<br>`m05-l06-kv-widecolumn-timeseries`<br>`m05-l03-normalization-denormalization` | Yes | DDIA, SDI |
+| 25 | `m05-l25-partition-secondary-indexes` | Partition আর Secondary Index | Advanced | 16 | `m05-l24-partitioning-sharding`<br>`m05-l10-index-types`<br>`m05-l20-replication-lag` |  | DDIA |
+| 26 | `m05-l26-rebalancing-routing` | Rebalancing আর Request Routing | Advanced | 18 | `m05-l24-partitioning-sharding`<br>`m05-l19-leader-follower-replication` |  | DDIA |
 
 ## M06 Caching ⭐
 
-9 lessons, about 135 minutes.
+9 lessons, about 136 minutes.
 
 **Running example at the end:** Product page Redis cache থেকে, stampede protection সহ
 
 | # | ID | Title | Level | Min | Prerequisites | Video | Source |
 |---|---|---|---|---|---|---|---|
-| 1 | `m06-l01-why-cache` | Cache কেন, আর কোথায় কোথায় থাকে | Beginner | 14 | `m05-l01-sql-vs-nosql` |  | SDI |
+| 1 | `m06-l01-why-cache` | Cache কেন, আর কোথায় কোথায় থাকে | Beginner | 15 | `m01-l08-estimation-numbers`<br>`m02-l09-cdn`<br>`m05-l19-leader-follower-replication` |  | SDI |
 | 2 | `m06-l02-browser-cdn-cache` | Browser আর CDN Cache: Cache-Control, ETag | Beginner | 15 | `m06-l01-why-cache`<br>`m02-l09-cdn` |  | not in books |
 | 3 | `m06-l03-redis-basics` | Redis পরিচিতি | Beginner | 16 | `m06-l01-why-cache` |  | not in books |
 | 4 | `m06-l04-cache-aside` | Cache-Aside আর TTL | Beginner | 15 | `m06-l03-redis-basics` |  | SDI |

@@ -1,0 +1,360 @@
+import { IndexLab } from './diagrams';
+import { localCode, localInput, localOutput, localPython, globalCode, globalInput, globalOutput, globalPython, lagCode, lagInput, lagOutput, lagPython } from './code';
+
+## আজকের সমস্যা
+
+গত lesson-এ তোমার products table 8টা partition-এ ভাগ হয়েছে, product_id-এর hash দিয়ে। Product page খুললে id জানা, hash করলেই partition জানা, এক request-এ কাজ শেষ।
+
+কিন্তু customer product page দিয়ে শুরু করে না। সে লেখে: "লাল জুতা, 3,000 টাকার নিচে"। Seller dashboard চায় "আমার সব pending order", অথচ orders ভাগ করা user_id দিয়ে। Admin চায় "এই email-এ কি আগে account খোলা হয়েছে?"
+
+এগুলোর কোনোটাই primary key না। এগুলো **secondary index**-এর কাজ (<LessonLink id="m05-l10-index-types" section="7. Secondary index: একই key-তে অনেক row" />)। এক machine-এ secondary index-এ কোনো সমস্যা ছিল না। এখন data 8 জায়গায়। লাল জুতাগুলো কোন partition-এ?
+
+## এক লাইনে উত্তর
+
+Partition করা database-এ secondary index রাখার দুই পথ। **Local index:** প্রতিটা partition শুধু নিজের document-এর index রাখে, তাই লেখা এক partition-এ আর সবসময় হালনাগাদ, কিন্তু খোঁজা যায় সব partition-এ। **Global index:** index-কে term (যেমন color:red) দিয়ে আলাদাভাবে ভাগ করা, তাই খোঁজা এক partition-এ, কিন্তু একটা লেখা কয়েক partition ছোঁয় আর index সাধারণত একটু পিছিয়ে থাকে।
+
+## সহজ উদাহরণ
+
+একটা university-র 4টা hostel। Student কোন hostel-এ থাকবে তা ঠিক হয় roll number দিয়ে। Roll number জানলে hostel জানা।
+
+এখন জানতে চাও "CSE department-এর সব student কারা"।
+
+- **পথ 1:** প্রতিটা hostel-এর অফিস নিজের student-দের department-ভিত্তিক খাতা রাখে। নতুন student এলে শুধু তার hostel-এর খাতায় লেখা। কিন্তু CSE-র তালিকা চাইলে চারটা অফিসেই লোক পাঠাতে হয়।
+- **পথ 2:** Department-ভিত্তিক খাতা আলাদা অফিসে। CSE আর EEE-র খাতা অফিস A-তে, বাকিগুলো অফিস B-তে। CSE-র তালিকা চাইলে শুধু অফিস A। কিন্তু নতুন student এলে hostel-এ লেখার পাশাপাশি অফিস A বা B-তেও খবর পাঠাতে হয়, আর সেই খাতা হয়তো দিনের শেষে হালনাগাদ হয়।
+
+পথ 1 local index, পথ 2 global index।
+
+উদাহরণ কোথায় মেলে না: অফিসে লোক পাঠানো ধীর আর চোখে পড়ে। Database-এ partition-এ request পাঠানো মিলিসেকেন্ডের ব্যাপার, তাই কয়েকটা request-এর দাম চোখে পড়ে শুধু বড় চাপে আর tail latency-তে। আর database-এ "দিনের শেষ" মানে সাধারণত মিলিসেকেন্ড থেকে সেকেন্ড।
+
+## ধাপে ধাপে
+
+### 1. Primary key জানলে partition জানা
+
+গত lesson-এর সব নকশা key-value ধাঁচের: record-কে সবসময় primary key দিয়ে খোঁজা হলে key থেকেই partition বের হয়, আর request সোজা সেখানে যায়।
+
+Secondary index অন্য জাতের। সে একটা record চিহ্নিত করে না, একটা মানের সব record খোঁজে: customer 123-এর সব order, "ব্যাটারি" শব্দওয়ালা সব review, সব লাল জুতা।
+
+Relational database-এ secondary index ছাড়া চলেই না, document database-এও খুব প্রচলিত। কিছু key-value store (যেমন HBase) জটিলতার ভয়ে secondary index রাখেনি। আর Elasticsearch-এর মতো search engine-এর তো পুরো কাজই secondary index।
+
+সমস্যা: secondary index partition-এর সাথে খাপ খায় না। Product ভাগ হয়েছে id দিয়ে, কিন্তু খোঁজা হচ্ছে রং দিয়ে। লাল product যেকোনো partition-এ থাকতে পারে।
+
+### 2. পথ 1: local index (document অনুযায়ী ভাগ)
+
+<Term name="Local Index">প্রতিটা partition শুধু নিজের document-গুলোর secondary index রাখে, অন্য partition-এর খবর রাখে না; একে document-partitioned index-ও বলে।</Term>
+
+ধরো লাল জুতা #25 যোগ হলো, আর তার id-এর hash বলে partition 3। Database partition 3-এ document লেখে, আর partition 3-এর নিজের index-এ "color:red → …, 25" আর "category:shoe → …, 25" যোগ করে।
+
+- **লেখা সরল আর নিরাপদ।** Document আর তার index entry একই partition-এ, তাই একটা local transaction-এই দুটো একসাথে বদলায়। Index কখনো document-এর পেছনে পড়ে না (code 1)।
+- **খোঁজা দামি।** লাল product কোন partition-এ আছে কেউ জানে না। তাই "সব লাল product" query **সব** partition-এ যায়, আর উত্তর মিলিয়ে নিতে হয়: গত lesson-এর **scatter-gather** (<LessonLink id="m05-l24-partitioning-sharding" section="8. Shard ছাড়ানো query: join, scatter-gather, transaction" />)। সমান্তরালে পাঠালেও সবচেয়ে ধীর partition-এর অপেক্ষা, মানে tail latency বাড়ে।
+- **একটা সূক্ষ্ম সমস্যা:** partition বাড়ালে খোঁজার চাপ কমে না। প্রতিটা খোঁজা প্রতিটা partition-এ যায়, তাই সেকেন্ডে 3,000 খোঁজা মানে প্রতিটা partition-এ 3,000, partition 4টা হোক বা 40টা (হিসাব 1)। লেখা আর data ভাগ হয়, secondary খোঁজা ভাগ হয় না।
+
+তবু এটাই সবচেয়ে প্রচলিত: MongoDB, Cassandra, Elasticsearch, SolrCloud, VoltDB আর PostgreSQL-এর Citus, সবাই local index রাখে।
+
+**উপশম:** partition key এমনভাবে বাছো যাতে সবচেয়ে ঘনঘন secondary query এক partition-এ শেষ হয়। যেমন seller dashboard প্রধান হলে orders-কে seller_id দিয়েই ভাগ করো, তাহলে "seller 42-এর pending order" এক partition-এ। কিন্তু সব query একসাথে খুশি করা যায় না: "লাল **আর** জুতা **আর** 3,000 টাকার নিচে"-এর মতো কয়েক শর্তের খোঁজায় কোনো এক partition key সবগুলোর সাথে মেলে না।
+
+### 3. পথ 2: global index (term অনুযায়ী ভাগ)
+
+উল্টো পথ: প্রতিটা partition-এ আলাদা index না রেখে একটা **global** index বানাও, যা সব partition-এর data ধরে। কিন্তু সেই index এক machine-এ রাখা যাবে না; তাহলে সেটাই bottleneck, আর partition করার মানেই থাকে না। তাই global index-ও ভাগ করতে হয়, তবে document যেভাবে ভাগ হয়েছে তার থেকে আলাদাভাবে।
+
+<Term name="Index Term">Secondary index-এ যে মান ধরে খোঁজা হয়, যেমন color:red বা category:shoe; full-text index-এ document-এর প্রতিটা শব্দ একেকটা term।</Term>
+
+<Term name="Global Index">সব partition-এর data ধরে এমন secondary index, যা term অনুযায়ী আলাদাভাবে ভাগ করা; এক term-এর সব entry এক partition-এ থাকে, তাই একে term-partitioned index-ও বলে।</Term>
+
+ধরো 4টা partition। Global index-এ "color:red"-এর সব entry, সারা catalog-এর সব লাল product, এক জায়গায়, ধরো partition 2-এ, যদিও লাল product-গুলো নিজেরা partition 0, 1, 3-এ ছড়ানো।
+
+Term দিয়ে index ভাগ করার দুই উপায়, গত lesson-এর মতোই:
+
+- **Term-এর range দিয়ে:** দামের মতো সংখ্যার field-এ "2,000 থেকে 3,000 টাকা" একটা পরিসর পড়া।
+- **Term-এর hash দিয়ে:** চাপ বেশি সমান।
+
+**লাভ: খোঁজা এক জায়গায়।** "লাল product" চাইলে শুধু term-এর partition-এ যাও, scatter-gather নেই।
+
+**দাম: লেখা কয়েক জায়গায়।** #25 লিখতে তার document-এর partition-এ লেখা, আর তার প্রতিটা term-এর index partition-এ লেখা: color:red একটায়, category:shoe হয়তো আরেকটায়। একটা product-এ 3টা indexed field থাকলে একটা লেখা 4টা পর্যন্ত partition ছোঁয় (হিসাব 2, code 2)।
+
+<IndexLab />
+
+### 4. Global index-এর বড় দাম: সে পিছিয়ে থাকে
+
+আদর্শ জগতে প্রতিটা লেখা সাথে সাথে index-এ দেখা যেত। কিন্তু global index-এ একটা লেখা কয়েকটা partition-এ যায়, তাই সবগুলো একসাথে বদলাতে লাগে partition-জোড়া distributed transaction (<LessonLink id="m10-l14-two-phase-commit" />)। সব database সেটা দেয় না, আর দিলেও লেখা ধীর হয়।
+
+তাই বাস্তবে global index সাধারণত **async**: document লেখা হয়ে যায়, index entry পরে পৌঁছায়। লেখার পরপর খুঁজলে নতুন product না-ও আসতে পারে। Amazon DynamoDB-র global secondary index ঠিক এমন: সাধারণত সেকেন্ডের ভগ্নাংশে হালনাগাদ, কিন্তু সমস্যার সময় বেশি দেরি হতে পারে, আর তাতে strongly consistent read চাওয়াই যায় না।
+
+এটা replication lag-এর মতোই সমস্যা, আর প্রতিকারও একই ধাঁচের (<LessonLink id="m05-l20-replication-lag" section="4. Read-your-writes কীভাবে" />):
+
+- **নিজের লেখা মিশিয়ে দেখানো:** seller নতুন product যোগ করলে তার নিজের client কিছুক্ষণ সেই id মনে রাখে আর search ফলের সাথে জুড়ে দেয় (code 3)। অন্য buyer-রা অবশ্য index হালনাগাদ হওয়া পর্যন্ত দেখবে না।
+- **লেখার পর primary key দিয়ে পড়া:** "product যোগ হয়েছে" বলে seller-কে সরাসরি product page-এ পাঠাও (id দিয়ে, document-এর partition থেকে), search page-এ না।
+
+Local index-এ এই সমস্যা নেই, কারণ document আর index একই transaction-এ।
+
+### 5. Index-এ শুধু id, নাকি দরকারি field-ও
+
+Global index খুঁজে দেয় **কোন** product, কিন্তু product-এর বাকি তথ্য (নাম, দাম, ছবি) থাকে document-এর partition-এ। শুধু id রাখলে খোঁজা দুই দফায় হয়:
+
+1. term-এর index partition থেকে id-এর তালিকা।
+2. প্রতিটা id-এর document আনতে তার partition-এ যাওয়া।
+
+দ্বিতীয় দফায় আবার ছড়িয়ে পড়া: 8টা partition-এ 40টা ফল এলে প্রায় সবগুলো, গড়ে 7.96টা partition ছুঁতে হয় (হিসাব 4)। Global index-এর লাভ প্রায় শেষ, আর দুই দফা পরপর বলে latency আরও বেশি।
+
+প্রতিকার: listing page-এর দরকারি field (নাম, দাম, ছবির link) index entry-তেই রাখো, ঠিক **covering index**-এর মতো (<LessonLink id="m05-l10-index-types" section="10. Covering index: দরকারি column-গুলো index-এই রেখে দাও" />)। DynamoDB-তে এর নাম projection: শুধু key (`KEYS_ONLY`), কিছু বাছাই করা field (`INCLUDE`), বা সব (`ALL`)। দাম: বেশি জায়গা, আর ওই field বদলালে index-এও লেখা।
+
+### 6. কম মানের term: global index-এর hot spot
+
+Global index-এ এক term-এর সব entry এক partition-এ। Term-টার মান যদি অল্প কয়েকটা হয়, এটা বিপদ।
+
+Orders-এর status: pending, paid, shipped, delivered, cancelled, মাত্র 5টা মান। Global index 8 partition-এ ভাগ করলেও সর্বোচ্চ 5টা partition-এ কাজ, বাকি 3টা অলস। আর প্রতিটা নতুন order লেখে "status:pending"-এ, মানে মিনিটে 6,000টা নতুন order-এর সবগুলোর index লেখা এক partition-এ (হিসাব 3)। গত lesson-এর hot spot, এবার index-এ।
+
+প্রতিকার:
+
+- কম মানের field-এ local index রাখো; সেখানে চাপ document-এর সাথে ছড়ায়।
+- অথবা term-কে আরও ভাগ করো: "status:pending" না, "status:pending + seller_id" বা "status:pending + তারিখ"। তাতে term অনেক, চাপ ছড়ায়, আর seller dashboard-এর query-ও ঠিক এটাই চায়।
+
+### 7. Unique constraint: local index পারে না
+
+Users ভাগ করা user_id দিয়ে। নিয়ম: একই email দুবার চলবে না। Local index-এ প্রতিটা partition শুধু নিজের user-দের email দেখে। দুজন একই সময়ে একই email দিয়ে sign up করল, আর তাদের user_id দুটো আলাদা partition-এ পড়ল। দুই partition-ই নিজের index দেখে বলে "এই email নেই", আর দুটো account খুলে যায়।
+
+এজন্য MongoDB-তে sharded collection-এ unique index রাখতে হলে shard key-কে সেই index-এর শুরুতে থাকতে হয়। তখন একই মানের সব document একই shard-এ পড়ে, আর সেই shard একাই পরীক্ষা করতে পারে।
+
+উপায়: email-এর জন্য একটা global জায়গা চাই, যেখানে এক email-এর সিদ্ধান্ত এক partition নেয়। যেমন আলাদা একটা `emails` table, email দিয়ে ভাগ করা। Sign up-এর সময় আগে সেখানে conditional insert ("এই email না থাকলেই লেখো"), সফল হলে তবেই user তৈরি।
+
+### 8. নিজে বানানো global index: আরেকটা table
+
+অনেক database global index দেয় না। তখন app নিজেই বানায়: orders আছে user_id দিয়ে ভাগ করা, তাই seller-এর জন্য আরেকটা table `orders_by_seller`, seller_id দিয়ে ভাগ করা, সেখানে order-এর একটা copy বা অন্তত id আর দরকারি field। Cassandra-র জগতে এটাই সাধারণ নিয়ম: প্রতিটা query-র জন্য একটা table।
+
+কিন্তু দুই table-এ লেখা app-এর দায়িত্ব, আর সেখানেই বিপদ:
+
+<Term name="Dual Write">App একই তথ্য নিজে দুটো আলাদা জায়গায় (দুটো table, database আর cache, database আর search index) লেখে; একটা সফল আর অন্যটা ব্যর্থ হলে, বা দুই লেখা দুই জায়গায় আলাদা ক্রমে পৌঁছালে, দুই জায়গা চিরকাল অমিল থাকতে পারে।</Term>
+
+- orders-এ লেখা সফল, তারপর server crash: orders_by_seller-এ order নেই। Seller কখনো দেখবে না।
+- দুটো request একই order-এর status বদলাল: একটায় "paid", আরেকটায় "cancelled"। orders-এ শেষে "cancelled", কিন্তু orders_by_seller-এ ক্রম উল্টো পৌঁছে শেষে "paid"।
+
+নিরাপদ পথ: মূল table-এ লেখার **সাথে একই local transaction-এ** একটা "এটা বদলেছে" ঘটনা রাখো (outbox, <LessonLink id="m10-l16-outbox" />), অথবা database-এর নিজের change log পড়ো (CDC, <LessonLink id="m13-l13-etl-cdc" />)। একটা worker সেই ঘটনা ক্রমানুসারে পড়ে index table হালনাগাদ করে। ফল: database-এর global index-এর মতোই async, কিন্তু কিছু হারায় না আর ক্রম ঠিক থাকে।
+
+### 9. কোন database কোনটা করে
+
+| System | ধরন | মন্তব্য |
+|---|---|---|
+| MongoDB (sharded) | Local | Shard key ছাড়া query সব shard-এ যায় |
+| Elasticsearch | Local | প্রতিটা shard নিজের inverted index রাখে (<LessonLink id="m13-l04-inverted-index" />); search সব shard-এ যায়, routing দিয়ে সীমিত করা যায় |
+| Cassandra | Local | Built-in secondary index node-ভিত্তিক; বড় কাজে আলাদা query table |
+| Citus (PostgreSQL) | Local | Distributed table-এর index প্রতিটা shard-এ আলাদা |
+| DynamoDB LSI | Local | Table-এর partition key-ই রাখে, শুধু sort key আলাদা; table বানানোর সময়ই বানাতে হয়; strongly consistent read চলে |
+| DynamoDB GSI | Global | নিজের partition key; async; যখন খুশি যোগ করা যায় |
+| Vitess lookup vindex | Global ধাঁচের | মান থেকে row-এর shard খুঁজে দেওয়া আলাদা table, নিজের মতো shard করা |
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এর default (Local, 4 partition, "লাল সব product"): কয়টা partition-এ request গেল? কোন partition-এ লাল product নেই, তবু জিজ্ঞেস করা হলো?
+2. Partition 8টা করো। প্রতি partition-এ খোঁজার চাপ কমল?
+3. "Global"-এ যাও। এখন কয়টা request? "শুধু id" বনাম "id আর দরকারি field" বদলে দেখো।
+4. "লাল জুতা (দুই শর্ত)" বাছো। Global-এ index পড়া কয়টা partition-এ?
+5. "নতুন লাল জুতা (#25) লেখো" চাপো, local আর global দুটোতে। কয়টা partition-এ লেখা গেল?
+6. Global-এ দেরি 400 ms রেখে "লেখার কত পরে খুঁজছ" 100 ms করো। #25 এল? এবার 500 ms করো।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: খোঁজার চাপ।** 8টা partition, সেকেন্ডে 3,000 খোঁজা, সবগুলো রং বা category দিয়ে। ধরো (**অনুমান**) একটা partition সেকেন্ডে 2,000 খোঁজা সামলাতে পারে।
+
+<Calc
+  title="প্রতি partition-এ খোঁজা"
+  steps={[
+    { label: 'Local: প্রতিটা খোঁজা সব partition-এ', expression: '3,000 × 1', result: '3,000/s (সীমা ছাড়িয়ে)' },
+    { label: 'Local, partition 16টা করলে', expression: 'তবুও 3,000 × 1', result: '3,000/s, একই' },
+    { label: 'Global: খোঁজা term-এর partition-এ', expression: '3,000 ÷ 8', result: '375/s' },
+  ]}
+/>
+
+Local index-এ secondary খোঁজার চাপ বাড়াতে partition না, প্রতিটা partition-এর replica বাড়াতে হয়।
+
+**হিসাব 2: লেখার চাপ।** সেকেন্ডে 1,000 product লেখা (নতুন আর বদল), প্রতিটা product-এ 3টা indexed field (category, color, brand)।
+
+<Calc
+  title="প্রতি partition-এ লেখা"
+  steps={[
+    { label: 'Local: document আর index একই partition-এ', expression: '1,000 ÷ 8', result: '125/s' },
+    { label: 'Global: 1 document + 3 index entry', expression: '1,000 × (1 + 3)', result: '4,000 partition-লেখা/s' },
+    { label: 'Global: প্রতি partition', expression: '4,000 ÷ 8', result: '500/s (সর্বোচ্চ)' },
+  ]}
+/>
+
+500 সর্বোচ্চ হিসাব: কোনো term document-এর partition-এই পড়লে সেই লেখা জুড়ে যায় (code 2-তে ঠিক তা-ই হয়েছে)। মোটামুটি নিয়ম: যেখানে খোঁজা লেখার চেয়ে অনেক বেশি, global index লাভজনক।
+
+**হিসাব 3: status-এর hot spot।** মিনিটে 6,000 নতুন order, global index status দিয়ে 8 partition-এ।
+
+<Calc
+  title="status:pending-এর partition"
+  steps={[
+    { label: 'Status-এর আলাদা মান', expression: 'pending, paid, shipped, delivered, cancelled', result: '5টা' },
+    { label: 'কাজ পাওয়া partition (সর্বোচ্চ)', expression: 'min(5, 8)', result: '5টা, 3টা অলস' },
+    { label: 'status:pending partition-এ নতুন entry', expression: '6,000 ÷ 60', result: '100/s, সব এক partition-এ' },
+  ]}
+/>
+
+শুধু নতুন order না: প্রতিটা order পরে pending থেকে paid হলে pending-এর partition থেকে মুছতে আর paid-এর partition-এ লিখতে হয়।
+
+**হিসাব 4: id-only global index-এর দ্বিতীয় দফা।** 8টা partition, product id-এর hash সমানভাবে ছড়ানো। k-টা ফলের document আনতে গড়ে কয়টা আলাদা partition লাগে? একটা নির্দিষ্ট partition একটা ফলও না পাওয়ার সম্ভাবনা (7/8)^k।
+
+<Calc
+  title="গড়ে কয়টা partition: 8 × (1 − (7/8)^k)"
+  steps={[
+    { label: '5টা ফল', expression: '8 × (1 − 0.875⁵) = 8 × (1 − 0.513)', result: '≈ 3.9টা partition' },
+    { label: '40টা ফল', expression: '8 × (1 − 0.875⁴⁰) = 8 × (1 − 0.0048)', result: '≈ 7.96টা partition' },
+  ]}
+/>
+
+40 ফলের এক page-এ global index-এর পরেও প্রায় 8টা partition-এ যাওয়া, এবার পরপর দ্বিতীয় দফায়। দরকারি field index-এ রাখলে পুরো কাজ 1 request।
+
+**হিসাব 5: tail latency তুলনা।** প্রতিটা partition 1% সময় ধীর।
+
+<Calc
+  title="অন্তত একটা ধীর partition-এর সম্ভাবনা"
+  steps={[
+    { label: 'Local, 8 partition', expression: '1 − 0.99⁸', result: '≈ 7.7%' },
+    { label: 'Global, field index-এ রাখা', expression: '1 − 0.99¹', result: '1%' },
+    { label: 'Global id-only, 40 ফল (প্রায় 1 + 8 request)', expression: '1 − 0.99⁹', result: '≈ 8.6%, আর দুই দফা পরপর' },
+  ]}
+/>
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Local index: লেখা এক partition-এ, খোঁজা সবগুলোয়"
+  code={localCode}
+  input={localInput}
+  output={localOutput}
+  python={localPython}
+>
+
+- **Input:** 12টা product, id-এর MD5 hash দিয়ে 4টা partition; তারপর লাল জুতা #13।
+- **লেখা:** #13 শুধু partition 3-এ; তার index entry-ও সেখানেই।
+- **খোঁজা:** চারটা partition-কেই জিজ্ঞেস। দুটো (1, 2) খালি হাতে ফিরল, তবু তাদের কাজ করতে হলো।
+- **মেলানো:** [10] আর [4, 13] মিলে 4, 10, 13।
+
+কোথায় লাগে: MongoDB বা Citus-এ shard key ছাড়া যেকোনো query ঠিক এটাই করে, query router-এর ভেতরে।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Global index: খোঁজা এক partition-এ, লেখা কয়েকটায়"
+  code={globalCode}
+  input={globalInput}
+  output={globalOutput}
+  python={globalPython}
+>
+
+- **লেখা:** #13-এর document partition 3-এ, color:red-এর entry partition 2-এ, category:shoe-এর entry partition 3-এ: মোট দুটো partition।
+- **খোঁজা:** "color:red" hash করে partition 2; শুধু সেখান থেকে তিনটা লাল product, দামসহ।
+- **দ্বিতীয় দফা:** পুরো document লাগলে partition 0 আর 3-এ যেতে হবে।
+
+কোথায় লাগে: DynamoDB GSI, বা app-এর নিজের বানানো `orders_by_seller` ধরনের table।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Async global index আর নিজের লেখা মিশিয়ে দেখানো"
+  code={lagCode}
+  input={lagInput}
+  output={lagOutput}
+  python={lagPython}
+>
+
+- **Input:** index-এ লাল product 4, 10; t = 0-তে seller #25 লেখে; index বদলাতে 300 ms।
+- **t = 100 ms, সাধারণ খোঁজা:** 4, 10। #25 এখনো নেই।
+- **t = 100 ms, নিজের লেখা মিশিয়ে:** 4, 10, 25। Seller নিজে দেখছে।
+- **t = 400 ms:** index হালনাগাদ, সবাই #25 দেখে।
+
+কোথায় লাগে: seller-এর "product যোগ করো" flow, যেখানে যোগ করার পরপরই তালিকা দেখানো হয়।
+
+</CodeSample>
+
+DynamoDB-তে GSI দিয়ে খোঁজা দেখতে এমন (AWS SDK v3, `@aws-sdk/lib-dynamodb`)। এখানে `ConsistentRead: true` দিলে DynamoDB error দেয়, কারণ GSI শুধু eventually consistent read দেয়:
+
+```ts
+import { DynamoDBDocumentClient, QueryCommand } from '@aws-sdk/lib-dynamodb';
+
+// products table, partition key = productId; GSI "byColor" has partition key = color
+const res = await client.send(
+  new QueryCommand({
+    TableName: 'products',
+    IndexName: 'byColor',
+    KeyConditionExpression: 'color = :c',
+    ExpressionAttributeValues: { ':c': 'red' },
+  }),
+);
+console.log(res.Items?.length);
+```
+
+## Trade-off
+
+<TradeoffTable
+  caption="Partition করা data-য় secondary index"
+  rows={[
+    {
+      option: 'Local index',
+      benefits: 'লেখা এক partition-এ; document আর index একই transaction-এ, কখনো পিছিয়ে থাকে না; database নিজেই সামলায়।',
+      costs: 'প্রতিটা খোঁজা সব partition-এ; tail latency; partition বাড়ালেও খোঁজার চাপ কমে না; global unique constraint চলে না।',
+      chooseWhen: 'লেখা বেশি, secondary খোঁজা কম, বা বেশিরভাগ খোঁজায় partition key থাকে।',
+    },
+    {
+      option: 'Global index, async',
+      benefits: 'খোঁজা এক partition-এ; খোঁজা অনেক হলে বড় সাশ্রয়।',
+      costs: 'লেখা কয়েক partition-এ; লেখার পরপর খুঁজলে না পাওয়া; কম মানের term-এ hot spot।',
+      chooseWhen: 'খোঁজা লেখার চেয়ে অনেক বেশি, আর কয়েক মিলিসেকেন্ড পিছিয়ে থাকা চলে (product search)।',
+    },
+    {
+      option: 'Global index, sync (distributed transaction)',
+      benefits: 'খোঁজা এক partition-এ আর সবসময় হালনাগাদ; unique constraint চলে।',
+      costs: 'প্রতিটা লেখায় partition-জোড়া transaction: ধীর, আর একটা partition আটকালে লেখা আটকায়।',
+      chooseWhen: 'Unique email বা username-এর মতো কম লেখা কিন্তু নির্ভুল হতে হবে এমন জায়গায়।',
+    },
+    {
+      option: 'App-এর নিজের index table (outbox/CDC দিয়ে)',
+      benefits: 'যেকোনো database-এ চলে; দরকারি field-সহ ঠিক query-র আকারে।',
+      costs: 'App-এর কোড আর worker; async; dual write সরাসরি করলে চিরস্থায়ী অমিল।',
+      chooseWhen: 'Database global index দেয় না (Cassandra, app-level sharding)।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Product search:** প্রায় সবাই partition করা database-এর পাশে আলাদা search engine রাখে (Elasticsearch, OpenSearch), CDC দিয়ে হালনাগাদ; search engine-এর ভেতরে আবার local index।
+- **Seller বা admin dashboard:** orders user_id দিয়ে ভাগ, seller-এর জন্য seller_id দিয়ে ভাগ করা আলাদা table বা GSI।
+- **Sign up-এ unique email/username:** email দিয়ে ভাগ করা আলাদা table-এ conditional insert।
+- **DynamoDB নকশা:** কোন query-তে GSI, কোনটায় LSI, আর GSI-এ কোন field project করবে, এটাই data modeling-এর বড় অংশ।
+
+**তোমার ছোট app-এ কি লাগবে?** Partition না করলে না: এক PostgreSQL বা এক MongoDB replica set-এ সাধারণ index-ই যথেষ্ট, আর সেটা সবসময় হালনাগাদ। Shard করার সিদ্ধান্ত নিলে তখনই এই lesson-এর প্রশ্নটা করো: "কোন query-তে shard key থাকবে না, আর সেগুলো কত ঘনঘন?"
+
+## সাধারণ ভুল
+
+1. **Shard করার পর secondary query-র কথা ভুলে যাওয়া।** প্রতিটা page load scatter-gather হয়ে যায়।
+2. **Local index-এ unique constraint আশা করা।** দুই partition-এ একই email।
+3. **Global index-কে সবসময় হালনাগাদ ধরে নেওয়া।** লেখার পরপর search-এ product নেই, আর bug report আসে।
+4. **Global index-এ শুধু id রাখা, অথচ listing page-এর সব field লাগে।** দ্বিতীয় দফায় আবার সব partition।
+5. **কম মানের field (status, দেশ, true/false) global index-এ।** এক term, এক partition, hot spot।
+6. **App থেকে সরাসরি dual write।** Crash বা উল্টো ক্রমে দুই table চিরকাল অমিল।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Secondary index partition-এর সাথে খাপ খায় না: data ভাগ হয়েছে এক key দিয়ে, খোঁজা হচ্ছে অন্য মান দিয়ে।',
+    'Local index: প্রতিটা partition নিজের document-এর index রাখে। লেখা এক জায়গায় আর সবসময় হালনাগাদ, খোঁজা সব partition-এ, আর partition বাড়ালেও খোঁজার চাপ কমে না।',
+    'Global index: term দিয়ে আলাদাভাবে ভাগ। খোঁজা এক partition-এ, লেখা কয়েকটায়, আর সাধারণত async বলে লেখার পরপর না-ও দেখা যেতে পারে।',
+    'Global index-এ দরকারি field রাখো, নইলে ফল আনতে আবার সব partition; কম মানের term-এ hot spot হয়; unique constraint-এর জন্য global জায়গা লাগে।',
+    'নিজে index table বানালে সরাসরি dual write না, outbox বা CDC দিয়ে হালনাগাদ করো।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ partition-এর সংখ্যা স্থির ধরেছি। কিন্তু data বাড়ে, নতুন machine আসে, পুরোনো machine নষ্ট হয়। তখন partition এক node থেকে আরেকটায় সরাতে হয়, আর গত lesson-এ দেখেছ `hash % N`-এ প্রায় সব data সরে যায়। কীভাবে কম data সরিয়ে ভাগ বদলানো যায়, আর client কীভাবে জানে কোন key এখন কোন node-এ?
+
+পরের lesson: <LessonLink id="m05-l26-rebalancing-routing" />।

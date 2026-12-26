@@ -1,0 +1,65 @@
+{
+  "lessonId": "m05-l16-write-skew-phantoms",
+  "scenes": [
+    {
+      "id": "intro",
+      "file": "intro.mp3",
+      "textHash": "497cd9537f635611",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 9.87,
+      "generatedAt": "2026-12-25T17:04:16.289Z"
+    },
+    {
+      "id": "read",
+      "file": "read.mp3",
+      "textHash": "0879f9e020ac3e41",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 8.36,
+      "generatedAt": "2026-12-25T17:04:19.847Z"
+    },
+    {
+      "id": "write",
+      "file": "write.mp3",
+      "textHash": "ee91fb230def0269",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 12.36,
+      "generatedAt": "2026-12-25T17:04:24.465Z"
+    },
+    {
+      "id": "phantom",
+      "file": "phantom.mp3",
+      "textHash": "a807f840a43df488",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 13.17,
+      "generatedAt": "2026-12-25T17:04:29.897Z"
+    },
+    {
+      "id": "fix",
+      "file": "fix.mp3",
+      "textHash": "20becd12b2146014",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 13.79,
+      "generatedAt": "2026-12-25T17:04:35.611Z"
+    },
+    {
+      "id": "recap",
+      "file": "recap.mp3",
+      "textHash": "997be1d1b96feca0",
+      "provider": "elevenlabs",
+      "voiceId": "nPczCjzI2devNBz1zQrb",
+      "model": "eleven_v3",
+      "durationSeconds": 11.96,
+      "generatedAt": "2026-12-25T17:04:39.721Z"
+    }
+  ]
+}

@@ -1,0 +1,378 @@
+import { AdminEditLab, LockingLab } from './diagrams';
+import { couponCode, couponInput, couponOutput, couponPython, optimisticCode, optimisticInput, optimisticOutput, optimisticPython, contentionCode, contentionInput, contentionOutput, contentionPython } from './code';
+
+## আজকের সমস্যা
+
+গত তিনটা lesson-এ একই সমস্যা বারবার এসেছে কিন্তু পুরো সমাধান হয়নি: দুজন একই data পড়ে, দুজনেই নিজের হিসাব করে লেখে, একজনের লেখা হারায়।
+
+- l12: দুজন একসাথে কিনল, stock 5 থেকে দুটো order-এর পর 4।
+- l13: read committed এটা আটকায় না।
+- l14: PostgreSQL-এর repeatable read এটা error দিয়ে ধরে, MySQL-এরটা ধরে না।
+
+আর তোমার app-এ এটা শুধু stock-এ না:
+
+- **Coupon:** "EID100" সর্বোচ্চ 100 বার ব্যবহার করা যাবে, 99 বার হয়ে গেছে। দুজন একসাথে apply করল।
+- **Cart:** MongoDB-তে cart একটা document, ভেতরে item-এর array। দুটো tab থেকে দুটো item একসাথে যোগ হলো; app document পড়ে, array-তে যোগ করে, পুরো document লিখে দেয়।
+- **Admin panel:** দুই admin একই product-এর form খুলল। একজন দাম বদলাল, আরেকজন বর্ণনা। দ্বিতীয়জনের save প্রথমজনের দাম পুরোনোতে ফিরিয়ে দিল, আর কেউ টেরও পেল না।
+
+আজ lost update আটকানোর সব উপায়, আর কোন অবস্থায় কোনটা।
+
+## এক লাইনে উত্তর
+
+চারটা উপায়: (1) হিসাবটা database-কে দিয়ে এক ধাপে করাও (atomic operation); (2) পড়ার সময়ই row lock করো যাতে অন্যরা অপেক্ষা করে (`SELECT … FOR UPDATE`, pessimistic); (3) database-কে সংঘাত ধরতে দাও আর retry করো (automatic detection); (4) লেখার সময় যাচাই করো data পড়ার পর থেকে বদলেছে কিনা (compare-and-set, version column, optimistic)। Atomic সম্ভব হলে সেটা; জটিল logic আর বেশি ভিড়ে pessimistic; কম ভিড় আর লম্বা user edit-এ optimistic।
+
+## সহজ উদাহরণ
+
+অফিসের একটাই meeting room, দেয়ালে একটা কাগজের booking তালিকা।
+
+- **Atomic:** তালিকায় সরাসরি নাম লিখে দাও, একটানে। পড়া আর লেখার মাঝে কোনো ফাঁক নেই।
+- **Pessimistic:** তালিকাটা দেয়াল থেকে খুলে নিজের টেবিলে নিয়ে যাও, ঠিক করে ফেরত দাও। ততক্ষণ কেউ লিখতে পারে না, সবাই লাইনে দাঁড়ায়।
+- **Optimistic:** তালিকার একটা ছবি তুলে নিজের ডেস্কে ভাবো। ফিরে এসে লেখার আগে দেখো তালিকা ছবির সাথে মেলে কিনা। না মিললে কেউ মাঝে লিখেছে: আবার দেখো, আবার ঠিক করো।
+
+উদাহরণ কোথায় মেলে না: দেয়ালের তালিকায় তুমি অন্যের লেখা দেখতে পাও। Database-এ পুরোনো মান app-এর memory-তে চুপচাপ পড়ে থাকে, আর কোনো warning ছাড়াই সেটা দিয়ে নতুন মান মুছে যায়। তাই উপায়গুলো নিজে বেছে বসাতে হয়।
+
+## ধাপে ধাপে
+
+### 1. সমস্যার আকার: read-modify-write
+
+<Term name="Read-Modify-Write">Database থেকে একটা মান পড়া, app-এ সেটা বদলানো, তারপর নতুন মান লিখে দেওয়া; দুজন একসাথে করলে পরের লেখা আগের বদল মুছে দিতে পারে।</Term> চক্র তিন রূপে আসে:
+
+1. **সংখ্যা বদলানো:** stock, balance, coupon-এর ব্যবহার, like count।
+2. **জটিল মানে ছোট বদল:** JSON document-এর array-তে একটা item যোগ। পুরো document পড়ো, parse করো, যোগ করো, পুরোটা লিখে দাও।
+3. **পুরো জিনিস save:** form-এর সব field একসাথে, যদিও user বদলেছে একটা।
+
+তিনটাতেই সমস্যা একই: দ্বিতীয় লেখায় প্রথম বদলটা নেই, কারণ দ্বিতীয়জন পড়েছিল প্রথম বদলের **আগে**।
+
+### 2. উপায় 1: atomic operation
+
+হিসাবটা database-এর ভেতরে এক ধাপে:
+
+```sql
+UPDATE coupons SET used = used + 1 WHERE code = 'EID100' AND used < max_uses;
+```
+
+```ts
+// MongoDB: add one item to the cart array without reading the document first
+await carts.updateOne({ userId: 42 }, { $push: { items: { productId: 7, qty: 1 } } });
+await carts.updateOne({ userId: 42 }, { $addToSet: { wishlist: 7 } }); // no duplicates
+```
+
+Redis-এ `INCR`, `HINCRBY`, `LPUSH`, `SADD`: প্রতিটা command নিজেই atomic।
+
+ভেতরে কীভাবে: database row-টা পড়ার সময়ই exclusive lock নেয়, বদলায়, তারপর ছাড়ে, তাই মাঝে কেউ পড়তে বা লিখতে পারে না। Redis আরেক পথে যায়: সব command একটা thread-এ একটার পর একটা চলে, একসাথে দুটো চলেই না।
+
+সম্ভব হলে এটাই সবচেয়ে ভালো: সবচেয়ে দ্রুত, retry নেই, ভুলের জায়গা নেই।
+
+**ORM-এর ফাঁদ।** ORM দিয়ে লেখা সবচেয়ে স্বাভাবিক দেখতে code প্রায়ই atomic না:
+
+```ts
+const product = await Product.findById(7); // Mongoose
+product.stock -= 1;
+await product.save(); // sends { $set: { stock: <new value> } }: read-modify-write
+```
+
+`save()` নতুন মানটা লিখে দেয়, হিসাবটা না। একই কাজ atomic-ভাবে: Mongoose-এ `Product.updateOne({ _id: 7, stock: { $gt: 0 } }, { $inc: { stock: -1 } })`, Prisma-তে `data: { stock: { decrement: 1 } }`, Sequelize-এ `decrement()`। Code review-এ "পড়ো, বদলাও, save" দেখলেই প্রশ্ন করো।
+
+সীমা: সব হিসাব database-এর এক statement-এ লেখা যায় না। Coupon-এ যদি নিয়ম হয় "প্রতি user একবার, শুধু প্রথম order-এ, আর মোট ছাড়ের বাজেট বাকি থাকলে", তখন app-এর logic লাগে। তখন পরের উপায়গুলো।
+
+### 3. উপায় 2: pessimistic locking, SELECT … FOR UPDATE
+
+<Term name="Pessimistic Locking">ধরে নেওয়া যে সংঘাত হবে, তাই data পড়ার সময়ই lock নিয়ে নেওয়া; অন্যরা সেই data বদলাতে বা lock করে পড়তে চাইলে অপেক্ষা করে।</Term>
+
+```ts
+const client = await pool.connect();
+try {
+  await client.query('BEGIN');
+  const { rows } = await client.query(
+    'SELECT used, max_uses FROM coupons WHERE code = $1 FOR UPDATE', // lock the row now
+    [code],
+  );
+  if (rows[0].used >= rows[0].max_uses) throw new Error('coupon finished');
+  // ...any app logic: per-user limit, first order, budget...
+  await client.query('UPDATE coupons SET used = used + 1 WHERE code = $1', [code]);
+  await client.query('COMMIT');
+} catch (err) {
+  await client.query('ROLLBACK');
+  throw err;
+} finally {
+  client.release();
+}
+```
+
+`FOR UPDATE` বলে: যে row-গুলো এই `SELECT` ফেরত দিচ্ছে, সেগুলোর write lock এখনই নাও, commit পর্যন্ত রাখো। দ্বিতীয় checkout একই `SELECT … FOR UPDATE`-এ এসে অপেক্ষা করে। প্রথমজন commit করলে সে নতুন মান (100) দেখে, আর ঠিকভাবে "coupon শেষ" বলে।
+
+কয়েকটা রূপ:
+
+- `FOR SHARE`: অন্যরাও পড়তে আর share lock নিতে পারে, কিন্তু বদলাতে পারে না। "এই product মুছো না, আমি এর order বানাচ্ছি" ধরনের কাজে।
+- `NOWAIT`: lock না পেলে অপেক্ষা না করে সাথে সাথে error। User-কে "অন্য কেউ এখন এটা বদলাচ্ছে" দেখাতে।
+- `SKIP LOCKED`: যে row lock করা, সেগুলো বাদ দিয়ে বাকিগুলো দাও। Database-কে job queue বানাতে খুব কাজের: `SELECT * FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`। দশটা worker একসাথে চালালে প্রত্যেকে আলাদা job পায়, কেউ কারো জন্য অপেক্ষা করে না (PostgreSQL 9.5 আর MySQL 8.0 থেকে)।
+
+ঝুঁকি:
+
+- **ভুলে যাওয়া।** একটা code path-এ `FOR UPDATE` না দিলে সেখানে race ফিরে আসে। কোনো error আসে না।
+- **Deadlock।** কয়েকটা row lock করলে l13-এর মতো ক্রম ঠিক রাখো (id সাজাও)।
+- **লম্বা lock।** Lock থাকে commit পর্যন্ত। ভেতরে payment gateway call করলে সবাই সেই সময় ধরে লাইনে।
+- **MongoDB-তে `FOR UPDATE` নেই।** Transaction-এর ভেতরে একই document দুজন বদলাতে গেলে একজন write conflict পায় (তখন retry), নয়তো `findOneAndUpdate` দিয়ে শর্তসহ atomic লেখা।
+
+### 4. উপায় 3: database নিজেই ধরে, automatic detection
+
+Atomic আর lock দুটোই চক্রগুলো একটার পর একটা চালায়। আরেকটা পথ: সবাইকে একসাথে চলতে দাও, আর database lost update দেখলে একজনকে abort করুক, সে retry করবে।
+
+<LessonLink id="m05-l14-snapshot-isolation" />-এর নামের গোলমালের অংশে দেখেছ: PostgreSQL-এর repeatable read, Oracle-এর serializable, আর SQL Server-এর snapshot level এটা নিজে থেকেই করে। তোমার snapshot নেওয়ার পরে কেউ row বদলে commit করলে, তুমি সেই row update করতে গেলে `40001`। MySQL InnoDB-র repeatable read করে না; কোনো কোনো গবেষক তাই বলেন MySQL-এর এই level আসলে পুরো snapshot isolation না।
+
+সুবিধা: code-এ কিছু মনে রাখতে হয় না। `FOR UPDATE` বা atomic লিখতে ভুলে গেলেও database ধরবে। শুধু `40001`-এ retry রাখতে হয় (l12-এর নিয়ম)।
+
+দাম: ভিড় বেশি হলে অনেক transaction abort আর retry করে, সব কাজ আবার।
+
+### 5. উপায় 4: compare-and-set আর optimistic locking
+
+<Term name="Optimistic Locking">ধরে নেওয়া যে সংঘাত কম হবে, তাই পড়ার সময় কোনো lock না নিয়ে লেখার সময় যাচাই করা যে data পড়ার পর থেকে বদলায়নি; বদলে থাকলে লেখা বাতিল, আবার পড়ে চেষ্টা।</Term>
+
+সবচেয়ে প্রচলিত রূপ: প্রতিটা row-এ একটা `version` column।
+
+```sql
+-- read: remember the version
+SELECT price, description, version FROM products WHERE id = 7;   -- version = 1
+
+-- write: only if nobody changed it since
+UPDATE products
+   SET price = 900, version = version + 1
+ WHERE id = 7 AND version = 1;
+```
+
+App দেখে কয়টা row বদলাল। 1 মানে ঠিক আছে। 0 মানে মাঝে কেউ বদলেছে: আবার পড়ো, আবার চেষ্টা করো, বা user-কে দেখাও।
+
+এটা l12-এর compare-and-set-এরই পূর্ণ রূপ। `version`-এর বদলে পুরোনো মানই মেলানো যায় (`WHERE stock = 5`), কিন্তু version বেশি নিরাপদ: মান ঘুরে আগের জায়গায় ফিরলেও (5 → 4 → 5) version বদলায়।
+
+**কেন lock না নিয়ে?** দুই admin-এর form খোলা থাকে মিনিটের পর মিনিট। এতক্ষণ database lock ধরে রাখা অসম্ভব: connection আটকে থাকবে, অন্য সব checkout অপেক্ষা করবে, আর admin হয়তো tab বন্ধ করে চলে গেছে। Optimistic locking-এ পড়ার সময় কিছুই আটকায় না; সংঘাত হলে শুধু দ্বিতীয় save ধরা পড়ে।
+
+**HTTP-তে একই ধারণা।** Server response-এ `ETag` header-এ resource-এর version দেয় (যেমন `"v1"`)। Client update পাঠানোর সময় `If-Match: "v1"` দেয়। Server দেখে version এখনো `v1` কিনা; না হলে লেখে না, ফেরত দেয় `412 Precondition Failed`। অনেক API একই কাজে body-তে version নিয়ে `409 Conflict` দেয়। Mongoose-এ schema-তে `optimisticConcurrency: true` দিলে `save()` নিজেই version মিলিয়ে নেয়।
+
+**একটা সাবধানতা।** Compare-and-set নিরাপদ শুধু যদি database `WHERE`-এর শর্তটা **সর্বশেষ** মানের ওপর দেখে। কোনো database যদি শর্তটা পুরোনো snapshot থেকে পড়ে, তাহলে দুজনেরই শর্ত মিলে যেতে পারে। PostgreSQL (read committed-এ অপেক্ষার পর আবার দেখে, repeatable read-এ `40001`) আর MySQL (`UPDATE` সর্বশেষ মান দেখে) দুটোতেই এটা নিরাপদ। অন্য database-এ ভরসা করার আগে পরীক্ষা করো।
+
+<AdminEditLab />
+
+### 6. Optimistic না pessimistic: ভিড় দেখে
+
+দুটোই ঠিক ফল দেয়। পার্থক্য দামে:
+
+- **Pessimistic:** কেউ retry করে না, কিন্তু সবাই লাইনে দাঁড়ায়। N জন এলে শেষজন অপেক্ষা করে N × (lock ধরে রাখার সময়)।
+- **Optimistic:** কেউ অপেক্ষা করে না, কিন্তু সংঘাত হলে কাজ বাতিল আর আবার। N জন একসাথে এলে প্রথম round-এ 1 জন জেতে, N − 1 জন আবার চালায়, তারপর N − 2... মোট attempt প্রায় N²/2।
+
+তাই নিয়ম:
+
+| অবস্থা | বেছে নাও |
+|---|---|
+| হিসাব এক statement-এ লেখা যায় | Atomic operation |
+| সংঘাত বিরল, কাজ ছোট | Optimistic (version), বা automatic detection |
+| User-এর লম্বা edit (form, document) | Optimistic, কারণ lock ধরে রাখা অসম্ভব |
+| একই row-এ বেশি ভিড়, logic জটিল | Pessimistic (`FOR UPDATE`) |
+| অনেক worker, যেকোনো একটা কাজ নিলেই চলে | `FOR UPDATE SKIP LOCKED` |
+
+<LockingLab />
+
+### 7. Replication থাকলে: lock আর compare-and-set কাজ করে না
+
+এতক্ষণের সব উপায় একটা ধারণার ওপর দাঁড়িয়ে: data-র **একটাই সর্বশেষ copy** আছে, আর সবাই সেখানেই lock নেয় বা মেলায়।
+
+কিন্তু কিছু database-এ একই data কয়েকটা machine-এ লেখা যায়, আর তারা পরে একে অপরকে বদল পাঠায় (multi-leader আর leaderless replication, <LessonLink id="m05-l21-multi-leader-replication" /> আর <LessonLink id="m05-l22-leaderless-quorum" />)। দুজন দুটো machine-এ একসাথে লিখলে কোনো একক জায়গা নেই যেখানে lock নেওয়া যায়। তাই সেখানে অন্য কৌশল:
+
+- **সব version রেখে দেওয়া (sibling)।** একসাথে আসা দুটো লেখাই রাখো, পরে app বা নিয়ম মিলিয়ে নেয়। যেমন দুই device থেকে cart-এ যোগ করা item দুটোই রাখা।
+- **Commutative operation।** যে কাজ যেকোনো ক্রমে করলে একই ফল: counter-এ যোগ করা, set-এ item যোগ করা। প্রতিটা machine নিজের ক্রমে করলেও শেষে মেলে, কিছু হারায় না।
+- **Last write wins থেকে সাবধান।** অনেক replicated database-এর default নিয়ম: যার timestamp পরে, সেটাই থাকবে, বাকিটা চুপচাপ ফেলে দাও। এটা সংজ্ঞা অনুযায়ীই lost update।
+
+এর বিস্তারিত <LessonLink id="m05-l23-concurrent-writes" />-এ।
+
+আরেকটা সম্পর্কিত প্রশ্ন: lock যদি database-এর বাইরে লাগে (একাধিক server একটা file বা বাইরের API একবারে একজনকে দিতে চায়)? সেটা distributed lock, <LessonLink id="m09-l08-distributed-locks-fencing" />-এ।
+
+## নিজে চালিয়ে দেখো
+
+1. Locking lab-এ "পড়ো-হিসাব-লেখো", 10 buyer, stock 100। কয়টা update হারাল? Stock 1 করো: কয়টা জিনিস অতিরিক্ত বিক্রি?
+2. বাকি চারটা উপায় একে একে বেছে নাও। ফল কি সবগুলোতে ঠিক? কোনটায় শেষজনের অপেক্ষা সবচেয়ে কম?
+3. "SELECT … FOR UPDATE" বেছে logic 20 থেকে 300 ms করো। শেষজনের অপেক্ষা কত বাড়ল? "Atomic UPDATE"-এ একই বদল করলে?
+4. "Version column", buyer 10 থেকে 200 করো। Database-এর attempt কত হলো? "FOR UPDATE"-এর সাথে তুলনা করো।
+5. Stock 5, buyer 100, "Version column"। Retry কত? Stock শেষ হওয়ার পর বাকিরা কী করল?
+6. Admin lab-এ "পুরো row লিখে দাও" দেখো: কার বদল হারাল? এবার "Version মিলিয়ে লেখো"।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Race আসলে কত ঘন ঘন ঘটে।** একজন merchant-এর wallet-এ গড়ে প্রতি সেকেন্ডে 2টা payment আসে, আর app পড়ো-হিসাব-লেখো ধরনে balance বাড়ায়; পড়া থেকে লেখা পর্যন্ত 10 ms। Payment এলোমেলো সময়ে আসে ধরে (Poisson আগমন, একটা **অনুমান**):
+
+<Calc
+  title="এক payment-এর 10 ms জানালায় আরেকটা payment আসার সম্ভাবনা"
+  steps={[
+    { label: 'জানালায় গড় আগমন', expression: '2 per s × 0.01 s', result: '0.02' },
+    { label: 'অন্তত একটা আসার সম্ভাবনা', expression: '1 − e^(−0.02)', result: '≈ 0.0198 ≈ 2%' },
+    { label: 'দিনে payment', expression: '2 × 86,400', result: '1,72,800' },
+    { label: 'দিনে সম্ভাব্য হারানো update', expression: '1,72,800 × 0.0198', result: '≈ 3,422' },
+  ]}
+/>
+
+প্রতি সেকেন্ডে মাত্র 2টা request, আর testing-এ প্রায় কখনো ধরা পড়বে না, কিন্তু production-এ দিনে হাজারের বেশি ভুল balance। "আমাদের traffic কম, race হবে না" কথাটা ভুল।
+
+**হিসাব 2: ভিড়ে optimistic বনাম pessimistic।** একই row-এ N জন একসাথে, প্রতিটা attempt 20 ms logic + 1 ms লেখা।
+
+<Calc
+  title="10 জন আর 200 জন"
+  steps={[
+    { label: 'FOR UPDATE, 10 জন: শেষজনের অপেক্ষা', expression: '10 × 21 ms', result: '210 ms, attempt 10' },
+    { label: 'Optimistic, 10 জন: মোট attempt', expression: '10 + 9 + … + 1 = 10 × 11 ÷ 2', result: '55 (45টা retry)' },
+    { label: 'Optimistic, 200 জন', expression: '200 × 201 ÷ 2', result: '20,100 attempt' },
+    { label: 'Atomic, 200 জন: শেষজনের অপেক্ষা', expression: '20 + 200 × 1 ms', result: '220 ms' },
+  ]}
+/>
+
+শেষজনের অপেক্ষা optimistic আর pessimistic-এ প্রায় একই (প্রতি round-এ একজন), কিন্তু optimistic-এ database 200 জনের জন্য 20,100টা কাজ করে, যার 19,900টা ফেলে দেয়। ভিড়ে optimistic database-কে শেষ করে দেয়।
+
+**হিসাব 3: SKIP LOCKED-এর লাভ।** 10টা worker, প্রতিটা job-এ 200 ms।
+
+<Calc
+  title="Job queue: শুধু FOR UPDATE বনাম FOR UPDATE SKIP LOCKED"
+  steps={[
+    { label: 'শুধু FOR UPDATE: সবাই একই প্রথম job-এর lock-এ লাইনে', expression: '1 ÷ 0.2 s', result: '≈ 5 job/s, যেন একটাই worker' },
+    { label: 'SKIP LOCKED: প্রত্যেকে আলাদা job', expression: '10 ÷ 0.2 s', result: '50 job/s' },
+  ]}
+/>
+
+একটা শব্দ যোগ করে 10 গুণ। (বাস্তবে আলাদা queue system-এর কারণ আর তুলনা M07-এ।)
+
+**হিসাব 4: একটা hot row-এর সর্বোচ্চ গতি।** Lock যতক্ষণ ধরে রাখা হয়, row ততক্ষণ আর কারো না।
+
+<Calc
+  title="Flash sale-এর এক product row: প্রতি সেকেন্ডে কতটা কেনা"
+  steps={[
+    { label: 'Atomic UPDATE, lock ≈ 1 ms', expression: '1,000 ÷ 1', result: '≈ 1,000/s' },
+    { label: 'FOR UPDATE, ভেতরে 20 ms logic', expression: '1,000 ÷ 21', result: '≈ 47.6/s' },
+  ]}
+/>
+
+প্রায় 21 গুণ পার্থক্য। তাই flash sale-এ logic আগে সেরে, শেষে শুধু atomic লেখা।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Coupon-এর শেষ ব্যবহার: lock নেই, ধরে ফেলা, আগে lock"
+  code={couponCode}
+  input={couponInput}
+  output={couponOutput}
+  python={couponPython}
+>
+
+- **Input:** coupon EID100, সর্বোচ্চ 100, ব্যবহার 99; দুটো connection একসাথে apply করে।
+- **Transaction ছাড়া:** `used` = 100, কিন্তু redemption 2টা। Coupon আসলে 101 বার ব্যবহার হয়েছে, counter বলছে 100।
+- **পড়ে তারপর লেখা, transaction-এ:** B-এর লেখা আটকে গেল (পুরোনো snapshot থেকে লেখা যায় না), B retry করে 100 দেখে থামল। Redemption 1।
+- **আগে lock (BEGIN IMMEDIATE):** B শুরুই করতে পারল না, A শেষ হলে 100 দেখল। Redemption 1।
+
+কোথায় লাগে: coupon, seat, শেষ stock: যেখানে "এখনো বাকি আছে কিনা" দেখে তারপর লিখতে হয়, আর শর্তটা এক statement-এ লেখা কঠিন।
+
+</CodeSample>
+
+<CodeSample
+  title="2. দুই admin: পুরো row save বনাম version column"
+  code={optimisticCode}
+  input={optimisticInput}
+  output={optimisticOutput}
+  python={optimisticPython}
+>
+
+- **Input:** product 7, দাম 1,000, version 1; A দাম 900 করে, B বর্ণনা বদলায়, দুজনেই version 1 দেখে form খুলেছিল।
+- **পুরো row save:** শেষে দাম 1,000, বর্ণনা নতুন। A-এর বদল নেই, কেউ জানে না।
+- **Version check:** A-এর save 1 row বদলায় (version 2)। B-এর save 0 row: conflict। B নতুন করে পড়ে নিজের বদল বসায়, version 3। দুটো বদলই আছে।
+
+কোথায় লাগে: যেকোনো edit form বা update API, যেখানে user data দেখে কিছুক্ষণ পর save করে। ORM-এ "পুরো object save" দেখলে ভাবো, এটা কার বদল মুছতে পারে।
+
+</CodeSample>
+
+<CodeSample
+  title="3. ভিড় বাড়লে: atomic, FOR UPDATE আর optimistic"
+  code={contentionCode}
+  input={contentionInput}
+  output={contentionOutput}
+  python={contentionPython}
+>
+
+- **Input:** 2, 10, 50, 200 জন একই row-এ একসাথে; প্রতিটা attempt 20 ms logic + 1 ms লেখা।
+- **Atomic:** শেষজনের অপেক্ষা 22 থেকে 220 ms।
+- **FOR UPDATE:** 42 থেকে 4,200 ms, কিন্তু attempt ঠিক N।
+- **Optimistic:** একই অপেক্ষা, কিন্তু attempt 3 থেকে 20,100।
+
+কোথায় লাগে: কোন locking বেছে নেবে সেই সিদ্ধান্তে: আগে মাপো একই row-এ একসাথে কতজন আসে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Lost update আটকানোর চার উপায়"
+  rows={[
+    {
+      option: 'Atomic operation',
+      benefits: 'সবচেয়ে দ্রুত, retry নেই, ভুল করার জায়গা কম; lock থাকে শুধু লেখার মুহূর্তে।',
+      costs: 'শুধু database-এ এক statement-এ লেখা যায় এমন হিসাবে।',
+      chooseWhen: 'Counter, stock, balance, array-তে যোগ: যেখানেই সম্ভব।',
+    },
+    {
+      option: 'Pessimistic (SELECT … FOR UPDATE)',
+      benefits: 'যেকোনো app logic চালানো যায়; ভিড়েও কাজ নষ্ট হয় না; SKIP LOCKED দিয়ে queue।',
+      costs: 'অপেক্ষা, deadlock-এর ঝুঁকি, ভুলে গেলে race; লম্বা লেখা সবাইকে আটকায়।',
+      chooseWhen: 'একই row-এ বেশি ভিড়, জটিল নিয়ম, ছোট transaction।',
+    },
+    {
+      option: 'Automatic detection (PostgreSQL repeatable read)',
+      benefits: 'Code-এ বাড়তি কিছু লাগে না; ভুলে যাওয়ার ঝুঁকি নেই।',
+      costs: 'ভিড়ে অনেক abort আর retry; MySQL-এ নেই।',
+      chooseWhen: 'সংঘাত বিরল, আর database সমর্থন করে।',
+    },
+    {
+      option: 'Optimistic (version column, ETag)',
+      benefits: 'পড়ায় কোনো lock নেই; মিনিটের পর মিনিট খোলা form-এও কাজ করে; HTTP-তে স্বাভাবিক।',
+      costs: 'ভিড়ে retry প্রায় N²/2; conflict হলে user-কে কী দেখাবে তা ঠিক করতে হয়।',
+      chooseWhen: 'User-এর লম্বা edit, admin panel, সংঘাত কম এমন API।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **E-commerce:** stock আর coupon-এ atomic বা `FOR UPDATE`; product edit-এ version column।
+- **Booking system:** seat বা room-এর row-এ `FOR UPDATE`, অথবা unique constraint দিয়ে একই seat দুবার না (<LessonLink id="m05-l16-write-skew-phantoms" />-এ আরও)।
+- **Job queue PostgreSQL-এ:** `FOR UPDATE SKIP LOCKED` (অনেক জনপ্রিয় Node.js আর Ruby queue library এভাবেই কাজ করে)।
+- **REST API:** `ETag` আর `If-Match`, বা body-তে `version` আর `409 Conflict`।
+- **Redis:** counter আর leaderboard-এ `INCR` আর `ZINCRBY`; কয়েক ধাপের হিসাব লাগলে Lua script, যেটা পুরোটা একবারে চলে।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ। Traffic কম হলেও হিসাব 1 দেখায় race ঘটে। তিনটা অভ্যাস এখনই: সংখ্যা বদলাতে atomic update, admin বা user edit-এ version column, আর ORM-এর "পড়ো, বদলাও, save" দেখলে সন্দেহ।
+
+## সাধারণ ভুল
+
+1. **ORM-এ `obj.count += 1; obj.save()`।** দেখতে নিরীহ, আসলে read-modify-write। ORM-এর increment বা atomic update ব্যবহার করো।
+2. **`FOR UPDATE` এক জায়গায় দেওয়া, আরেক জায়গায় ভুলে যাওয়া।** একই row যে সব code path বদলায়, সবগুলোতে একই নিয়ম লাগে।
+3. **Transaction ছাড়া `FOR UPDATE`।** Autocommit-এ lock statement শেষেই ছেড়ে যায়, কোনো লাভ নেই।
+4. **ভিড়ের জায়গায় optimistic।** Flash sale-এ version check মানে হাজার হাজার retry; database কাজের চেয়ে বাতিল কাজে ব্যস্ত।
+5. **Version check-এ rowCount না দেখা।** `UPDATE … WHERE version = $1` চালালে, কিন্তু 0 row বদলালো কিনা দেখলে না: conflict চুপচাপ হারিয়ে গেল।
+6. **Replicated database-এ last write wins-এর ওপর ভরসা।** Default-এ চুপচাপ লেখা ফেলে দেয়; counter বা cart-এ data হারায়।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Lost update আসে read-modify-write থেকে: সংখ্যা বদল, document-এর array-তে যোগ, পুরো form save।',
+    'প্রথম পছন্দ atomic operation (x = x + 1, $inc, $push, INCR); ORM-এর "পড়ো, বদলাও, save" এড়াও।',
+    'Pessimistic: SELECT … FOR UPDATE পড়ার সময়ই lock নেয়, অন্যরা অপেক্ষা করে; NOWAIT, SKIP LOCKED দিয়ে queue। ভিড় আর জটিল logic-এ ভালো।',
+    'Optimistic: version column বা ETag/If-Match, লেখার সময় যাচাই, 0 row মানে conflict; লম্বা user edit আর কম ভিড়ে ভালো, ভিড়ে retry প্রায় N²/2।',
+    'PostgreSQL-এর repeatable read নিজে lost update ধরে (40001), MySQL-এরটা না। Replication-এ lock আর CAS খাটে না: sibling, commutative operation, আর last write wins-এর বিপদ।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণের সব সমস্যায় দুজন **একই row** লিখছিল, তাই lock বা version দিয়ে ধরা গেছে। কিন্তু ধরো তোমার delivery-র নিয়ম "একটা time slot-এ সর্বোচ্চ 3টা delivery"। Slot-এ এখন 2টা। দুজন customer একসাথে checkout করল; দুজনেই গুনে দেখল "2টা, জায়গা আছে", দুজনেই নিজের **নতুন** order row লিখল। আলাদা row, কোনো সংঘাত নেই, কোনো lock লাগেনি, আর slot-এ এখন 4টা। Snapshot isolation-ও এটা ধরে না। এবার সেই সূক্ষ্ম race।
+
+পরের lesson: <LessonLink id="m05-l16-write-skew-phantoms" />।

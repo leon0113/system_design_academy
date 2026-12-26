@@ -1,0 +1,343 @@
+import { HashCostLab, LogStoreLab } from './diagrams';
+import { compactionCode, compactionInput, compactionOutput, compactionPython, hashindexCode, hashindexInput, hashindexOutput, hashindexPython, simplestCode, simplestInput, simplestOutput, simplestPython } from './code';
+
+## আজকের সমস্যা
+
+এ পর্যন্ত database ছিল একটা কালো বাক্স। তুমি data দাও, পরে চাইলে ফেরত পাও। আগের lesson-গুলোতে বারবার শুনেছ: "key দিয়ে খোঁজা মুহূর্তে", "index থাকলে পুরো table পড়তে হয় না", "লেখা append হয়"। কিন্তু ভেতরে কী হয়, তা দেখোনি।
+
+কেন জানা দরকার? তুমি নিজে database engine লিখবে না। কিন্তু তোমাকে বাছতে হবে কোন database তোমার কাজের ধরনে ভালো, কোন column-এ index দেবে, আর production-এ কোনো একদিন disk ভরে যাওয়া বা restart-এর পরে দশ মিনিট ধীর থাকার কারণ বুঝতে হবে। এগুলো ভেতরের গঠন না জানলে অনুমান ছাড়া কিছু না।
+
+প্রশ্ন: **একটা database disk-এ data কীভাবে রাখে, যাতে লেখা দ্রুত হয় আর কোটি record-এর মধ্যে একটা key-ও মুহূর্তে পাওয়া যায়?** আজ শূন্য থেকে একটা database বানাব, প্রতিটা ধাপে দেখব কোথায় ভাঙে, আর ঠিক করব।
+
+## এক লাইনে উত্তর
+
+সবচেয়ে সরল কার্যকর নকশা: প্রতিটা লেখা একটা file-এর **শেষে যোগ করো** (append-only log), আর memory-তে একটা **hash map** রাখো যেটা বলে কোন key-র শেষ মান file-এর কোন byte-এ আছে। File বড় হলে টুকরো (segment) করো আর পুরোনো টুকরো থেকে বাতিল মান ফেলে দাও (compaction)। এভাবে লেখা আর key দিয়ে পড়া দুটোই দ্রুত; দাম হলো সব key memory-তে ধরতে হয়, আর key-র range ধরে খোঁজা যায় না।
+
+## সহজ উদাহরণ
+
+পাড়ার দোকানের বাকির খাতা। কেউ বাকি নিলে বা শোধ করলে দোকানদার পুরোনো লাইন কেটে নতুন লেখে না, খাতার **শেষে** একটা নতুন লাইন লেখে: "রহিম, বাকি 850"। লেখা খুব দ্রুত, কারণ শুধু শেষ পাতায় যেতে হয়।
+
+কিন্তু "রহিমের এখন কত বাকি?" জানতে শেষ থেকে উল্টো দিকে খুঁজতে হয়, রহিমের শেষ লাইন না পাওয়া পর্যন্ত। খাতা মোটা হলে এটা অনেক সময়। তাই বুদ্ধিমান দোকানদার মাথায় (বা একটা আলাদা কাগজে) রাখে: "রহিমের শেষ লাইন 47 নম্বর পাতায়"। এটাই index।
+
+খাতা ভরে গেলে নতুন খাতা শুরু হয়। মাঝে মাঝে পুরোনো খাতাগুলো থেকে প্রত্যেকের শুধু শেষ বাকিটা একটা পরিষ্কার খাতায় তুলে নেওয়া হয়, পুরোনোগুলো ফেলে দেওয়া হয়। এটাই compaction।
+
+উদাহরণ কোথায় মেলে না: দোকানদারের মাথার হিসাব ঘুম থেকে উঠেও থাকে, কিন্তু server বন্ধ হলে memory-র hash map পুরো মুছে যায় (অংশ 7)। আর খাতায় অর্ধেক লেখা লাইন মানুষ চিনতে পারে, computer-কে তার জন্য আলাদা ব্যবস্থা লাগে।
+
+## ধাপে ধাপে
+
+### 1. দুই function-এর database
+
+পৃথিবীর সবচেয়ে সরল key-value database, দুটো function:
+
+```ts
+function dbSet(key: string, value: string) {
+  appendFileSync('database', `${key},${value}\n`); // always add to the end
+}
+
+function dbGet(key: string) {
+  let value = null;
+  for (const line of readFileSync('database', 'utf8').split('\n')) {
+    const [k, v] = splitOnce(line, ',');
+    if (k === key) value = v; // keep the last match
+  }
+  return value;
+}
+```
+
+`dbSet` প্রতিবার file-এর শেষে একটা লাইন যোগ করে। একই key দুবার লিখলে পুরোনো লাইন মোছে না; দুটোই থাকে, আর `dbGet` **শেষ** মিলটা নেয়। Code sample 1-এ cricket bat-এর দাম 2500 থেকে 2300 হলে file-এ দুটো লাইনই থাকে।
+
+এই ধরনের file-এর নাম <Term name="Log">শুধু শেষে যোগ হয় এমন record-এর ধারা (append-only); পুরোনো record কখনো বদলায় না। Server-এর লেখা "application log"-এর চেয়ে বড় অর্থে: machine-এর পড়ার জন্য যেকোনো record-এর ক্রম।</Term> শুনতে খেলনা মনে হলেও আসল database-এর ভেতরে, Kafka-তে, replication-এ, সব জায়গায় log আছে; এই course-এ বারবার দেখবে।
+
+### 2. কোথায় ভাঙে
+
+`dbSet` খুব দ্রুত: file-এর শেষে লেখা computer-এর সবচেয়ে সস্তা লেখা। File যত বড়ই হোক, একটা লাইন যোগ করতে একই সময়।
+
+`dbGet` ভয়ানক। প্রতিবার পুরো file শুরু থেকে শেষ পর্যন্ত পড়ে। Code sample 1-এ:
+
+- 1,000 record: 1,001 লাইন পড়া
+- 10,000 record: 10,001 লাইন
+- 1,00,000 record: 1,00,001 লাইন
+
+Record দ্বিগুণ হলে খোঁজার সময়ও দ্বিগুণ। 1 কোটি record-এ প্রতিটা `dbGet` প্রায় 1 সেকেন্ড (হিসাব 1)। প্রতি সেকেন্ডে শত শত request-এ এটা অচল।
+
+### 3. Index: পাশে রাখা একটা পথনির্দেশ
+
+সমাধানের নাম index: মূল data থেকে বানানো একটা আলাদা গঠন, যা বলে দেয় কোথায় খুঁজতে হবে। এই শব্দ তুমি <LessonLink id="m03-l06-pagination" />-এ প্রথম দেখেছ। তিনটা জিনিস মনে রাখো:
+
+1. **Index মূল data-কে বদলায় না।** Index যোগ বা মুছলে query-র উত্তর একই থাকে, শুধু গতি বদলায়।
+2. **প্রতিটা index লেখাকে ধীর করে।** প্রতিবার data লিখলে index-ও update করতে হয়। শুধু শেষে যোগ করার চেয়ে দ্রুত লেখা আর হয় না, তাই যেকোনো index মানে লেখায় বাড়তি কাজ।
+3. **তাই database নিজে সব কিছুতে index দেয় না।** কোন column-এ index লাগবে, তা তুমি ঠিক করো, তোমার app কোন প্রশ্ন বেশি করে সেটা জেনে।
+
+এই trade-off (পড়া দ্রুত, লেখা একটু ধীর) পুরো storage জগতের মূল কথা।
+
+### 4. Hash index: key থেকে byte-এর ঠিকানা
+
+প্রায় সব programming language-এ hash map আছে: JavaScript-এর `Map`, Python-এর `dict`। Key দিলে মুহূর্তে মান। তাহলে disk-এর data-র জন্যও একটা hash map রাখি না কেন?
+
+<Term name="Hash Index">Memory-তে রাখা একটা hash map, যেখানে প্রতিটা key-র পাশে লেখা থাকে data file-এর কোন byte থেকে তার শেষ record শুরু (byte offset); খুঁজতে hash map দেখে সোজা সেই জায়গায় গিয়ে একটা record পড়া হয়।</Term>
+
+কীভাবে চলে:
+
+- **লেখার সময়:** record file-এর শেষে যোগ করো। যোগ করার আগে file-এর মাপই হলো নতুন record-এর offset। Hash map-এ `key → offset` বসাও (পুরোনো থাকলে বদলে দাও)।
+- **পড়ার সময়:** hash map থেকে offset নাও, file-এর সেই byte-এ যাও (seek), একটা record পড়ো। পুরো file না।
+
+Code sample 2-এ 1,00,000 product-এর 3.5 MB file-এ `product:5` খুঁজতে পড়া হয়েছে মাত্র 33 byte, offset 3,578,619 থেকে।
+
+শুনতে খুব সরল, কিন্তু এটা আসল কাজের নকশা। Riak database-এর Bitcask storage engine ঠিক এটাই করে। আর এটা সবচেয়ে মানায় যেখানে **key কম, কিন্তু প্রতিটা key খুব ঘন ঘন বদলায়**: যেমন প্রতিটা product-এর view count। 50,000 product, কিন্তু দিনে 20 লাখ view। সব key memory-তে আরামে ধরে, আর প্রতিটা view একটা সস্তা append।
+
+### 5. Disk একদিন ভরে যাবে: segment আর compaction
+
+শুধু append করলে file চিরকাল বাড়ে। একটা product-এর view 547 বার বাড়লে 547টা record, যার 546টাই বাতিল।
+
+সমাধান দুই ধাপে:
+
+**1. Segment-এ ভাগ।** <Term name="Segment">Log-এর একটা নির্দিষ্ট মাপের টুকরো, একটা আলাদা file; ভরে গেলে বন্ধ (frozen) করে আর কখনো বদলানো হয় না, নতুন লেখা যায় পরের segment-এ।</Term> প্রতিটা segment-এর নিজের hash map।
+
+**2. Compaction আর merge।** <Term name="Compaction">পুরোনো segment থেকে বাতিল record (একই key-র আগের মান, মুছে ফেলা key) ফেলে দিয়ে শুধু প্রতিটা key-র শেষ মান রেখে নতুন, ছোট segment বানানো।</Term> একসাথে কয়েকটা segment মিলিয়েও (merge) একটা বানানো যায়।
+
+Frozen segment কখনো বদলায় না, তাই compaction পুরোনোগুলো ছোঁয় না। নতুন একটা file-এ লেখে, background thread-এ, আর এর মধ্যেও পুরোনো segment থেকে পড়া আর active segment-এ লেখা চলতে থাকে। শেষ হলে পড়া নতুন segment-এ সরিয়ে নেয়, তারপর পুরোনো file মুছে দেয়।
+
+**খোঁজা এখন কীভাবে:** সবচেয়ে নতুন segment-এর hash map আগে দেখো; না পেলে তার আগেরটা; এভাবে। Merge segment-এর সংখ্যা কম রাখে, তাই খুব বেশি hash map দেখতে হয় না।
+
+Code sample 3-এ 26,868টা view record (6টা segment, 392,783 byte) compaction-এর পরে 2টা segment আর 1,917টা record (28,391 byte), আর সব 50টা product-এর মান হুবহু একই।
+
+### 6. মুছবে কীভাবে: tombstone
+
+File শুধু append-only, তাহলে একটা key মুছবে কীভাবে? পুরোনো record-এ হাত দেওয়া যাবে না।
+
+উত্তর: একটা বিশেষ record যোগ করো যেটা বলে "এই key মুছে ফেলা হয়েছে"। এর নাম <Term name="Tombstone">একটা key মুছে ফেলা হয়েছে বোঝাতে log-এ যোগ করা বিশেষ record; খুঁজলে আগে এটা পাওয়া যায় তাই উত্তর "নেই", আর compaction এটা দেখে ওই key-র সব পুরোনো মান ফেলে দেয়।</Term> (কবরের ফলকের মতো: মানুষটা নেই, কিন্তু ফলকটা জানায়।)
+
+খুঁজলে নতুন segment আগে দেখা হয়, তাই tombstone আগে পাওয়া যায়, আর উত্তর "নেই", যদিও পুরোনো segment-এ পুরোনো মান এখনো পড়ে আছে। Compaction-এর সময় tombstone আর তার আড়ালের সব পুরোনো মান একসাথে ফেলে দেওয়া হয়। Code sample 3-এ `product:13` সরানো হয়েছে; compaction-এর আগে tombstone-এর কারণে `null`, পরে record-টাই নেই।
+
+এবার নিচের lab-এ পুরো ব্যাপারটা নিজে চালাও: view যোগ, মুছে ফেলা, compaction, আর পরের অংশের crash।
+
+<LogStoreLab />
+
+### 7. Crash হলে কী হয়
+
+আসল database-কে আরও তিনটা বিপদ সামলাতে হয়।
+
+**1. Hash map হারিয়ে যায়।** Server restart হলে memory খালি। Segment file disk-এ ঠিক আছে, কিন্তু কোন key কোথায়, জানা নেই। উপায়: প্রতিটা segment শুরু থেকে শেষ পর্যন্ত পড়ে আবার hash map বানানো। Segment বড় হলে এতে অনেক সময় লাগে, আর তখন server কাজ করতে পারে না (হিসাব 5)। Bitcask এর জন্য প্রতিটা segment-এর hash map-এর একটা snapshot disk-এ রাখে (শুধু key আর offset), যা পুরো data-র চেয়ে অনেক ছোট আর দ্রুত পড়া যায়।
+
+**2. অর্ধেক লেখা record।** Record লেখার ঠিক মাঝখানে বিদ্যুৎ চলে গেলে file-এর শেষে একটা ভাঙা record থাকে। Recovery এটাকে ঠিক record ভাবলে ভুল data ফেরত দেবে। উপায়: প্রতিটা record-এর সাথে একটা <Term name="Checksum">Data থেকে হিসাব করা একটা ছোট সংখ্যা (যেমন CRC32), যা data-র সাথে রাখা হয়; পরে আবার হিসাব করে না মিললে বোঝা যায় data ভাঙা বা অসম্পূর্ণ।</Term> রাখা। Code sample 2-এ crash-এর পর 20 byte-এর একটা ভাঙা record checksum না মেলায় বাদ গেছে, আর `product:5`-এর আগের সঠিক মান ফিরে এসেছে।
+
+**3. একসাথে অনেক লেখা।** Record কঠোরভাবে একটার পর একটা যোগ হয়, তাই সাধারণ নকশায় **লেখার thread একটাই**। Frozen segment কখনো বদলায় না, তাই **পড়া অনেক thread একসাথে** করতে পারে, কোনো lock ছাড়াই।
+
+### 8. Overwrite না করে append কেন?
+
+প্রথম দেখায় append-only অপচয় মনে হয়: পুরোনো মানের জায়গায় নতুনটা লিখে দিলেই তো হয়। কিন্তু append-এর তিনটা বড় সুবিধা:
+
+1. **পরপর লেখা এলোমেলো লেখার চেয়ে অনেক দ্রুত।** Hard disk-এ প্রতিটা এলোমেলো জায়গায় যেতে প্রায় 10 ms (<LessonLink id="m01-l08-estimation-numbers" section="5. Latency ladder: কোন কাজে কত সময়" />)। 1 লাখ record জায়গায় জায়গায় বদলাতে প্রায় 17 মিনিট; শেষে পরপর লিখলে এক সেকেন্ডের ভগ্নাংশ (হিসাব 4)। SSD-তেও পরপর লেখা ভালো, যদিও পার্থক্য কম।
+2. **Crash অনেক নিরাপদ।** জায়গায় লেখার মাঝে crash হলে record-এর অর্ধেক পুরোনো, অর্ধেক নতুন: দুটোর কোনোটাই না। Append-এ পুরোনো record অক্ষত থাকে; বড়জোর শেষের নতুনটা ভাঙা, যা checksum ধরে ফেলে।
+3. **File টুকরো টুকরো হয় না।** জায়গায় লিখতে গেলে নতুন মান বড় হলে জায়গা হয় না, অন্য কোথাও সরাতে হয়, ফাঁকা গর্ত তৈরি হয়। Merge প্রতিবার পরিষ্কার, পাশাপাশি নতুন file বানায়।
+
+### 9. Hash index-এর সীমা
+
+দুটো বড় সীমা, যা পরের lesson-এর দিকে নিয়ে যায়:
+
+1. **সব key memory-তে ধরতে হয়।** 1 কোটি key-তে hash map প্রায় 780 MB, ঠিক আছে। 50 কোটি key-তে প্রায় 39 GB (হিসাব 2)। Disk-এ hash map রাখা যায় তাত্ত্বিকভাবে, কিন্তু ভালো চলে না: hash-এর স্বভাবই এলোমেলো জায়গায় পড়া, ভরে গেলে বড় করা ব্যয়বহুল, আর একই ঘরে দুটো key পড়লে (collision) জটিল যুক্তি লাগে।
+2. **Range query চলে না।** "`order:20261201` থেকে `order:20261231` পর্যন্ত সব key" চাইলে hash map সাহায্য করে না, কারণ hash পাশাপাশি key-কে এলোমেলো জায়গায় পাঠায়। প্রতিটা সম্ভাব্য key আলাদা করে খুঁজতে হবে।
+
+নিচের lab-এ দেখো কোন মাপে hash map আর memory-তে ধরে না।
+
+<HashCostLab />
+
+## নিজে চালিয়ে দেখো
+
+উপরে দুটো lab।
+
+1. প্রথম lab-এ p7-এর view তিনবার বাড়াও। কয়টা নতুন record হলো? পুরোনো p7-এর record-গুলো কি মুছে গেল?
+2. p3 খোঁজো। কয়টা hash map দেখতে হলো, আর কেন p7-এর চেয়ে বেশি?
+3. "p3 মুছে দাও" চাপো, তারপর p3 খোঁজো। উত্তর কী, আর পুরোনো p3-এর record কি এখনো আছে?
+4. কয়েকটা view যোগ করে "Compact + merge" চাপো। মোট record কত থেকে কত হলো? p3-এর tombstone কোথায় গেল?
+5. "Crash" চাপো, তারপর p7 খোঁজো। তারপর "Recover"। কয়টা record পড়তে হলো?
+6. দ্বিতীয় lab-এ 1 কোটি key আর 16 GB RAM-এ hash map ধরে? 50 কোটি key-তে? Key-এর মাপ 100 byte করলে কী হয়?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: index ছাড়া একটা খোঁজা।** 1 কোটি record, প্রতিটা 100 byte। SSD একটানা প্রায় 1 GB প্রতি সেকেন্ডে পড়ে (M01-এর ladder: পরপর 1 MB প্রায় 1 ms)।
+
+<Calc
+  title="dbGet: পুরো file পড়া"
+  steps={[
+    { label: 'File-এর মাপ', expression: '1,00,00,000 × 100 byte', result: '1,00,00,00,000 byte = 1 GB' },
+    { label: 'একটা খোঁজা', expression: '1 GB ÷ 1 GB প্রতি সেকেন্ড', result: '1 সেকেন্ড' },
+    { label: 'প্রতি সেকেন্ডে 500টা খোঁজা চাইলে', expression: '500 × 1 সেকেন্ড', result: '500 সেকেন্ডের পড়া, প্রতি সেকেন্ডে' },
+  ]}
+/>
+
+অসম্ভব: এক সেকেন্ডে 500 সেকেন্ডের কাজ। Hash index দিয়ে প্রতিটা খোঁজা একটা ছোট disk read, SSD-তে প্রায় 100 µs।
+
+**হিসাব 2: hash map-এর memory।** প্রতি key-তে key-এর byte + 8 byte offset + প্রায় 50 byte map-এর নিজের খরচ (অনুমান)।
+
+<Calc
+  title="Key-এর সংখ্যা বনাম memory, key 20 byte"
+  steps={[
+    { label: 'প্রতি key', expression: '20 + 8 + 50', result: '78 byte' },
+    { label: '1 কোটি key', expression: '1,00,00,000 × 78', result: '78,00,00,000 byte = 780 MB' },
+    { label: '50 কোটি key', expression: '50,00,00,000 × 78', result: '39,00,00,00,000 byte = 39 GB' },
+  ]}
+/>
+
+780 MB যেকোনো server-এ ধরে। 39 GB-র জন্য বিশাল RAM লাগবে, আর সংখ্যা বাড়তেই থাকবে।
+
+**হিসাব 3: compaction কতটা বাঁচায়।** 50,000 product, দিনে 20 লাখ view, প্রতিটা record প্রায় 30 byte (`product:12345,547` আর newline)।
+
+<Calc
+  title="View counter-এর log"
+  steps={[
+    { label: 'প্রতিদিন', expression: '20,00,000 × 30 byte', result: '6,00,00,000 byte = 60 MB' },
+    { label: '30 দিন, compaction ছাড়া', expression: '60 MB × 30', result: '1,800 MB = 1.8 GB' },
+    { label: 'Compaction-এর পরে (প্রতি product একটা record)', expression: '50,000 × 30 byte', result: '15,00,000 byte = 1.5 MB' },
+    { label: 'অনুপাত', expression: '1,800 MB ÷ 1.5 MB', result: '1,200 গুণ ছোট' },
+  ]}
+/>
+
+**হিসাব 4: কেন append।** Hard disk, 1 লাখ record, প্রতিটা 100 byte। এলোমেলো জায়গায় যেতে প্রায় 10 ms; পরপর লেখা প্রায় 150 MB প্রতি সেকেন্ড (অনুমান)।
+
+<Calc
+  title="জায়গায় বদলানো বনাম শেষে যোগ"
+  steps={[
+    { label: 'জায়গায় বদলানো', expression: '1,00,000 × 10 ms', result: '10,00,000 ms = 1,000 s ≈ 16.7 মিনিট' },
+    { label: 'মোট data', expression: '1,00,000 × 100 byte', result: '1,00,00,000 byte = 10 MB' },
+    { label: 'শেষে পরপর লেখা', expression: '10 MB ÷ 150 MB প্রতি সেকেন্ড', result: '≈ 0.067 s = 67 ms' },
+  ]}
+/>
+
+**হিসাব 5: restart-এর পরে কতক্ষণ অপেক্ষা।** 100 GB segment file, SSD 1 GB প্রতি সেকেন্ড। 1 কোটি key, প্রতি key-র snapshot-এ 20 byte key + 8 byte offset।
+
+<Calc
+  title="Hash map আবার বানানো"
+  steps={[
+    { label: 'সব segment পড়ে', expression: '100 GB ÷ 1 GB প্রতি সেকেন্ড', result: '100 সেকেন্ড' },
+    { label: 'Snapshot-এর মাপ', expression: '1,00,00,000 × 28 byte', result: '28,00,00,000 byte = 280 MB' },
+    { label: 'Snapshot থেকে', expression: '280 MB ÷ 1 GB প্রতি সেকেন্ড', result: '0.28 সেকেন্ড' },
+  ]}
+/>
+
+প্রায় দুই মিনিট server বন্ধ থাকা বনাম এক সেকেন্ডের এক-চতুর্থাংশ। এজন্যই snapshot।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. সবচেয়ে সরল database: append আর পুরো file পড়া"
+  code={simplestCode}
+  input={simplestInput}
+  output={simplestOutput}
+  python={simplestPython}
+>
+
+- **Input:** তিনটা `dbSet`, যার একটা দাম বদল; তারপর 1,000, 10,000 আর 1,00,000 record-এর file।
+- **File-এর ভেতর:** `product:7`-এর দুটো লাইনই আছে; `dbGet` শেষটা দেয় (দাম 2300)।
+- **বড় হলে:** প্রতিটা `dbGet` file-এর সব লাইন পড়ে: 1,001, 10,001, 1,00,001। File-এর মাপ আর পড়ার কাজ একসাথে বাড়ে।
+
+কোথায় লাগে: সরাসরি না। কিন্তু Node.js-এ যেকোনো "JSON file-এ data রাখি, প্রতিবার পুরোটা পড়ি" প্রকল্প ঠিক এই সমস্যায় পড়ে, data বাড়ার দিন।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Hash index, checksum আর crash recovery"
+  code={hashindexCode}
+  input={hashindexInput}
+  output={hashindexOutput}
+  python={hashindexPython}
+>
+
+- **Input:** 1,00,000 product-এর record, প্রতিটা `crc32 \t key \t value`; তারপর `product:5` দুবার বদল।
+- **খোঁজা:** hash map-এ 1,00,000 key; `product:5`-এর জন্য offset 3,578,619-এ গিয়ে মাত্র 33 byte পড়া।
+- **Crash:** একটা record-এর প্রথম 20 byte লেখা হয়ে বন্ধ, hash map মুছে গেছে; তখন খুঁজলে `null`।
+- **Recovery:** পুরো log পড়ে 1,00,002টা ঠিক record দিয়ে hash map আবার বানানো; ভাঙা record checksum না মেলায় কেটে ফেলা; `product:5` আবার `{"views":121}`।
+
+কোথায় লাগে: Redis-এর append-only file (AOF) আর তার recovery, PostgreSQL আর MySQL-এর write-ahead log (পরের lesson-গুলোতে), যেকোনো upload বা job-এর অগ্রগতির log।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Segment, tombstone আর compaction"
+  code={compactionCode}
+  input={compactionInput}
+  output={compactionOutput}
+  python={compactionPython}
+>
+
+- **Input:** 50টা product-এ 27,000টা view event; প্রতিটা event নতুন count append করে; segment প্রতি 5,000 record।
+- **আগে:** 6টা segment, 26,868 record (একটা সরানো product-এর পরের view বাদ গেছে), 392,783 byte। `product:7` সবচেয়ে নতুন segment-এ, তাই একটাই hash map দেখা।
+- **Tombstone:** `product:13` সরানো হয়েছে; খুঁজলে `null`।
+- **পরে:** frozen 5টা segment মিলে একটা, প্রতি product একটা record; সাথে active segment। মোট 1,917 record, 28,391 byte। সব মান অপরিবর্তিত, আর `product:13`-এর কোনো চিহ্ন নেই।
+
+কোথায় লাগে: Kafka-র log compaction (প্রতি key-র শেষ মান রাখা), Redis-এর AOF rewrite, আর পরের lesson-এর LSM-tree-র compaction।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Data কীভাবে রাখবে আর খুঁজবে"
+  rows={[
+    {
+      option: 'শুধু log, index ছাড়া',
+      benefits: 'লেখা সবচেয়ে দ্রুত আর সরল; crash-এ নিরাপদ।',
+      costs: 'প্রতিটা খোঁজা পুরো file পড়ে; file চিরকাল বাড়ে।',
+      chooseWhen: 'শুধু লিখে রাখা, পরে একবারে পুরোটা পড়া: audit log, event-এর ধারা।',
+    },
+    {
+      option: 'Log + in-memory hash index (Bitcask ধাঁচ)',
+      benefits: 'লেখা append-এর মতো দ্রুত; key দিয়ে পড়া একটা disk read; segment আর compaction-এ disk নিয়ন্ত্রণে।',
+      costs: 'সব key memory-তে ধরতে হয়; range query নেই; restart-এ hash map আবার বানাতে হয়।',
+      chooseWhen: 'Key তুলনামূলক কম, প্রতিটা key খুব ঘন ঘন বদলায়: counter, session, শেষ অবস্থা।',
+    },
+    {
+      option: 'জায়গায় overwrite',
+      benefits: 'প্রতি key একটা জায়গা, বাতিল copy নেই, compaction লাগে না।',
+      costs: 'এলোমেলো লেখা ধীর; মাঝপথে crash-এ অর্ধেক পুরোনো অর্ধেক নতুন; file-এ ফাঁকা গর্ত।',
+      chooseWhen: 'একা ব্যবহার করলে প্রায় কখনো না; B-tree এই ধারণা নিরাপদে করে (দুই lesson পরে)।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Riak-এর Bitcask:** এই lesson-এর নকশা হুবহু, key memory-তে আর মান disk-এ।
+- **Redis-এর AOF:** প্রতিটা লেখা একটা file-এর শেষে যোগ হয়; restart-এ পুরো file আবার চালিয়ে data ফেরত আসে; file বড় হলে background-এ ছোট করে নতুন করে লেখা (rewrite), ঠিক compaction-এর মতো।
+- **Kafka:** প্রতিটা topic আসলে segment-এ ভাগ করা append-only log; log compaction চালু করলে প্রতি key-র শুধু শেষ মান থাকে (M07-এ)।
+- **প্রতিটা বড় database-এর write-ahead log:** PostgreSQL আর MySQL data বদলানোর আগে বদলের কথা একটা log-এ লেখে, যাতে crash-এর পর ফেরত আসা যায় (B-tree-র lesson-এ)।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** নিজে storage engine বানাবে না। কিন্তু এই ধারণাগুলো সরাসরি কাজে লাগে: Redis-এ AOF চালু করবে কি না, disk কেন ভরে যাচ্ছে (compaction পিছিয়ে আছে), restart-এর পর database কেন কিছুক্ষণ ধীর, আর index কেন লেখা ধীর করে।
+
+## সাধারণ ভুল
+
+1. **"Index দিলেই সব দ্রুত।"** পড়া দ্রুত, লেখা ধীর। প্রতিটা বাড়তি index প্রতিটা insert আর update-এ বাড়তি কাজ।
+2. **Append-only log-কে অপচয় ভাবা।** পরপর লেখা দ্রুত আর crash-এ নিরাপদ; বাতিল record compaction পরিষ্কার করে।
+3. **Delete মানে সাথে সাথে disk খালি ভাবা।** Log-ভিত্তিক system-এ delete একটা tombstone যোগ করে; জায়গা ফেরত আসে compaction-এর পরে।
+4. **Checksum ছাড়া নিজের file format।** অর্ধেক লেখা record পরে ঠিক data হিসেবে পড়া হবে।
+5. **Key-এর সংখ্যা না মেপে hash index।** Key বাড়তে বাড়তে একদিন memory-তে আর ধরবে না।
+6. **Hash index দিয়ে range query আশা করা।** Hash পাশাপাশি key-কে ছড়িয়ে দেয়; range-এর জন্য সাজানো গঠন লাগে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Log = শুধু শেষে যোগ হয় এমন record-এর ধারা। লেখা সবচেয়ে সস্তা; index ছাড়া খোঁজা পুরো file পড়া।',
+    'Index মূল data থেকে বানানো আলাদা গঠন: পড়া দ্রুত করে, কিন্তু প্রতিটা লেখায় বাড়তি কাজ; তাই কোথায় index, তা তুমি বাছো।',
+    'Hash index: memory-তে key → byte offset; লেখা append, পড়া একটা disk read। Key কম কিন্তু ঘন ঘন বদলালে আদর্শ।',
+    'Segment ভরে গেলে frozen; compaction আর merge background-এ শুধু শেষ মান রেখে নতুন file বানায়; delete মানে tombstone।',
+    'Crash: hash map আবার বানাতে পুরো log পড়া (বা snapshot), অর্ধেক লেখা record checksum দিয়ে ধরা, একটা writer আর অনেক reader।',
+    'সীমা: সব key memory-তে ধরতে হয়, আর range query চলে না।',
+  ]}
+/>
+
+## এরপর কী
+
+Hash index-এর দুটো সীমা নিয়ে শেষ করেছি: সব key memory-তে ধরতে হয়, আর range query চলে না। দুটোরই মূল কারণ একটা: segment-এর ভেতরে record কোনো ক্রমে নেই, যে যখন এসেছে।
+
+যদি প্রতিটা segment-এর record **key ধরে সাজানো** থাকত? তাহলে সব key memory-তে রাখতে হতো না, কয়েকটা থেকেই বোঝা যেত বাকিগুলো কোথায়, আর range পড়া হতো পরপর। কিন্তু append-only log-এ সাজানো রাখবে কীভাবে? এর উত্তর SSTable আর LSM-tree: Cassandra, RocksDB আর আরও অনেক database-এর ভেতরের engine। পরের lesson-এ।
+
+পরের lesson: <LessonLink id="m05-l08-lsm-tree" />।

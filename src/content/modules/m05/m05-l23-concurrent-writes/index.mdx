@@ -1,0 +1,342 @@
+import { CartSiblingsLab, VectorLab } from './diagrams';
+import { siblingsCode, siblingsInput, siblingsOutput, siblingsPython, vectorsCode, vectorsInput, vectorsOutput, vectorsPython, orsetCode, orsetInput, orsetOutput, orsetPython } from './code';
+
+## আজকের সমস্যা
+
+তোমার cart এখন leaderless store-এ, n = 3, w = r = 2 (<LessonLink id="m05-l22-leaderless-quorum" />)। "Add to cart" আর ব্যর্থ হয় না। কিন্তু নতুন অভিযোগ: "phone থেকে charger যোগ করলাম, laptop থেকে cable। এখন cart-এ শুধু cable।"
+
+দুটো লেখাই সফল হয়েছিল, দুটোই w-টা replica-তে পৌঁছেছিল। তবু একটা নেই।
+
+কারণ store "নতুন" বোঝে timestamp দিয়ে, আর দুটো লেখার একটাও অন্যটা দেখে হয়নি। কোনটা "শেষ", এই প্রশ্নের আসলে কোনো উত্তর নেই। আজ শিখব কীভাবে database বোঝে কোন লেখা আরেকটা দেখে হয়েছে আর কোনগুলো সত্যিই একসাথে, যাতে কিছু না হারায়।
+
+## এক লাইনে উত্তর
+
+দুটো লেখার একটা অন্যটা জেনে হলে (happens-before) পরেরটা আগেরটাকে overwrite করে; কেউ কাউকে না জানলে তারা concurrent, আর তখন দুটোই রাখতে হয় (sibling) আর পরে মেলাতে হয়। Last write wins এই পার্থক্য ভুলে timestamp দিয়ে একটা রাখে, বাকিগুলো চুপচাপ ফেলে দেয়। পার্থক্য ধরার কৌশল: এক replica-য় প্রতি key একটা version নম্বর, কয়েকটা replica-য় version vector (প্রতি replica একটা counter)। মেলানো সরল করতে CRDT-র মতো নিজে-মেলে-এমন data structure।
+
+## সহজ উদাহরণ
+
+তুমি আর তোমার ভাই একটা shared note-এ বাজারের তালিকা রাখো। তুমি সকালে note খুলে লিখলে "ডিম"। ভাই একই সময়ে তার phone-এ পুরোনো copy খুলে লিখল "আলু"।
+
+- ভাই যদি তোমার "ডিম" দেখে তারপর "আলু" যোগ করত, তার তালিকায় দুটোই থাকত। তার লেখা তোমারটা **জেনে** হয়েছে, তাই সেটা নিরাপদে পুরোনোটার জায়গা নেয়।
+- কিন্তু সে দেখেনি। দুটো লেখা কেউ কাউকে জানে না। এখন "যেটা পরে save হলো সেটা রাখো" নিয়মে একটা জিনিস হারাবে। ঠিক কাজ: দুটোই রাখো, পরে মেলাও: "ডিম, আলু"।
+
+উদাহরণ কোথায় মেলে না: মানুষ "জেনে লেখা" কিনা মনে রাখে। Database-কে সেটা প্রতিটা লেখার সাথে একটা version তথ্য রেখে প্রমাণ করতে হয়, কারণ ঘড়ির সময় দিয়ে এটা বলা যায় না।
+
+## ধাপে ধাপে
+
+### 1. Quorum থাকলেও conflict
+
+Leaderless store একাধিক client-কে একই key-তে একসাথে লিখতে দেয়। তাই strict quorum থাকলেও conflict হয়। Multi-leader-এর মতো (<LessonLink id="m05-l21-multi-leader-replication" section="6. Conflict হলে: শেষে সবাইকে মিলতেই হবে" />), শুধু এখানে conflict read repair বা hinted handoff-এর সময়ও উঠতে পারে।
+
+মূল কারণ: network-এর দেরি আর আংশিক ব্যর্থতায় লেখা বিভিন্ন node-এ বিভিন্ন ক্রমে পৌঁছায়। ধরো phone আর laptop একসাথে cart key-তে লিখল:
+
+- Replica 1 phone-এর লেখা পেল, laptop-এরটা সাময়িক সমস্যায় পেলই না।
+- Replica 2 আগে phone, তারপর laptop।
+- Replica 3 আগে laptop, তারপর phone।
+
+প্রতিটা node যদি শুধু "যা এলো তা দিয়ে overwrite" করে, শেষে replica 2 বলবে laptop-এর cart, বাকিরা phone-এর। চিরকাল আলাদা।
+
+Eventual consistency মানে শেষে সবাই মিলবে। কীভাবে? ভালো হতো database নিজে করে দিলে, কিন্তু বেশিরভাগ বাস্তবায়ন এখানে দুর্বল। Data হারাতে না চাইলে তোমাকে, app developer-কে, database-এর conflict সামলানোর ভেতরটা জানতে হবে।
+
+### 2. Last write wins: একটা রাখো, বাকি ফেলো
+
+একটা উপায়: প্রতিটা replica শুধু "সবচেয়ে নতুন" মানটা রাখবে, পুরোনোগুলো overwrite। "সবচেয়ে নতুন" একভাবে নির্ধারণ করা গেলে আর প্রতিটা লেখা শেষে সব replica-তে পৌঁছালে, সবাই মিলবে।
+
+কিন্তু "নতুন" শব্দটাই বিভ্রান্তিকর। Phone আর laptop কেউ কারো লেখা জানত না, তাই কোনটা "আগে", এই প্রশ্নের মানেই হয় না। তবু জোর করে একটা ক্রম চাপানো যায়: প্রতিটা লেখায় একটা timestamp, সবচেয়ে বড়টা জেতে, বাকি সব বাদ। এটাই **last write wins** (LWW)।
+
+- **Cassandra-য় এটাই একমাত্র conflict নিয়ম** (প্রতিটা cell-এর timestamp ধরে)। Riak-এ ঐচ্ছিক ছিল।
+- LWW convergence দেয়, দাম durability: কয়েকটা concurrent লেখা, সবকটা client-কে "সফল" বলা হয়েছে (w-টা replica-তে বসেছে), তবু একটাই টিকবে, বাকিগুলো চুপচাপ বাদ।
+- আরও খারাপ: ঘড়ির ভুলে LWW এমন লেখাও ফেলে দিতে পারে যা concurrent-ই না (<LessonLink id="m05-l21-multi-leader-replication" />-এর code 1, আর <LessonLink id="m10-l03-unreliable-clocks" />)।
+
+কোথায় চলে: cache-এর মতো জায়গায়, যেখানে একটা লেখা হারালে ক্ষতি নেই। Data হারানো না চললে LWW খারাপ পছন্দ।
+
+**LWW-ওয়ালা database নিরাপদে ব্যবহারের একমাত্র উপায়:** প্রতিটা key একবারই লেখো, তারপর আর বদলাও না। যেমন Cassandra-য় cart-এর পুরো মান একটা key-তে না রেখে প্রতিটা "item যোগ" একটা নতুন row, যার key একটা UUID। দুটো লেখা কখনো একই key-তে পড়ে না, তাই কিছু বাদ পড়ে না।
+
+### 3. Happens-before আর concurrency
+
+দুটো লেখা concurrent কিনা কীভাবে বলবে? দুটো উদাহরণ:
+
+- Order 501-এর insert আর তার "paid" update (<LessonLink id="m05-l21-multi-leader-replication" section="10. All-to-all-এর নিজের ফাঁদ: আগে-পরে পৌঁছানো" />): update insert করা row-টাকেই বদলাচ্ছে। Update insert-এর ওপর **দাঁড়িয়ে** আছে, তাই সেটা অবশ্যই পরে। Update insert-এর ওপর কার্যকারণে নির্ভরশীল।
+- Phone আর laptop-এর cart লেখা: শুরু করার সময় কেউ অন্যটার কথা জানত না। কোনো নির্ভরতা নেই।
+
+<Term name="Happens-Before">A, B-এর আগে ঘটেছে বলা হয় যদি B, A-র কথা জানে, A-র ওপর নির্ভর করে বা A-র ওপর দাঁড়িয়ে তৈরি; তখন B দিয়ে A-কে নিরাপদে overwrite করা যায়।</Term>
+
+<Term name="Concurrent Writes">দুটো লেখার কোনোটাই অন্যটার আগে ঘটেনি, মানে কেউ কাউকে জানে না; সময়ে কাছাকাছি হওয়া জরুরি না।</Term>
+
+তাই যেকোনো দুই লেখা A আর B-এর তিনটাই সম্ভাবনা: A আগে, B আগে, বা দুটো concurrent। একটা আগে হলে পরেরটা overwrite করবে। Concurrent হলে conflict, মেলাতে হবে।
+
+**এখানে ঘড়ির সময়ের ভূমিকা নেই।** দুটো লেখা একই মুহূর্তে হলেই concurrent, এমন না; আর 3 সেকেন্ড ব্যবধানেও concurrent হতে পারে। ধরো replica 1 আর 2-এর মাঝের network 5 সেকেন্ড বিচ্ছিন্ন। Phone 0 s-এ লিখল replica 1-এ, laptop 3 s-এ লিখল replica 2-এ। Laptop phone-এর লেখা দেখার কোনো সুযোগ পায়নি, তাই দুটো concurrent। বিপরীতে, এক মিলিসেকেন্ডের ব্যবধানেও একটা অন্যটা পড়ে লিখলে সেটা happens-before। প্রশ্ন একটাই: **জানত কিনা।**
+
+### 4. এক replica-য় version নম্বর দিয়ে ধরা
+
+প্রথমে একটা replica-র server ধরো। পরে কয়েকটায় নিয়ে যাব। একই user phone আর laptop থেকে cart-এ যোগ করছে, কোনো device অন্যটার শেষ লেখা দেখেনি:
+
+1. **Phone** যোগ করল charger। প্রথম লেখা, server রাখল version 1, আর client-কে মান আর version ফেরত দিল।
+2. **Laptop** যোগ করল cable, phone-এর লেখা না জেনে। Server রাখল version 2, আর charger আর cable দুটোকে **আলাদা মান** হিসেবে রাখল, দুটোই ফেরত দিল।
+3. **Phone** case যোগ করতে চায়, laptop-এর লেখা জানে না। পাঠাল [charger, case], সাথে আগে পাওয়া version 1। Server বোঝে: এটা version 1-এর [charger]-কে ছাড়িয়ে যায়, কিন্তু version 2-এর [cable]-এর সাথে concurrent। তাই [charger]-কে overwrite, [cable] রেখে দিল, নতুনটা version 3।
+4. **Laptop** আগের উত্তরে [charger] আর [cable] দুটো পেয়েছিল। মিলিয়ে earbuds যোগ করে পাঠাল [charger, cable, earbuds], সাথে version 2। Server: version 2 পর্যন্ত সব overwrite, version 3-এর [charger, case] রেখে দাও।
+
+কোনো লেখা হারাল না। পুরোনো মান শেষে overwrite হয়, কিন্তু শুধু তখনই যখন client সেটা দেখে মিলিয়েছে।
+
+Server-কে মানের ভেতরে কী আছে বুঝতে হয় না, শুধু version নম্বর দেখে। নিয়মগুলো:
+
+- Server প্রতিটা key-এর একটা version নম্বর রাখে; প্রতিটা লেখায় বাড়ে, নতুন মানের সাথে জমা হয়।
+- Client পড়লে server সব না-overwrite-হওয়া মান আর সর্বশেষ version ফেরত দেয়। **লেখার আগে পড়তেই হবে।**
+- Client লিখলে আগের পড়ার version পাঠায়, আর আগের পড়ায় পাওয়া সব মান মিলিয়ে পাঠায়। (লেখার উত্তরও পড়ার মতো সব মান ফেরত দিতে পারে, তাতে উপরের মতো পরপর লেখা যায়।)
+- Server কোনো version-সহ লেখা পেলে সেই version বা তার নিচের সব মান overwrite করে (client সেগুলো মিলিয়েছে), কিন্তু বড় version-এর মান রেখে দেয় (সেগুলো এই লেখার সাথে concurrent)।
+
+Version ছাড়া লেখা সব লেখার সাথে concurrent: কিছুই overwrite করে না, শুধু পরের পড়ায় আরেকটা মান হয়ে আসে।
+
+<Term name="Sibling">একই key-এর কয়েকটা concurrent মান, যেগুলো database একসাথে রেখে দেয় কারণ কোনোটা অন্যটাকে দেখে লেখা হয়নি; পরের পড়ায় app সবগুলো পায় আর মেলায়।</Term>
+
+<CartSiblingsLab />
+
+### 5. Sibling মেলানো, আর মুছে ফেলা item
+
+এই পদ্ধতিতে কিছু চুপচাপ হারায় না, কিন্তু client-এর কাজ বাড়ে: concurrent লেখার পর sibling মেলাতে হয়। এটা multi-leader-এর conflict সমাধানেরই সমস্যা (<LessonLink id="m05-l21-multi-leader-replication" section="7. নিজের conflict logic: লেখার সময় না পড়ার সময়" />)। Version বা timestamp দেখে একটা বেছে নেওয়া মানে আবার LWW, আবার data হারানো। তাই app-এ বুদ্ধি খাটাতে হয়।
+
+Cart-এ যুক্তিসঙ্গত মেলানো: **union**। শেষ দুই sibling [charger, case] আর [charger, cable, earbuds]-এর union [charger, case, cable, earbuds], duplicate ছাড়া।
+
+কিন্তু user যদি item **মুছতেও** পারে, union ভুল করে। এক sibling-এ case মোছা, অন্যটায় আছে; union-এ case ফিরে আসে। সমাধান: মুছলে item সরাসরি বাদ দিও না, বরং একটা চিহ্ন রাখো যে এই item এই version-এ মোছা হয়েছে, যাতে মেলানোর সময় বোঝা যায়। এই চিহ্নই **tombstone**, যা log compaction-এ দেখেছিলে (<LessonLink id="m05-l07-log-and-hash-index" />), এবার মেলানোর কাজে।
+
+Tombstone-এর দাম: জায়গা। পুরোনো tombstone ফেলতে হলে নিশ্চিত হতে হয় সব replica সেটা দেখেছে (হিসাব 3)।
+
+### 6. নিজে নিজে মেলে এমন data: CRDT, three-way merge, OT
+
+App-এ sibling মেলানো জটিল আর ভুলপ্রবণ। তাই এমন data structure নিয়ে গবেষণা, যা concurrent বদল নিজেই যুক্তিসঙ্গতভাবে মেলায়।
+
+<Term name="CRDT">Conflict-free replicated data type: এমন data structure (counter, set, map, list) যার প্রতিটা copy আলাদাভাবে বদলানো যায়, আর যেকোনো ক্রমে মেলালেও সব copy একই ফলে পৌঁছায়, কিছু না হারিয়ে।</Term>
+
+কয়েকটা উদাহরণ:
+
+- **Counter (যেমন product-এর "like"):** প্রতিটা replica শুধু নিজের যোগফল রাখে; মোট = সব replica-র যোগফল। মেলানো মানে প্রতি replica-র সর্বোচ্চ মান নেওয়া। দুই জায়গায় একসাথে like দিলে দুটোই গোনা হয়।
+- **Set (যেমন cart):** observed-remove set। প্রতিটা যোগের একটা অনন্য tag; মোছা শুধু যে tag-গুলো দেখা হয়েছে সেগুলো বাতিল করে। ফল: মুছে ফেলা item ফেরে না, আর একই সময়ে অন্য device-এ করা যোগ হারায় না (code 3)।
+- **Register (একটা মান, যেমন shipping address):** এখানে মেলানোর স্বাভাবিক উপায় নেই; হয় LWW, নয়তো দুটোই রেখে user-কে জিজ্ঞেস।
+
+আরও দুই ধারা:
+
+- **Mergeable persistent data structure:** Git-এর মতো পুরো ইতিহাস রাখে আর **three-way merge** করে: দুই নতুন version আর তাদের সাধারণ পূর্বপুরুষ, তিনটা দেখে মেলায়। (CRDT মেলায় শুধু দুই অবস্থা দেখে।)
+- **Operational transformation (OT):** Google Docs-এর মতো একসাথে editing-এর পেছনের algorithm, বিশেষ করে ক্রমযুক্ত তালিকার জন্য, যেমন একটা document-এর অক্ষরগুলো। একজন 5 নম্বর জায়গায় অক্ষর ঢোকাল, আরেকজন একই সময় 2 নম্বরে; OT দ্বিতীয়জনের কাজ দেখে প্রথমজনের অবস্থান 6-এ সরিয়ে দেয়।
+
+বাস্তবে: Redis Enterprise-এর Active-Active database CRDT দিয়ে কয়েকটা region-এ লেখা মেলায়; JavaScript-এ Automerge আর Yjs জনপ্রিয় CRDT library, offline-first আর একসাথে editing-এর app-এ।
+
+### 7. কয়েকটা replica: version vector
+
+উপরের পদ্ধতিতে replica একটা। কয়েকটা replica একসাথে লেখা নিলে একটা version নম্বর যথেষ্ট না: replica 2 আর 3 দুজনেই "version 2" দিতে পারে, অথচ লেখা দুটো আলাদা। তাই **প্রতি key-এর সাথে প্রতি replica-র জন্য একটা করে** version নম্বর।
+
+<Term name="Version Vector">একটা key-এর প্রতিটা replica-র জন্য একটা counter-এর তালিকা; প্রতিটা replica লেখা নিলে নিজের counter বাড়ায় আর অন্যদের কাছ থেকে দেখা counter মনে রাখে, যাতে দুটো version-এর মধ্যে কোনটা পরে আর কোনগুলো concurrent তা বলা যায়।</Term>
+
+তুলনার নিয়ম:
+
+- A-র প্রতিটা counter B-এর সমান বা ছোট, আর অন্তত একটা ছোট: **A আগে, B পরে।** B দিয়ে A overwrite।
+- কিছু counter-এ A বড়, কিছুতে B বড়: **concurrent।** দুটোই sibling।
+- সব সমান: একই version।
+
+মেলানো মানে প্রতি replica-র সর্বোচ্চ counter নেওয়া। মেলানো মান লিখলে যে replica লেখা নিল, সে নিজের counter এক বাড়ায়, তাই নতুন vector দুই sibling-এরই পরে (code 2)।
+
+এক replica-র version নম্বরের মতো, version vector database replica থেকে client-কে পড়ার সময় যায়, আর পরের লেখায় client ফেরত পাঠায়। (Riak এটাকে একটা string হিসেবে পাঠাত, নাম causal context।) এতে database overwrite আর concurrent লেখার পার্থক্য করতে পারে, আর এক replica থেকে পড়ে আরেক replica-তে লেখাও নিরাপদ। Sibling তৈরি হতে পারে, কিন্তু ঠিকমতো মেলালে কিছু হারায় না।
+
+এর একটা উন্নত রূপ **dotted version vector**, যা Riak 2.0 ব্যবহার করত; মূল ধারণা একই।
+
+<VectorLab />
+
+### 8. Version vector বনাম vector clock, আর vector বড় হলে
+
+অনেক interview resource আর লেখায় version vector-কে **vector clock** বলা হয়। দুটো আত্মীয়, কিন্তু এক না: vector clock সাধারণত প্রতিটা process-এর ঘটনার ক্রম ধরে (যেকোনো message, যেকোনো ঘটনা), আর version vector ধরে replica-দের data-র অবস্থা। Replica-র অবস্থা তুলনায় ঠিক কাঠামো version vector। Interview-তে কেউ vector clock বললে বুঝবে একই ধারণার কথা হচ্ছে, আর পার্থক্যটা এক লাইনে বলতে পারলে ভালো। (ঘটনার ক্রম আর logical clock, <LessonLink id="m10-l08-causality" />।)
+
+**Vector বড় হয়ে যাওয়া।** প্রতিটা ঘর যদি replica-র বদলে প্রতিটা client বা server-এর হয়, ঘর অগণিত হতে পারে (হিসাব 2)। প্রতিকার:
+
+- ঘর replica-প্রতি রাখো: n = 3 হলে তিনটা ঘর, ছোট আর নির্দিষ্ট।
+- কিছু system একটা সীমা রাখে, তার বেশি হলে সবচেয়ে পুরোনো ঘর ফেলে দেয়। দাম: তখন কোনটা কার পূর্বপুরুষ নিশ্চিত বলা যায় না, কিছু অপ্রয়োজনীয় sibling আসে। Amazon-এর Dynamo paper বলে বাস্তবে এটা সমস্যা হয়নি।
+
+এর পাশাপাশি client-এর ওপর বোঝা: sibling মেলানোর code লিখতে হয়। এজন্যই অনেক team সরাসরি CRDT বা "একবার লেখা key" নকশা বেছে নেয়।
+
+## নিজে চালিয়ে দেখো
+
+1. CartSiblingsLab "Version নম্বর আর sibling"-এ: ধাপ 2-এ server-এ কয়টা মান? কেন laptop-এর লেখা charger-কে overwrite করল না?
+2. ধাপ 3-এ phone base v1 পাঠাল। কোন মান overwrite হলো, কোনটা রইল?
+3. শেষ ধাপে দুটো sibling কোন কোন version? User কী দেখবে?
+4. "Last write wins"-এ যাও। কোন ধাপে প্রথম item হারাল? শেষে কয়টা হারাল?
+5. VectorLab-এ A = (1, 1, 0), B = (1, 0, 1): সম্পর্ক কী? এবার B-তে r2 = 1 করো। এখন? তারপর A-তে r3 = 2 করো।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: sale-এ LWW-এর দাম।** ধরো (**অনুমান**) sale-এর এক ঘণ্টায় 6,00,000 cart লেখা, তার 1% অন্য device-এর লেখার সাথে concurrent। প্রতিটা concurrent জোড়ায় LWW একটা লেখা ফেলে দেয়। হারানো যোগের 20% কেনা হতো, গড় দাম 1,500 টাকা।
+
+<Calc
+  title="এক ঘণ্টায় হারানো cart লেখা"
+  steps={[
+    { label: 'Concurrent জোড়া', expression: '6,00,000 × 0.01', result: '6,000' },
+    { label: 'LWW-এ হারানো লেখা', expression: 'প্রতি জোড়ায় 1টা', result: '6,000' },
+    { label: 'হারানো বিক্রির সম্ভাব্য মূল্য', expression: '6,000 × 0.20 × 1,500', result: '18,00,000 টাকা' },
+  ]}
+/>
+
+প্রতিটা হারানো লেখা user-এর কাছে "সফল" দেখিয়েছিল। Sibling বা CRDT থাকলে সংখ্যাটা শূন্য।
+
+**হিসাব 2: vector-এর আকার।** প্রতি ঘর (**অনুমান**) id আর একটা 8-byte counter।
+
+<Calc
+  title="replica-প্রতি বনাম client-প্রতি ঘর"
+  steps={[
+    { label: 'n = 3 replica, id 2 byte', expression: '3 × (2 + 8)', result: '30 byte প্রতি মান' },
+    { label: 'Hot key-তে 50,000 আলাদা client, id 16 byte', expression: '50,000 × (16 + 8)', result: '12,00,000 byte ≈ 1.2 MB প্রতি মান' },
+  ]}
+/>
+
+প্রতিটা পড়া আর লেখার সাথে vector যায়। 1.2 MB-এর vector সব শেষ করে দেয়; সেজন্য ঘর replica-প্রতি।
+
+**হিসাব 3: tombstone-এর জায়গা।** ধরো (**অনুমান**) একটা cart-এ গড়ে 15 বার item মোছা, প্রতিটা tombstone 40 byte, 20 লাখ cart।
+
+<Calc
+  title="Tombstone কত জায়গা খায়"
+  steps={[
+    { label: 'প্রতি cart', expression: '15 × 40', result: '600 byte' },
+    { label: 'সব cart', expression: '20,00,000 × 600', result: '1,20,00,00,000 byte ≈ 1.2 GB' },
+  ]}
+/>
+
+এগুলো চিরকাল রাখলে বাড়তেই থাকে। তাই সব replica দেখেছে নিশ্চিত হলে (যেমন repair-এর পর) পুরোনো tombstone ফেলা হয়। Cassandra-য় এই অপেক্ষার সময় `gc_grace_seconds`, default 10 দিন; তার মধ্যে repair না চললে মোছা data ফিরে আসতে পারে।
+
+**হিসাব 4: পড়া ছাড়া লেখার ফল।** চারটা worker একটা key-তে প্রতি 2 সেকেন্ডে লেখে, কিন্তু আগে পড়ে না, তাই version পাঠায় না। প্রতিটা লেখা concurrent, কিছুই overwrite করে না।
+
+<Calc
+  title="Sibling জমা হওয়া"
+  steps={[
+    { label: 'প্রতি সেকেন্ডে নতুন sibling', expression: '4 ÷ 2', result: '2' },
+    { label: '5 মিনিটে', expression: '2 × 300', result: '600 sibling' },
+    { label: 'প্রতিটা 2 KB হলে একটা পড়া', expression: '600 × 2 KB', result: '1.2 MB' },
+  ]}
+/>
+
+এজন্য নিয়ম: লেখার আগে পড়ো, আর পড়ায় পাওয়া version ফেরত পাঠাও।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. এক replica-র server: version নম্বর আর sibling"
+  code={siblingsCode}
+  input={siblingsInput}
+  output={siblingsOutput}
+  python={siblingsPython}
+>
+
+- **Input:** phone আর laptop পালা করে লেখে, কেউ অন্যজনের শেষ লেখা দেখেনি।
+- **v2:** laptop কোনো version ছাড়া লিখল, তাই কিছু overwrite হয়নি: দুটো sibling।
+- **v3:** phone base v1 দিয়ে লিখল: [charger] গেল, [cable] রইল।
+- **v4:** laptop দুটো মান মিলিয়ে base v2 দিয়ে লিখল: v2 পর্যন্ত সব গেল, v3 রইল। Union-এ চারটা item, কিছু হারায়নি।
+
+কোথায় লাগে: Riak-এর মতো sibling-দেওয়া store, বা নিজে sync server বানালে (offline app-এর জন্য), এই নিয়মই ভিত্তি।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Version vector: overwrite না concurrent"
+  code={vectorsCode}
+  input={vectorsInput}
+  output={vectorsOutput}
+  python={vectorsPython}
+>
+
+- **Input:** একটা address প্রথমে r1-এ লেখা ({'{r1:1}'})। তারপর একই base থেকে phone-এর বদল r2-তে, laptop-এর বদল r3-তে।
+- **v1 বনাম home:** home-এর সব ঘর বড় বা সমান, তাই home নতুন।
+- **home বনাম office:** home-এ r2 বড়, office-এ r3 বড়: concurrent, দুটোই রাখো।
+- **fixed:** user একটা বেছে নিল; মেলানো vector-এর ওপর r1 এক বাড়ানো, তাই দুটোর চেয়েই নতুন।
+
+কোথায় লাগে: Dynamo-ধাঁচের store, sync engine, আর interview-এর key-value store ডিজাইন।
+
+</CodeSample>
+
+<CodeSample
+  title="3. CRDT cart (observed-remove set): মোছা item ফেরে না"
+  code={orsetCode}
+  input={orsetInput}
+  output={orsetOutput}
+  python={orsetPython}
+>
+
+- **Input:** দুই device-এ [case, charger]। Offline phone-এ case মোছা হলো, একই সময় laptop-এ cable যোগ।
+- **সাধারণ union:** case ফিরে এলো, কারণ laptop-এর মানে case আছে।
+- **OR-set merge:** case-এর যে tag phone দেখে মুছেছে, তা বাতিল; cable-এর নতুন tag টিকে আছে। ফল [cable, charger]।
+- **যেকোনো ক্রমে মেলাও,** একই ফল: CRDT-র মূল গুণ।
+
+কোথায় লাগে: offline-first app, একসাথে editing, কয়েক region-এ লেখা নেওয়া data (Automerge, Yjs, Redis Active-Active)।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Concurrent লেখা সামলানোর উপায়"
+  rows={[
+    {
+      option: 'Last write wins',
+      benefits: 'সরল; app-কে কিছু মেলাতে হয় না; সবাই মেলে।',
+      costs: 'Concurrent লেখা চুপচাপ হারায়; ঘড়ির ভুলে পরের লেখাও হারে।',
+      chooseWhen: 'Cache, metrics, শেষ দেখা সময়; বা প্রতিটা key একবারই লেখা হয় (UUID key)।',
+    },
+    {
+      option: 'Version (vector) আর sibling, app-এ মেলানো',
+      benefits: 'কিছু হারায় না; database মানের ভেতর বোঝে না, যেকোনো data চলে।',
+      costs: 'Client-কে আগে পড়তে, version ফেরত দিতে আর মেলাতে হয়; মোছার জন্য tombstone।',
+      chooseWhen: 'Cart, user profile: যেখানে দুই দিকের বদলই মূল্যবান আর মেলানোর নিয়ম লেখা যায়।',
+    },
+    {
+      option: 'CRDT',
+      benefits: 'মেলানো স্বয়ংক্রিয় আর গাণিতিকভাবে নিশ্চিত; offline আর বহু region-এ চমৎকার।',
+      costs: 'শুধু নির্দিষ্ট ধরনের data (counter, set, list, map); metadata আর tombstone-এর জায়গা।',
+      chooseWhen: 'Like counter, cart, একসাথে editing, offline-first app।',
+    },
+    {
+      option: 'Conflict হতেই না দেওয়া (এক leader বা home region)',
+      benefits: 'মেলানোর প্রশ্নই নেই; transaction আর constraint চলে।',
+      costs: 'Availability আর দূরের লেখার গতি কম।',
+      chooseWhen: 'টাকা, stock, unique username: যেখানে মেলানো বলে কিছু হয় না।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cassandra:** শুধু LWW। তাই data model এমন রাখো যে একই cell-এ concurrent লেখা না হয়: প্রতিটা ঘটনা নতুন row, counter-এর জন্য বিশেষ counter column।
+- **Offline-first আর একসাথে editing:** Automerge বা Yjs-এর মতো CRDT library; Google Docs-এর মতো tool-এ OT।
+- **Redis Active-Active:** কয়েক region-এ লেখা, CRDT দিয়ে মেলানো।
+- **Git:** three-way merge; conflict হলে মানুষকে জিজ্ঞেস করে, ঠিক "দুটোই রাখো, পরে মেলাও" নীতি।
+- **Interview:** key-value store ডিজাইনে vector clock বা version vector দিয়ে conflict ধরা আর client-এর মেলানো প্রায় নিশ্চিত প্রশ্ন।
+
+**তোমার ছোট app-এ কি লাগবে?** এক leader-ওয়ালা PostgreSQL বা MongoDB-তে এই সমস্যা database-এর ভেতরে না, app-এর lost update হিসেবে আসে (<LessonLink id="m05-l15-lost-updates-locking" />)। Version vector লাগবে যখন leaderless store, multi-leader বা offline sync বানাবে।
+
+## সাধারণ ভুল
+
+1. **LWW-কে নিরীহ default ভাবা।** প্রতিটা concurrent লেখায় একটা চুপচাপ হারায়।
+2. **"একই সময়ে" মানেই concurrent ভাবা।** প্রশ্ন জানা-না-জানার, ঘড়ির না।
+3. **লেখার আগে না পড়া, version না পাঠানো।** Sibling জমতেই থাকে (হিসাব 4)।
+4. **Sibling-এর union-এ মোছা ভুলে যাওয়া।** মোছা item ফিরে আসে; tombstone বা CRDT লাগে।
+5. **Tombstone চিরকাল রেখে দেওয়া, বা খুব আগে ফেলা।** প্রথমটায় জায়গা ফুরায়, দ্বিতীয়টায় মোছা data ফিরে আসে।
+6. **Version vector-এ client-প্রতি ঘর।** Vector বিশাল হয়; ঘর replica-প্রতি রাখো।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Quorum থাকলেও একই key-তে concurrent লেখা conflict আনে, কারণ লেখা node-ভেদে আলাদা ক্রমে পৌঁছায়।',
+    'LWW timestamp দিয়ে একটা রাখে, বাকিগুলো চুপচাপ ফেলে দেয়; নিরাপদ শুধু একবার লেখা key-তে।',
+    'A আগে B মানে B, A-কে জানত; কেউ কাউকে না জানলে concurrent। ঘড়ির সময় দিয়ে এটা বলা যায় না।',
+    'এক replica-য় প্রতি key একটা version নম্বর, কয়েকটায় version vector: overwrite আর sibling আলাদা করা যায়; client আগে পড়ে, version ফেরত দেয়, sibling মেলায়।',
+    'মোছার জন্য tombstone; স্বয়ংক্রিয় মেলানোর জন্য CRDT (counter, set), three-way merge, OT।',
+  ]}
+/>
+
+## এরপর কী
+
+Replication-এর তিন নকশা শেষ: এক leader, কয়েক leader, leader ছাড়া। কিন্তু প্রতিটায় প্রতিটা replica **পুরো data** রাখে। Data যদি এক machine-এর disk-এ না ধরে, বা লেখা এক machine সামলাতে না পারে? তখন data-কে টুকরো করে আলাদা machine-এ রাখতে হয়: partitioning।
+
+পরের lesson: <LessonLink id="m05-l24-partitioning-sharding" />।

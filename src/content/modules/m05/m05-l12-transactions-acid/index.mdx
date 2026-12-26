@@ -1,0 +1,470 @@
+import { CheckoutLab, RaceLab } from './diagrams';
+import { atomicityCode, atomicityInput, atomicityOutput, atomicityPython, retryCode, retryInput, retryOutput, retryPython, raceCode, raceInput, raceOutput, racePython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ প্রতিটা query একা দেখেছি। কিন্তু তোমার app-এর checkout একটা query না। "Buy" চাপলে Node.js server database-এ চারটা লেখা পাঠায়:
+
+1. `products` table-এ stock 1 কমাও।
+2. `orders` table-এ নতুন row লেখো।
+3. `payments` table-এ payment-এর record লেখো।
+4. `users` table-এ user-এর `order_count` 1 বাড়াও (<LessonLink id="m05-l03-normalization-denormalization" section="6. Counter-এর একটা ফাঁদ: একসাথে দুই লেখা" />-এর সেই denormalized counter)।
+
+এখন তিনটা জিনিস ভাবো:
+
+- দ্বিতীয় লেখার পর server crash করল (deploy, memory শেষ, যেকোনো কারণে)। Stock কমেছে, কিন্তু order নেই। একটা product হাওয়া।
+- চারটাই লেখা হলো, কিন্তু উত্তর app-এ পৌঁছানোর আগে network কেটে গেল। App ভাবল ব্যর্থ, আবার চেষ্টা করল। এখন দুটো order, দুবার টাকা কাটা।
+- শেষ 1টা product, দুজন একই মুহূর্তে Buy চাপল। দুজনেই stock 1 দেখল, দুজনেই কিনল।
+
+প্রতিটা লেখা আলাদাভাবে ঠিক। সমস্যা হলো **কয়েকটা লেখা একসাথে**, আর **কয়েকজন একসাথে**। এই lesson এর প্রথম বড় হাতিয়ার শেখায়।
+
+## এক লাইনে উত্তর
+
+<Term name="Transaction">কয়েকটা database বদল একসাথে বাঁধা: হয় সবগুলো হয়, নয় একটাও না।</Term> হলো কয়েকটা read আর write-কে একটা একক কাজ বানানো: হয় পুরোটা commit হয়, নয় পুরোটা বাতিল হয়, মাঝামাঝি কিছু থাকে না। Database এই নিশ্চয়তাগুলোকে ACID বলে, কিন্তু প্রতিটা অক্ষরের মানে আলাদা, আর কিছু সমস্যা (হারানো উত্তর, একসাথে দুজন) transaction নিজে থেকে পুরো সমাধান করে না।
+
+## সহজ উদাহরণ
+
+Bank-এ cheque জমা দেওয়ার কথা ভাবো। Teller তোমার account থেকে টাকা কাটবে আর দোকানদারের account-এ যোগ করবে। দুটো কাজ, কিন্তু খাতায় এমন অবস্থা কখনো থাকতে পারে না যেখানে টাকা কাটা হয়েছে কিন্তু যোগ হয়নি। মাঝপথে বিদ্যুৎ গেলে teller পুরো entry কেটে দেয়, শুরু থেকে আবার করে।
+
+- দুটো লেখা একসাথে, নয়তো একটাও না: **atomicity**।
+- খাতার নিয়ম (সব account-এর যোগফল বদলায় না) সবসময় ঠিক: **consistency**।
+- পাশের counter-এ আরেকজন teller একই account-এ কাজ করলেও দুজনের entry মিশে যায় না: **isolation**।
+- একবার stamp পড়লে, পরদিন আগুন লাগলেও entry হারায় না (খাতার copy আরেক branch-এ): **durability**।
+
+উদাহরণ কোথায় মেলে না: teller জানে stamp পড়েছে কিনা। তোমার app অনেক সময় জানে না: database commit করল, কিন্তু উত্তরটা পথে হারাল। তখন "আবার করব কিনা" সিদ্ধান্ত app-এর, database-এর না। এটা এই lesson-এর শেষের দিকের বড় বিষয়।
+
+## ধাপে ধাপে
+
+### 1. Transaction ছাড়া কী হয়
+
+PostgreSQL বা MySQL-এ তুমি transaction না খুললেও প্রতিটা statement নিজেই একটা ছোট transaction: চললে সাথে সাথে save, এর নাম autocommit। তাই উপরের চারটা লেখা মানে চারটা আলাদা transaction। দ্বিতীয়টার পর crash হলে প্রথম দুটো থেকে যায়।
+
+এর পর কী করবে? কোন order অর্ধেক হয়েছে খুঁজতে script লিখবে, যেখানে stock কমেছে কিন্তু order নেই? কোন stock কোন order-এর জন্য কমেছিল, সেটা database-এ লেখাই নেই। এমন অসমাপ্ত অবস্থা থেকে ফেরার কোনো নির্ভরযোগ্য উপায় নেই।
+
+### 2. BEGIN, COMMIT, ROLLBACK
+
+Transaction দিয়ে লিখলে:
+
+```sql
+BEGIN;
+UPDATE products SET stock = stock - 1 WHERE id = 7;
+INSERT INTO orders (product_id, user_id) VALUES (7, 42);
+INSERT INTO payments (order_id, amount) VALUES (currval('orders_id_seq'), 990);
+UPDATE users SET order_count = order_count + 1 WHERE id = 42;
+COMMIT;
+```
+
+- `BEGIN`: এখান থেকে যা লিখব সব একটা দলে।
+- <Term name="Commit">Transaction-এর শেষে database-কে বলা "সব লেখা পাকা করো"; commit-এর উত্তর পাওয়ার পর থেকে সবগুলো বদল একসাথে দেখা যায় আর হারায় না।</Term> (`COMMIT`): পুরো দল একসাথে পাকা।
+- <Term name="Rollback">Transaction-এর সব বদল বাতিল করে database-কে transaction শুরুর আগের অবস্থায় ফেরানো।</Term> (`ROLLBACK`): পুরো দল বাতিল। App নিজে ডাকতে পারে, আর error হলে বা connection কেটে গেলে database নিজেই করে।
+
+Commit-এর আগে crash হলে database restart-এর পর দেখে এই transaction-এর commit-এর চিহ্ন নেই, তাই তার সব বদল ফেলে দেয়। এটা সম্ভব হয় সেই <Term name="Write-Ahead Log">Data-র আসল জায়গায় কোনো বদল করার আগে সেই বদলের কথা disk-এর একটা append-only file-এ লিখে রাখা; crash-এর পর এই log আবার চালিয়ে হারানো কাজ ফিরিয়ে আনা যায়। সংক্ষেপে WAL।</Term> দিয়ে, যেটা <LessonLink id="m05-l09-btree-index" section="7. জায়গায় লেখার ঝুঁকি: crash আর WAL" />-এ দেখেছ।
+
+PostgreSQL-এ transaction-এর ভেতরে কোনো statement error দিলে transaction "aborted" অবস্থায় যায়। এর পর যা পাঠাবে সব ফিরিয়ে দেবে (`current transaction is aborted`), যতক্ষণ না `ROLLBACK` পাঠাও। অর্থাৎ ভুলের পর অর্ধেক কাজ commit করার সুযোগই নেই।
+
+### 3. Node.js-এ: একটা connection, একটা transaction
+
+Transaction থাকে একটা **connection**-এর সাথে বাঁধা। Database জানে কোন statement কোন transaction-এর, connection দেখে। Node.js-এ `pg` library-র pool থেকে query চালালে প্রতিটা `pool.query()` যেকোনো খালি connection-এ যেতে পারে। তাই `pool.query('BEGIN')` এক connection-এ, পরের `UPDATE` আরেক connection-এ, আর transaction বলে কিছু থাকে না।
+
+ঠিক উপায়: pool থেকে একটা client ধার নাও, সব statement সেটাতে, শেষে ফেরত দাও।
+
+```ts
+import { Pool } from 'pg';
+const pool = new Pool();
+
+async function checkout(userId: number, productId: number) {
+  const client = await pool.connect(); // one connection for the whole transaction
+  try {
+    await client.query('BEGIN');
+    await client.query('UPDATE products SET stock = stock - 1 WHERE id = $1', [productId]);
+    const { rows } = await client.query('INSERT INTO orders (product_id, user_id) VALUES ($1, $2) RETURNING id', [productId, userId]);
+    await client.query('INSERT INTO payments (order_id, amount) VALUES ($1, $2)', [rows[0].id, 990]);
+    await client.query('UPDATE users SET order_count = order_count + 1 WHERE id = $1', [userId]);
+    await client.query('COMMIT');
+    return rows[0].id;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release(); // always give the connection back to the pool
+  }
+}
+```
+
+`finally`-তে `release()` ভুলে গেলে প্রতিটা error-এ একটা connection চিরদিনের জন্য আটকে যায়, আর কিছুক্ষণ পর pool খালি হয়ে পুরো app থেমে যায়। Pool নিয়ে বিস্তারিত <LessonLink id="m05-l18-connection-pooling" />-এ।
+
+MongoDB-তে একই কাজ session দিয়ে:
+
+```ts
+const session = client.startSession();
+try {
+  await session.withTransaction(async () => {
+    await products.updateOne({ _id: 7 }, { $inc: { stock: -1 } }, { session });
+    await orders.insertOne({ productId: 7, userId: 42 }, { session });
+  });
+} finally {
+  await session.endSession();
+}
+```
+
+প্রতিটা call-এ `{ session }` দিতে হয়; ভুলে গেলে সেই লেখা transaction-এর বাইরে চলে যায়, আর কোনো error-ও আসে না।
+
+### 4. ACID: চারটা অক্ষর, চার রকম নিশ্চয়তা
+
+<Term name="ACID">Transaction-এর চারটা নিশ্চয়তার আদ্যক্ষর: Atomicity, Consistency, Isolation, Durability; তবে প্রতিটা database এগুলোর মানে একটু আলাদাভাবে ধরে।</Term> নামটা 1983 সালে দুজন গবেষক দিয়েছিলেন, database-গুলোর fault-tolerance বর্ণনা করার একটা ভাষা হিসেবে। সমস্যা হলো, আজ "ACID compliant" কথাটা অনেকটা marketing শব্দ। দুই database-ই নিজেকে ACID বলে, কিন্তু isolation-এর মানে দুজনের সম্পূর্ণ আলাদা হতে পারে। তাই অক্ষরের নাম না, প্রতিটার আসল মানে জানো।
+
+### 5. A: Atomicity মানে "বাতিল করা যায়"
+
+<Term name="Atomicity">একটা transaction-এর লেখাগুলোর হয় সবগুলো থাকে, নয় একটাও না; মাঝপথে কিছু ভাঙলে database অর্ধেক কাজ নিজেই মুছে ফেলে।</Term>
+
+এখানে "atomic" শব্দটা concurrency-র (একসাথে চলা) কথা বলে না। একসাথে কে কী দেখবে, সেটা isolation-এর বিষয়। Atomicity বলে শুধু: কয়েকটা লেখার মাঝে কোনো fault হলে (process crash, network কাটা, disk ভরা, কোনো constraint ভাঙা) transaction <Term name="Abort">Transaction মাঝপথে থামিয়ে তার সব লেখা বাতিল করা, ইচ্ছায় (ROLLBACK) বা বাধ্য হয়ে (error, crash, deadlock)।</Term> হয়, আর database তার সব বদল ফেলে দেয়।
+
+এর আসল লাভ: **error-এর পর নিরাপদে আবার চেষ্টা করা যায়**। Abort মানে কিছুই বদলায়নি, তাই আবার পুরোটা চালালে দ্বিগুণ কিছু হবে না। এজন্য কেউ কেউ বলেন, নামটা "abortability" হলে বেশি ঠিক হতো।
+
+### 6. C: Consistency মানে তোমার app-এর নিয়ম
+
+<Term name="Invariant">Data সম্পর্কে এমন একটা কথা যা সবসময় সত্য থাকার কথা, যেমন "stock কখনো ঋণাত্মক না" বা "প্রতিটা order-এর একটা payment"।</Term> তোমার checkout-এর কয়েকটা invariant:
+
+- stock + মোট বিক্রি = শুরুর stock
+- প্রতিটা order-এর একটা payment
+- `users.order_count` = সেই user-এর আসল order সংখ্যা
+
+<Term name="Consistency (ACID)">Transaction শুরুর আগে app-এর সব invariant সত্য থাকলে শেষেও সত্য থাকবে; এটা মূলত app-এর দায়িত্ব, database শুধু constraint দিয়ে কিছুটা পাহারা দেয়।</Term>
+
+খেয়াল করো: database জানে না "প্রতিটা order-এর একটা payment"। তুমি যদি transaction-এ payment লিখতে ভুলে যাও, database খুশিমনে commit করবে। অর্থাৎ consistency আসে **তোমার code** থেকে। Atomicity আর isolation হলো database-এর গুণ; consistency হলো app-এর গুণ, যেটা app ওই গুণগুলোর ওপর ভর করে পায়। অনেকে বলেন, C অক্ষরটা নামটা মেলানোর জন্যই বসানো।
+
+তবে database কিছু invariant পাহারা দিতে পারে, যদি তুমি বলো:
+
+- `CHECK (stock >= 0)`: stock ঋণাত্মক হওয়ার লেখা ফিরিয়ে দেয়, আর পুরো transaction abort হয়।
+- Foreign key: যে product নেই তার order লেখা যায় না।
+- Unique constraint: একই idempotency key দুবার না।
+
+যত বেশি নিয়ম constraint হিসেবে লেখো, তত কম নিয়ম শুধু code-এর ভরসায় থাকে। Code-এ bug হয়; constraint ভোলে না।
+
+আরেকটা কথা: "consistency" শব্দটা system design-এ অন্তত আরও দুই অর্থে আসে: replication-এ eventual consistency (<LessonLink id="m05-l20-replication-lag" />), আর CAP theorem-এর consistency, মানে linearizability (<LessonLink id="m10-l07-cap-pacelc" />)। তিনটা আলাদা ধারণা, শুধু নাম এক।
+
+### 7. I: Isolation মানে একসাথে চলা transaction একে অপরকে বিরক্ত করে না
+
+একটা database-এ একই সময়ে শত শত connection লিখছে। দুটো transaction একই row ছুঁলে কী হবে?
+
+শেষ product-এর উদাহরণ ধরো। Node.js-এ প্রথম মাথায় আসা code:
+
+```ts
+const { rows } = await client.query('SELECT stock FROM products WHERE id = 7');
+if (rows[0].stock > 0) {
+  await client.query('UPDATE products SET stock = $1 WHERE id = 7', [rows[0].stock - 1]);
+  // create the order...
+}
+```
+
+পড়ো, app-এ হিসাব করো, লেখো। দুই buyer একসাথে এলে ক্রমটা এমন হতে পারে:
+
+| ধাপ | Buyer A | Buyer B | Database-এ stock |
+|---|---|---|---|
+| 1 | পড়ল: 5 | | 5 |
+| 2 | | পড়ল: 5 | 5 |
+| 3 | লিখল: 4 | | 4 |
+| 4 | | লিখল: 4 | 4 |
+
+দুটো order, কিন্তু stock কমেছে মাত্র 1। B-এর লেখা A-এর লেখাকে মুছে দিয়েছে। এর নাম <Term name="Lost Update">দুটো transaction একই মান পড়ে, দুজনেই পুরোনো মান থেকে নতুন মান হিসাব করে লেখে; পরের লেখাটা আগেরটাকে মুছে দেয়, যেন আগের update কখনো হয়নি।</Term>। শুরুর stock 1 হলে আরও খারাপ: দুজনেই 1 দেখে, দুজনেই কেনে, একজনের জিনিস গুদামে নেই (oversell)। এটা ঠিক সেই <Term name="Race Condition">দুটো কাজ একসাথে চললে ফল নির্ভর করে কে আগে কোন ধাপে পৌঁছাল তার ওপর, আর কিছু ক্রমে ফল ভুল হয়।</Term>, যেটা idempotency lesson-এ দেখেছিলে।
+
+<Term name="Isolation">একসাথে চলা transaction-গুলো একে অপরের অসমাপ্ত কাজ দেখে না বা নষ্ট করে না; সবচেয়ে কড়া রূপে ফল এমন হয় যেন তারা একটার পর একটা চলেছে।</Term>
+
+আদর্শ isolation-এর নাম serializable: database নিশ্চিত করে, ফল ঠিক এমন হবে যেন transaction-গুলো **একটার পর একটা** চলেছে, যদিও আসলে একসাথে চলেছে। তাহলে উপরের race অসম্ভব।
+
+কিন্তু serializable-এর দাম আছে (কোথাও অপেক্ষা, কোথাও abort আর retry), তাই বেশিরভাগ database default-এ দুর্বল একটা level দেয়। PostgreSQL-এর default "read committed", MySQL InnoDB-র "repeatable read"। এই দুর্বল level-গুলোতে উপরের code-এ lost update **ঘটতে পারে, transaction-এর ভেতরে থাকলেও**। কোন level কোন সমস্যা আটকায়, সেটা এত বড় বিষয় যে পরের ছয়টা lesson (<LessonLink id="m05-l13-read-committed" /> থেকে <LessonLink id="m05-l17-serializability" />) শুধু এটা নিয়ে।
+
+<RaceLab />
+
+### 8. D: Durability মানে commit হলে আর হারাবে না
+
+Durability-র মানে তুমি M01-এ দেখেছ: একবার save হওয়া data হারাবে না। Transaction-এর ভাষায়: database "commit হয়েছে" বলার পর server crash করলেও সেই লেখা থাকবে।
+
+কীভাবে:
+
+- **একটা machine-এ:** commit-এর উত্তর দেওয়ার আগে database WAL-এ সেই transaction লেখে আর `fsync` ডাকে। `fsync` হলো operating system-কে বলা "memory-তে না, এখনই disk-এ লিখে নিশ্চিত করো"। Crash-এর পর WAL থেকে সব ফিরে আসে।
+- **কয়েকটা machine-এ:** commit-এর আগে লেখাটা অন্য machine-এ (replica) পৌঁছেছে, এটা নিশ্চিত করা (<LessonLink id="m05-l19-leader-follower-replication" />)।
+
+কিন্তু নিখুঁত durability বলে কিছু নেই:
+
+- পুরো data center-এর বিদ্যুৎ গেলে সব machine একসাথে বন্ধ, শুধু memory-তে থাকা লেখা শেষ।
+- কিছু SSD fsync-এর পরও data নিজের cache-এ রাখে, আর বিদ্যুৎ গেলে হারায়। Firmware bug-ও হয়।
+- Disk-এর data ধীরে ধীরে নষ্ট হতে পারে, কেউ টের পায় না যতক্ষণ না backup থেকে ফেরাতে হয়।
+- Replication asynchronous হলে leader মরার সময় শেষ কয়েকটা commit replica-তে পৌঁছায়নি।
+
+তাই বাস্তবে কয়েকটা কৌশল একসাথে: disk-এ লেখা, replica, আর আলাদা জায়গায় backup। কোনোটাই একা যথেষ্ট না।
+
+PostgreSQL-এ `synchronous_commit = off` দিলে commit-এর সময় fsync-এর অপেক্ষা হয় না, commit দ্রুত হয়। দাম: crash হলে শেষ কিছু commit হারাতে পারে (নিচে হিসাব 3)। Database ভাঙে না, শুধু সেই commit-গুলো থাকে না। Click log-এ চলে; payment-এ না।
+
+### 9. BASE: "ACID না" বলার আরেক নাম
+
+NoSQL-এর শুরুর দিকে কিছু system নিজেদের পরিচয় দিত <Term name="BASE">Basically Available, Soft state, Eventual consistency: ACID-এর পুরো নিশ্চয়তা না দেওয়া system-গুলোর ঢিলেঢালা বর্ণনা; মূল কথা হলো সব সময় উত্তর দেওয়া, আর data কিছুক্ষণ পর মিলে যাওয়া।</Term> হিসেবে।
+
+- **Basically Available:** কিছু node মরে গেলেও system উত্তর দেয়, হয়তো পুরোনো data দিয়ে।
+- **Soft state:** data-র অবস্থা সময়ের সাথে নিজে নিজে বদলাতে পারে, নতুন লেখা না এলেও (replica-গুলো মিলছে)।
+- **Eventual consistency:** নতুন লেখা বন্ধ হলে কিছুক্ষণ পর সব replica একই মানে পৌঁছায়।
+
+সত্যি বলতে BASE-এর একমাত্র নিশ্চিত মানে "ACID না"। কোন নিশ্চয়তা আছে আর কোনটা নেই, সেটা প্রতিটা database-এ আলাদা। আর পার্থক্যও কমে এসেছে: MongoDB এখন multi-document transaction দেয়, আর অনেক SQL database replica থেকে পুরোনো data পড়তে দেয়। তাই interview-এ "SQL মানে ACID, NoSQL মানে BASE" বলো না। বলো, এই কাজে কোন নিশ্চয়তা লাগবে, আর এই database সেটা দেয় কিনা।
+
+### 10. এক object বনাম কয়েকটা object
+
+Checkout-এ চারটা table-এ লেখা: এটা **multi-object transaction**। কখন এটা লাগে?
+
+- **Denormalized data:** `order_count` আর `orders` আলাদা জায়গায়। একটা বদলালে আরেকটাও বদলাতে হয়, একসাথে।
+- **Foreign key-র দুই পাশ:** order আর তার payment।
+- **Secondary index:** তুমি না লিখলেও database নিজে মূল row আর index দুটোই বদলায়; transaction না থাকলে index-এ এক মান, table-এ আরেক মান দেখা যেত।
+
+অন্যদিকে, একটা row বা একটা document-এ লেখাও মাঝপথে ভাঙতে পারে: 20 KB-র একটা JSON লেখার মাঝে বিদ্যুৎ গেল, বা অন্য কেউ ঠিক সেই সময় পড়ছে। তাই প্রায় সব database একটা object-এ লেখার জন্য atomicity আর isolation দেয়: crash-এ WAL দিয়ে, একসাথে পড়া-লেখায় সেই row-এ ছোট lock দিয়ে। পুরোনো আর নতুন মান মেশানো কোনো অবস্থা কেউ দেখে না।
+
+### 11. এক row-এ atomic লেখা: race-এর সবচেয়ে সস্তা সমাধান
+
+উপরের lost update-এর মূল সমস্যা: পড়া আর লেখার মাঝে ফাঁক, আর সেই ফাঁকে app-এর memory-তে পুরোনো মান। ফাঁকটা বন্ধ করো, database-কে দিয়েই হিসাব করাও:
+
+```sql
+UPDATE products SET stock = stock - 1 WHERE id = 7 AND stock > 0;
+```
+
+এটা একটা <Term name="Atomic Operation">একটা ধাপে পড়া, হিসাব আর লেখা, যার মাঝে অন্য কেউ ঢুকতে পারে না; যেমন stock = stock - 1 বা MongoDB-র $inc।</Term>। Database row-টা lock করে, তখনকার আসল মান পড়ে, শর্ত দেখে, লেখে, তারপর ছাড়ে। দুজন একসাথে এলে দ্বিতীয়জন অপেক্ষা করে আর প্রথমজনের লেখা মান দেখে। (এটা default read committed-এর আচরণ। PostgreSQL-এর কড়া level-এ দ্বিতীয়জন বরং serialization error পায় আর retry করে; ফল একই, oversell হয় না।)
+
+App-এ দেখো কয়টা row বদলাল: `rowCount === 0` মানে stock শেষ, order বানিও না। শর্তটা (`stock > 0`) না দিলে lost update বন্ধ হয়, কিন্তু oversell না; stock -1 হয়ে যায়। `CHECK (stock >= 0)` থাকলে সেটাও database ধরে।
+
+MongoDB-তে:
+
+```ts
+const r = await products.updateOne({ _id: 7, stock: { $gt: 0 } }, { $inc: { stock: -1 } });
+if (r.modifiedCount === 0) throw new Error('out of stock');
+```
+
+হিসাবটা যখন database-এ লেখা যায় না (ধরো price নতুন করে হিসাব করতে বাইরের API লাগে), তখন <Term name="Compare-and-Set">একটা মান শুধু তখনই লেখা যখন সেটা এখনো আগে পড়া মানের সমান; মাঝে কেউ বদলে থাকলে লেখা হয় না, তখন আবার পড়ে চেষ্টা করতে হয়।</Term>:
+
+```sql
+UPDATE products SET stock = $new WHERE id = 7 AND stock = $old;
+```
+
+0 row বদলালে মাঝে কেউ বদলেছে: আবার পড়ো, আবার হিসাব করো, আবার চেষ্টা করো। এই ধারণার পুরো রূপ (version column দিয়ে optimistic locking) আর বিপরীতটা (`SELECT … FOR UPDATE`) <LessonLink id="m05-l15-lost-updates-locking" />-এ।
+
+কিছু NoSQL database এই compare-and-set বা increment-কে "lightweight transaction" বা "transaction" নাম দেয়। নাম দেখে ভুল বুঝো না: এগুলো এক object-এর atomic লেখা, কয়েক object-এর transaction না।
+
+### 12. MongoDB-তে transaction কখন লাগে
+
+MongoDB-তে একটা document-এ লেখা সবসময় atomic, document-এর ভেতরে nested array থাকলেও। তাই <LessonLink id="m05-l02-data-relationships" />-এর মতো একসাথে বদলানো data একটা document-এ রাখলে (order আর তার item-গুলো) বেশিরভাগ সময় transaction লাগেই না।
+
+কয়েকটা document বা collection একসাথে বদলাতে হলে multi-document transaction আছে: replica set-এ version 4.0 থেকে, sharded cluster-এ 4.2 থেকে। কয়েকটা জিনিস মনে রাখো:
+
+- Standalone (একটা মাত্র) MongoDB server-এ চলে না; replica set লাগে, এমনকি development-এও একটা member-এর replica set।
+- Default-এ একটা transaction 60 সেকেন্ডের বেশি চললে MongoDB নিজেই abort করে।
+- Transaction-এর খরচ আছে; MongoDB-র নিজের পরামর্শ হলো data model এমনভাবে বানানো যাতে বেশিরভাগ কাজ এক document-এ হয়।
+
+### 13. Abort হলে কী করবে: retry, কিন্তু সাবধানে
+
+Transaction-এর বড় সুবিধা: abort হলে কিছুই বদলায়নি, তাই আবার চালানো নিরাপদ। ORM-গুলো অনেক সময় error দেখলে শুধু exception ছুড়ে দেয়, user দেখে 500। অথচ অনেক error অস্থায়ী, আরেকবার চালালেই চলত।
+
+কিন্তু retry সবসময় ঠিক না:
+
+**ক. শুধু অস্থায়ী error-এ retry।**
+
+- <Term name="Deadlock">দুটো transaction একে অপরের ধরে রাখা lock-এর জন্য অপেক্ষা করছে, কেউ এগোতে পারছে না; database একটাকে abort করে আরেকটাকে চলতে দেয়।</Term> (PostgreSQL error code `40P01`), serialization failure (`40001`), failover-এর সময় connection কাটা: আবার চেষ্টা করলে চলার সম্ভাবনা বেশি।
+- Constraint ভাঙা, ভুল input, "stock শেষ": আবার চালালেও একই ফল। Retry মানে সময় নষ্ট।
+
+**খ. Commit হয়েছিল কিনা জানো না।** Database commit করল, উত্তর পথে হারাল। App দেখল error, retry করল, এখন দুটো order। এটা transaction-এর ক্ষমতার বাইরে, কারণ দ্বিতীয় transaction-টা database-এর চোখে সম্পূর্ণ নতুন আর বৈধ কাজ। সমাধান সেই <Term name="Idempotency Key">একটা কাজের জন্য client-এর বানানো অনন্য নাম, যা সেই কাজের প্রতিটা retry-তে একই থাকে, যাতে server বোঝে এটা নতুন কাজ না।</Term> (<LessonLink id="m03-l08-idempotency" section="3. Idempotency key: client নাম দেয়" />): `orders.idem_key`-এ unique constraint, আর transaction-এর শুরুতে দেখা "এই key-র order আগেই আছে কিনা"।
+
+**গ. Overload-এ retry আগুনে ঘি।** Database ভারে ধীর বলে deadlock বা timeout হচ্ছে। সবাই সাথে সাথে retry করলে ভার দ্বিগুণ। তাই <Term name="Exponential Backoff">প্রতিবার ব্যর্থ হলে পরের চেষ্টার আগে আগের চেয়ে দ্বিগুণ (বা কয়েক গুণ) সময় অপেক্ষা করা, যাতে চাপে থাকা system সামলে নেওয়ার সময় পায়।</Term> আর সর্বোচ্চ কয়েকবার। এলোমেলো অপেক্ষা (jitter) যোগ করার কারণ <LessonLink id="m12-l02-retry-backoff-jitter" />-এ।
+
+**ঘ. Transaction-এর বাইরের কাজ।** Transaction-এর ভেতরে email পাঠালে, বা payment gateway-তে charge করলে, ROLLBACK সেটা ফেরাতে পারে না। Retry হলে email দুবার যায়। Database-এর লেখা আর বাইরের কাজ একসাথে নিশ্চিত করার উপায় outbox pattern (<LessonLink id="m10-l16-outbox" />): transaction-এ শুধু "email পাঠাতে হবে" লেখাটা রাখো, আলাদা worker পরে পাঠায়।
+
+MongoDB-র `withTransaction` অস্থায়ী error (`TransientTransactionError`) আর "commit হয়েছিল কিনা অজানা" (`UnknownTransactionCommitResult`) দুটোতেই নিজে থেকে আবার চেষ্টা করে। তাই callback-এর ভেতরের code আবার চালানো নিরাপদ হতে হবে: ভেতরে email পাঠানো বা বাইরের API ডাকা চলবে না।
+
+আর leaderless replication-এর কিছু database (<LessonLink id="m05-l22-leaderless-quorum" />) "best effort" চলে: error হলে আগে যা লেখা হয়েছে তা ফেরায় না। সেখানে পরিষ্কারের দায় পুরোটা app-এর।
+
+<CheckoutLab />
+
+## নিজে চালিয়ে দেখো
+
+1. Checkout lab-এ transaction বন্ধ, crash "2টার পর"। কোন invariant ভাঙল? এখন transaction চালু করো। কী বদলাল?
+2. Transaction চালু রেখে crash "হবে না", "উত্তর হারাল" চালু, retry চালু। Transaction থাকার পরও কোন নিয়ম ভাঙল, কেন?
+3. এবার idempotency key চালু করো। দ্বিতীয় চেষ্টায় কী হলো?
+4. Transaction বন্ধ, crash 3টার পর, retry চালু। শেষে stock কত? কয়টা order? কোন কোন নিয়ম ভাঙা?
+5. Race lab-এ "পড়ো, app-এ হিসাব, লেখো", stock 5। Next চেপে শেষ পর্যন্ত যাও। Stock কত হওয়ার কথা ছিল, কত হলো?
+6. Stock "শেষ 1টা" করো। কয়টা order হলো? এবার "এক atomic UPDATE" বেছে আবার চালাও।
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Transaction আর idempotency ছাড়া দিনে কয়টা ভাঙা order।** ধরো দিনে 50,000 checkout। দুটো হার **অনুমান** (তোমার system-এ log দেখে আসল সংখ্যা বের করবে): 0.1% checkout মাঝপথে ভাঙে (deploy-এর সময় restart, timeout), 0.05%-এ উত্তর হারায় আর client retry করে।
+
+<Calc
+  title="ছোট হার, বড় সংখ্যা"
+  steps={[
+    { label: 'মাঝপথে ভাঙা checkout (transaction নেই)', expression: '50,000 × 0.001', result: '50টা অর্ধেক order প্রতিদিন' },
+    { label: 'মাসে', expression: '50 × 30', result: '1,500টা, প্রতিটা হাতে খুঁজে ঠিক করতে হবে' },
+    { label: 'উত্তর হারিয়ে retry (idempotency key নেই)', expression: '50,000 × 0.0005', result: '25টা দ্বিগুণ order আর দ্বিগুণ charge প্রতিদিন' },
+  ]}
+/>
+
+হার শুনতে নগণ্য, কিন্তু প্রতিটা অর্ধেক order মানে হিসাবের গরমিল, আর প্রতিটা দ্বিগুণ charge মানে একজন রাগী customer আর একটা refund। Transaction প্রথম সংখ্যাকে 0 করে; idempotency key দ্বিতীয়টাকে।
+
+**হিসাব 2: Retry-তে কত সময় যায়।** Exponential backoff: শুরু 50 ms, প্রতিবার দ্বিগুণ, সর্বোচ্চ 4 চেষ্টা।
+
+<Calc
+  title="চারবার চেষ্টায় সর্বোচ্চ অপেক্ষা"
+  steps={[
+    { label: 'চেষ্টা 1, 2, 3-এর পরের অপেক্ষা', expression: '50, 50 × 2, 50 × 4', result: '50, 100, 200 ms' },
+    { label: 'মোট অপেক্ষা (চতুর্থ চেষ্টার আগে পর্যন্ত)', expression: '50 + 100 + 200', result: '350 ms' },
+    { label: 'Jitter দিলে (0 থেকে পুরো সময়ের মধ্যে এলোমেলো) গড়ে', expression: '350 ÷ 2', result: '175 ms' },
+  ]}
+/>
+
+User-এর request-এর মোট সময়ের সীমা ধরো 2 সেকেন্ড। 350 ms অপেক্ষা আর চারটা transaction মিলিয়ে সেই সীমার ভেতরে থাকতে হবে। তাই retry সংখ্যা অসীম না, কয়েকটা।
+
+**হিসাব 3: `synchronous_commit = off`-এর ঝুঁকি।** PostgreSQL-এর WAL writer process প্রতি `wal_writer_delay` (default 200 ms) পর পর জমা WAL disk-এ লেখে। PostgreSQL-এর documentation অনুযায়ী এই setting-এ ঝুঁকির সর্বোচ্চ জানালা `wal_writer_delay`-এর তিন গুণ। ধরো প্রতি সেকেন্ডে 800 commit।
+
+<Calc
+  title="Crash হলে সর্বোচ্চ কয়টা commit হারায়"
+  steps={[
+    { label: 'ঝুঁকির জানালা', expression: '3 × 200 ms', result: '600 ms' },
+    { label: 'এই সময়ে commit', expression: '800 × 0.6', result: '480টা commit' },
+  ]}
+/>
+
+এই 480টার প্রতিটার client "সফল" উত্তর পেয়েছিল। Analytics event-এ এটা মেনে নেওয়া যায়; order বা payment-এ না। PostgreSQL এই setting transaction প্রতি বদলাতে দেয়, তাই শুধু কম জরুরি লেখায় বন্ধ করা যায়।
+
+**হিসাব 4: Durability-র দাম, fsync।** ধরো একটা `fsync`-এ 2 ms লাগে (**অনুমান**; disk অনুযায়ী অনেক কম-বেশি হয়)। প্রতিটা commit আলাদা fsync চাইলে:
+
+<Calc
+  title="প্রতি commit-এ একটা fsync বনাম group commit"
+  steps={[
+    { label: 'এক সেকেন্ডে একটার পর একটা fsync', expression: '1,000 ms ÷ 2 ms', result: '500 commit/s' },
+    { label: 'একসাথে আসা 20টা commit একটা fsync-এ (group commit)', expression: '500 × 20', result: '10,000 commit/s' },
+  ]}
+/>
+
+তাই database-গুলো একই মুহূর্তে আসা কয়েকটা commit-এর WAL একসাথে disk-এ লেখে। Durability ছাড়তে হয় না, শুধু কয়েকজন একটা fsync ভাগ করে নেয়।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. Atomicity: crash-এ অর্ধেক কাজ, transaction থাকলে আর না থাকলে"
+  code={atomicityCode}
+  input={atomicityInput}
+  output={atomicityOutput}
+  python={atomicityPython}
+>
+
+- **Input:** stock 10, checkout-এর চারটা লেখা, দুটো লেখার পর crash।
+- **Transaction ছাড়া:** stock 9, order 1, payment 0, order_count 0। চারটা invariant-এর তিনটা ভাঙা।
+- **Transaction-এ:** ROLLBACK, সব আগের মতো (10/0/0/0)। নতুন transaction-এ আবার চেষ্টা: 9/1/1/1, সব ঠিক।
+- **Stock 0-তে আবার কেনা:** `CHECK (stock >= 0)` ভাঙল, order-এর লেখাসহ পুরো transaction বাতিল।
+
+কোথায় লাগে: একের বেশি table বা document একসাথে বদলায় এমন প্রতিটা কাজে: checkout, টাকা পাঠানো, signup-এ user আর তার প্রথম workspace বানানো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Retry: অস্থায়ী error, backoff আর idempotency key"
+  code={retryCode}
+  input={retryInput}
+  output={retryOutput}
+  python={retryPython}
+>
+
+- **Input:** একটা order function, যেটা commit-এর পর উত্তর হারাতে পারে, deadlock দিতে পারে, বা ভুল input পেতে পারে।
+- **উত্তর হারাল, key নেই:** দুটো order (1 আর 2)। Transaction ঠিকমতো কাজ করেছে, তবু ভুল।
+- **উত্তর হারাল, key আছে:** দ্বিতীয় চেষ্টা আগের order 3 ফেরত দিল, নতুন order বানাল না।
+- **দুটো deadlock:** 50 আর 100 ms অপেক্ষার পর তৃতীয় চেষ্টায় সফল।
+- **ভুল input:** একবারও retry হয়নি, কারণ আবার চালালেও একই ফল।
+
+কোথায় লাগে: প্রতিটা লেখার API-তে। Node.js-এ error-এর `code` দেখে (`40P01`, `40001`) ঠিক করো retry করবে কিনা।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Race: পড়ো-হিসাব-লেখো বনাম atomic UPDATE বনাম compare-and-set"
+  code={raceCode}
+  input={raceInput}
+  output={raceOutput}
+  python={racePython}
+>
+
+- **Input:** দুই buyer, stock 5 আর stock 1, দুজনেই লেখার আগে পড়ে।
+- **পড়ো-হিসাব-লেখো:** stock 5 থেকে দুটো order কিন্তু stock 4 (হওয়ার কথা 3)। Stock 1 থেকে দুটো order, stock 0, অথচ হওয়ার কথা -1: একটা জিনিস দুজনকে বিক্রি।
+- **Atomic UPDATE … WHERE stock > 0:** stock 5 থেকে ঠিক 3। Stock 1 থেকে একটাই order, B পেল 0 row, "out of stock"।
+- **Compare-and-set:** B-এর লেখা 0 row বদলাল, কারণ stock আর 5 নেই। আবার পড়ে 4 দেখে চেষ্টা করল, এবার সফল, stock 3।
+
+কোথায় লাগে: stock, wallet balance, seat booking, coupon-এর ব্যবহার সংখ্যা: যেখানেই একটা সংখ্যা অনেকে একসাথে কমায় বা বাড়ায়।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="একসাথে কয়েকটা লেখা বা কয়েকজন লেখক: কোন হাতিয়ার"
+  rows={[
+    {
+      option: 'Transaction ছাড়া (autocommit)',
+      benefits: 'সবচেয়ে কম কাজ আর অপেক্ষা; একটা লেখার কাজে যথেষ্ট।',
+      costs: 'কয়েকটা লেখার মাঝে crash হলে অর্ধেক অবস্থা থেকে যায়, ফেরার উপায় নেই।',
+      chooseWhen: 'কাজটা একটাই row বা document-এ, বা হারালেও ক্ষতি নেই (log, analytics)।',
+    },
+    {
+      option: 'এক row-এ atomic লেখা (stock = stock - 1, $inc, শর্তসহ UPDATE)',
+      benefits: 'Lost update আর oversell বন্ধ, কোনো transaction বা lock-এর ঝামেলা ছাড়া; খুব দ্রুত।',
+      costs: 'শুধু এক object-এ, আর হিসাবটা database-এ লেখা যেতে হবে।',
+      chooseWhen: 'Counter, stock, balance-এর মতো একটা সংখ্যা অনেকে একসাথে বদলায়।',
+    },
+    {
+      option: 'Multi-object transaction (default isolation)',
+      benefits: 'কয়েকটা লেখা একসাথে commit বা বাতিল; crash-এ অর্ধেক অবস্থা নেই; abort-এর পর retry নিরাপদ।',
+      costs: 'Connection ধরে রাখে, lock-এ অপেক্ষা আর deadlock হতে পারে; দুর্বল isolation-এ race তবু ঘটে।',
+      chooseWhen: 'কয়েকটা table বা document-এর invariant একসাথে ঠিক রাখতে হবে।',
+    },
+    {
+      option: 'Transaction + idempotency key',
+      benefits: 'উত্তর হারিয়ে retry হলেও কাজ একবারই হয়।',
+      costs: 'Key রাখার জায়গা আর unique constraint, client-কে key পাঠাতে হয়।',
+      chooseWhen: 'টাকা বা stock জড়িত যেকোনো লেখা, যেটা client retry করতে পারে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **PostgreSQL, MySQL (InnoDB):** পুরো transaction, constraint, deadlock detection। MySQL-এর পুরোনো MyISAM engine transaction দেয় না; আজকের default InnoDB দেয়।
+- **MongoDB:** এক document সবসময় atomic; কয়েক document-এ transaction replica set-এ। বেশিরভাগ কাজ data model দিয়েই এক document-এ আনা হয়।
+- **Redis:** প্রতিটা command atomic (`INCR`, `DECRBY`)। `MULTI`/`EXEC` কয়েকটা command একসাথে চালায়, কিন্তু মাঝের কোনো command ব্যর্থ হলে আগেরগুলো ফেরায় না। SQL-এর মতো rollback নেই। Cache-এর lesson-এ (M06) বিস্তারিত।
+- **Payment, wallet, booking system:** এখানে transaction, idempotency key আর atomic লেখা তিনটাই একসাথে, কোনোটা বাদ দেওয়া যায় না।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, প্রথম দিন থেকে। একের বেশি লেখা একসাথে বদলায় এমন প্রতিটা route-এ transaction দাও, stock বা balance-এ শর্তসহ atomic UPDATE লেখো, আর order তৈরির API-তে idempotency key নাও। এগুলো পরে যোগ করা কঠিন, কারণ ততদিনে ভাঙা data জমে যায়।
+
+## সাধারণ ভুল
+
+1. **Pool-এ `BEGIN` পাঠানো।** `pool.query('BEGIN')` এক connection-এ, পরের query আরেকটায়। কোনো error আসে না, কিন্তু transaction-ও নেই। সবসময় `pool.connect()` দিয়ে একটা client নাও।
+2. **`release()` ভুলে যাওয়া বা ROLLBACK না করা।** Error-এর পথে connection আটকে থাকে, pool খালি হয়ে app থামে।
+3. **"Transaction দিয়েছি, তাই race নেই" ভাবা।** Default isolation-এ পড়ো-হিসাব-লেখো এখনো lost update দেয়। Atomic UPDATE বা lock লাগে।
+4. **সব error-এ retry।** Constraint ভাঙা বা ভুল input বারবার চালিয়ে লাভ নেই, আর overload-এ backoff ছাড়া retry ভার আরও বাড়ায়।
+5. **Transaction-এর ভেতরে বাইরের কাজ।** Email, payment gateway, অন্য service-এ HTTP call: ROLLBACK এগুলো ফেরায় না, আর লম্বা network call পুরো সময় lock ধরে রাখে।
+6. **লম্বা transaction।** User-এর input-এর অপেক্ষায় transaction খোলা রাখা, বা হাজার হাজার row এক transaction-এ। Lock আর connection দীর্ঘ সময় আটকে থাকে, অন্যরা অপেক্ষা করে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Transaction কয়েকটা লেখাকে এক করে: হয় সব commit, নয় সব rollback; crash হলে database নিজেই অসমাপ্ত কাজ ফেলে দেয়।',
+    'Atomicity মানে abort করা যায়, তাই retry নিরাপদ। Consistency মানে app-এর invariant, যেটা app-এর দায়িত্ব; constraint দিয়ে database-কে পাহারায় লাগাও।',
+    'Isolation-এর আদর্শ serializable, কিন্তু default level দুর্বল; transaction-এর ভেতরেও পড়ো-হিসাব-লেখো lost update দিতে পারে। Atomic UPDATE … WHERE stock > 0 সবচেয়ে সস্তা সমাধান।',
+    'Durability = WAL + fsync + replica + backup, কোনোটাই একা নিখুঁত না। BASE-এর আসল মানে শুধু "ACID না"।',
+    'Retry শুধু অস্থায়ী error-এ, backoff দিয়ে; commit হয়েছিল কিনা না জানলে idempotency key; বাইরের side effect transaction ফেরাতে পারে না।',
+  ]}
+/>
+
+## এরপর কী
+
+Isolation নিয়ে একটা প্রশ্ন খোলা রইল। Serializable সবচেয়ে নিরাপদ, তবু database-গুলো default-এ দুর্বল level দেয়। সেই দুর্বল level আসলে ঠিক কী কী আটকায়? একটা transaction আরেকটার এখনো-commit-না-হওয়া লেখা দেখতে পায় কি? দুটো transaction একই row-এ একসাথে লিখতে গেলে কী হয়? সবচেয়ে প্রাথমিক level দিয়ে শুরু করব।
+
+পরের lesson: <LessonLink id="m05-l13-read-committed" />।

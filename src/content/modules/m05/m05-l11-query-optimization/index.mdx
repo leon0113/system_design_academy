@@ -1,0 +1,423 @@
+import { NPlusOneLab, PlannerLab } from './diagrams';
+import { explainCode, explainInput, explainOutput, explainPython, nplusoneCode, nplusoneInput, nplusoneOutput, nplusonePython, topqueriesCode, topqueriesInput, topqueriesOutput, topqueriesPython } from './code';
+
+## আজকের সমস্যা
+
+তোমার e-commerce app ছয় মাস ভালো চলল। এখন user বলছে "order page খুলতে 3 সেকেন্ড লাগে", database server-এর CPU সারাদিন 80%। তুমি জানো B-tree কীভাবে কাজ করে, composite index কেন লাগে। কিন্তু প্রশ্ন হলো:
+
+- App-এ শত শত query। **কোনটা** আসলে সমস্যা?
+- সেই query-তে database **আসলে কী করছে**: index ব্যবহার করছে, নাকি পুরো table পড়ছে?
+- Index দিলাম, তবু database সেটা ব্যবহার করছে না। **কেন?**
+
+আন্দাজে index দেওয়া বা query নতুন করে লেখা সময় নষ্ট, আর প্রায়ই নতুন সমস্যা আনে (প্রতিটা index লেখা ধীর করে, আগের lesson)। দরকার একটা মাপা প্রক্রিয়া।
+
+## এক লাইনে উত্তর
+
+আগে মাপো: কোন query সব মিলিয়ে সবচেয়ে বেশি সময় নিচ্ছে (pg_stat_statements, slow query log, MongoDB profiler)। তারপর `EXPLAIN ANALYZE` দিয়ে দেখো database-এর planner কোন plan বেছেছে, প্রতিটা ধাপে কত row অনুমান করেছিল আর আসলে কত পেল। Plan থেকে সমস্যা ধরো (full scan, আলাদা sort, ভুল অনুমান, N+1), একটা জিনিস বদলাও, আবার মাপো।
+
+## সহজ উদাহরণ
+
+একটা ডেলিভারি কোম্পানির রুট-planner ভাবো। সকালে সে ঠিক করে কোন রাস্তায় যাবে, তার জানা তথ্য দিয়ে: কোন রাস্তায় সাধারণত কত জ্যাম, কোথায় flyover আছে। রাস্তা সে নিজে বানায় না, শুধু বেছে নেয়।
+
+- নতুন flyover খুলেছে কিন্তু planner জানে না: পুরোনো লম্বা রাস্তাই নেবে (statistics পুরোনো)।
+- Flyover নেই: যত বুদ্ধিই থাক, ঘুরপথেই যেতে হবে (index নেই)।
+- Planner ঠিক রাস্তা বেছেছে, কিন্তু driver প্রতিটা প্যাকেটের জন্য আলাদা করে গুদামে ফিরে আসছে: রাস্তা না, কাজের ধরনটাই সমস্যা (N+1)।
+
+Database-এর planner ঠিক এমন: তুমি বলো **কী** চাও (SQL), সে ঠিক করে **কীভাবে** আনবে, তার জানা statistics দিয়ে।
+
+উদাহরণ কোথায় মেলে না: রুট-planner রাস্তায় নেমে জ্যাম দেখে মাঝপথে রাস্তা বদলাতে পারে। বেশিরভাগ database-এর planner query শুরুর আগেই plan ঠিক করে, চলার মাঝে বদলায় না। তাই শুরুর অনুমান ভুল হলে পুরো query ভুল পথে চলে।
+
+## ধাপে ধাপে
+
+### 1. আগে মাপো: কোন query আসলে সমস্যা
+
+সবচেয়ে ধীর query সবসময় সবচেয়ে বড় সমস্যা না। দুটো query ভাবো:
+
+- একটা report query: 1 সেকেন্ড, দিনে 200 বার।
+- Product page-এর query: 3 ms, দিনে 18,000 বার।
+
+প্রথমটা দিনে 200 সেকেন্ড, দ্বিতীয়টা 54 সেকেন্ড database-এর সময় খায়। কিন্তু দ্বিতীয়টা প্রতিটা user-এর প্রতিটা page-এ। তাই দুটো সংখ্যাই দেখতে হয়: **মোট সময়** (calls × গড়) কোনটা database-কে সবচেয়ে ব্যস্ত রাখে, আর **একবারের সময়** কোনটা user-কে সবচেয়ে বেশি অপেক্ষা করায়।
+
+কোথা থেকে এই সংখ্যা পাবে:
+
+- **PostgreSQL:** `pg_stat_statements` extension। প্রতিটা query-কে "shape"-এ ভাগ করে (মানগুলো `$1`, `$2` দিয়ে বদলে) রাখে কতবার চলেছে (`calls`), মোট সময় (`total_exec_time`), গড় (`mean_exec_time`)। আর `log_min_duration_statement = 500` দিলে 500 ms-এর বেশি সময় নেওয়া প্রতিটা query log-এ লেখা হয়।
+- **MySQL:** slow query log (`slow_query_log`, `long_query_time`), আর `performance_schema`-র digest table।
+- **MongoDB:** profiler, `db.setProfilingLevel(1, { slowms: 100 })`; 100 ms-এর বেশি সময়ের operation server log-এও আসে।
+- **তোমার Node.js app-এ:** ORM-এর query log চালু করো (Prisma-য় `log: ['query']`, Mongoose-এ `mongoose.set('debug', true)`), বা নিজের database helper-এ প্রতিটা query-র সময় মাপো। একটা request-এ কয়টা query চলছে, এখান থেকেই ধরা পড়ে।
+
+Code sample 3 একটা দিনের 20,000 query-র log থেকে ঠিক `pg_stat_statements`-এর মতো হিসাব করে। সবচেয়ে ধীর report query মোট সময়ের 67%, আর 3 ms-এর product query দ্বিতীয়, 18%।
+
+### 2. Query কীভাবে চলে: planner
+
+SQL-এ তুমি বলো **কী** চাও: "এই email-এর user-এর শেষ 20টা order"। **কীভাবে** আনবে, সেটা বলো না। সেই সিদ্ধান্ত নেয় database-এর <Term name="Query Planner">Database-এর যে অংশ একটা query কীভাবে চালাবে ঠিক করে: কোন index ব্যবহার করবে, কোন table আগে পড়বে, কীভাবে join করবে; সম্ভাব্য উপায়গুলোর খরচ অনুমান করে সবচেয়ে সস্তাটা বেছে নেয় (optimizer-ও বলে)।</Term>
+
+একটা query-র তিন ধাপ:
+
+1. **Parse:** SQL ঠিকঠাক লেখা কি না, table আর column আছে কি না।
+2. **Plan:** সম্ভাব্য সব উপায় ভাবা। users আগে না orders আগে? Index দিয়ে না পুরো table? কোন join পদ্ধতি? প্রতিটা উপায়ের খরচ অনুমান করে সবচেয়ে সস্তাটা বাছা।
+3. **Execute:** বাছাই করা plan চালানো।
+
+খরচের অনুমান millisecond-এ হয় না, database-এর নিজস্ব একক দিয়ে হয়। PostgreSQL-এ: একটা page পরপর পড়া = 1 (`seq_page_cost`), এলোমেলো জায়গার একটা page = 4 (`random_page_cost`), প্রতিটা row প্রক্রিয়া করা = 0.01 (`cpu_tuple_cost`)। এলোমেলো page-কে 4 গুণ দামি ধরা হয়েছিল hard disk-এর যুগে; SSD-তে অনেকে এটা প্রায় 1.1-এ নামায়, তাতে planner index বেশি পছন্দ করে।
+
+### 3. Planner-এর চোখ: statistics
+
+খরচ অনুমান করতে planner-কে জানতে হয় **কত row মিলবে**। `WHERE status = 'pending'` কি 10টা row দেবে, না 5 লাখ? 10টা হলে index, 5 লাখ হলে পুরো table।
+
+একটা শর্ত table-এর কত অংশ row দেয়, তার নাম <Term name="Selectivity">একটা শর্ত table-এর কত ভাগ row-কে মেলায়; যেমন 10 লাখের মধ্যে 100টা মিললে 0.01%। কম ভাগ মিললে (বেশি selective) index লাভজনক, বেশি ভাগ মিললে পুরো table পড়া সস্তা।</Term>
+
+এটা জানতে database প্রতিটা column-এর একটা সারাংশ রাখে, যাকে statistics বলে। PostgreSQL-এর `pg_stats` view-এ দেখা যায়:
+
+- **কতগুলো আলাদা মান** (`n_distinct`): email-এ প্রায় সব আলাদা, status-এ 4টা।
+- **সবচেয়ে বেশি দেখা মান আর তাদের ভাগ** (`most_common_vals`, `most_common_freqs`): "delivered 60%, pending 5%"।
+- **মানগুলো কীভাবে ছড়ানো** (`histogram_bounds`): range শর্তে কত row পড়বে আন্দাজ করতে।
+
+Statistics বানায় `ANALYZE` command: table থেকে একটা নমুনা নিয়ে এই সারাংশ হিসাব করে। PostgreSQL-এর autovacuum নিয়মিত নিজে থেকে এটা চালায়। কিন্তু বড় data load বা হঠাৎ বড় বদলের পরে statistics পুরোনো থাকতে পারে, আর তখন planner ভুল অনুমানে ভুল plan বাছে (অংশ 5, আর নিচের lab)।
+
+### 4. EXPLAIN: planner কী ঠিক করেছে
+
+Planner-এর সিদ্ধান্ত দেখার উপায় `EXPLAIN`। এটা দেখায় <Term name="Execution Plan">একটা query চালাতে database যে ধাপগুলো নেবে তার গাছ: কোন table কীভাবে পড়বে (পুরো, index দিয়ে), কীভাবে join করবে, কোথায় sort; প্রতিটা ধাপের অনুমিত খরচ আর row সহ। EXPLAIN দিয়ে দেখা যায়।</Term>
+
+```sql
+EXPLAIN SELECT * FROM orders WHERE user_id = 42 ORDER BY created_at DESC LIMIT 20;
+```
+
+```text
+Limit  (cost=412.31..412.36 rows=20 width=48)
+  ->  Sort  (cost=412.31..412.56 rows=100 width=48)
+        Sort Key: created_at DESC
+        ->  Index Scan using orders_user_idx on orders  (cost=0.42..409.65 rows=100 width=48)
+              Index Cond: (user_id = 42)
+```
+
+কীভাবে পড়বে:
+
+- **গাছটা ভেতর থেকে বাইরে চলে।** সবচেয়ে ভেতরের (সবচেয়ে বেশি indent) ধাপ আগে: `Index Scan` user 42-এর order আনে, তারপর `Sort`, তারপর `Limit` প্রথম 20টা নেয়।
+- **`cost=0.42..409.65`:** প্রথম row দিতে কত খরচ .. সব row দিতে কত। একক ওপরের অংশের মতো, millisecond না।
+- **`rows=100`:** planner-এর অনুমান, এই ধাপ কয়টা row দেবে।
+- **`width=48`:** প্রতিটা row গড়ে কত byte।
+
+এই plan-এ সমস্যা চোখে পড়ছে? `Sort` আছে। মানে index-এর ক্রম কাজে লাগছে না; user-এর সব order এনে sort করা হচ্ছে। আগের lesson-এর `(user_id, created_at)` index দিলে `Sort` চলে যাবে, আর `Index Scan Backward` সরাসরি শেষ 20টা দেবে।
+
+### 5. EXPLAIN ANALYZE: অনুমান বনাম আসল
+
+`EXPLAIN` শুধু plan দেখায়, চালায় না। `EXPLAIN ANALYZE` query **সত্যিই চালায়**, আর প্রতিটা ধাপের পাশে আসল সংখ্যা লেখে:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) SELECT ...;
+```
+
+```text
+Index Scan using orders_user_idx on orders  (cost=0.42..409.65 rows=100 width=48)
+                                            (actual time=0.031..0.412 rows=95 loops=1)
+  Buffers: shared hit=98 read=2
+Planning Time: 0.120 ms
+Execution Time: 0.480 ms
+```
+
+- **`actual time=0.031..0.412`:** প্রথম row আর শেষ row পেতে আসল millisecond।
+- **`rows=95`:** আসলে কয়টা row। অনুমান ছিল 100: কাছাকাছি, ভালো।
+- **`loops=1`:** এই ধাপ কতবার চলেছে। Nested loop-এর ভেতরের ধাপে loops হাজার হলে, আসল মোট সময় = সময় × loops।
+- **`Buffers: shared hit=98 read=2`:** 98টা page cache থেকে, 2টা disk থেকে।
+
+**সবচেয়ে গুরুত্বপূর্ণ জিনিস: অনুমিত rows আর আসল rows-এর তুলনা।** অনুমান 1, আসলে 50,000? বা অনুমান 5,000, আসলে 1? দশ গুণের বেশি ফারাক মানে planner ভুল তথ্যে সিদ্ধান্ত নিয়েছে। প্রথম সন্দেহ: পুরোনো statistics (`ANALYZE table_name` চালাও)। দ্বিতীয়: এমন শর্ত যার selectivity planner বুঝতে পারে না (যেমন দুটো column-এর মধ্যে সম্পর্ক)।
+
+**সাবধান:** `EXPLAIN ANALYZE` সত্যিই চালায়। `UPDATE` বা `DELETE`-এ চালালে data সত্যিই বদলাবে। তাই এভাবে:
+
+```sql
+BEGIN;
+EXPLAIN ANALYZE DELETE FROM sessions WHERE expires_at < now();
+ROLLBACK;
+```
+
+MongoDB-তে একই জিনিস: `db.orders.find({ user_id: 42 }).sort({ created_at: -1 }).limit(20).explain('executionStats')`। দেখবে `IXSCAN` না `COLLSCAN`, `SORT` stage আছে কি না, আর `totalKeysExamined`, `totalDocsExamined` বনাম `nReturned`। Examined অনেক বেশি আর returned অল্প হলে index ঠিকমতো কাজ করছে না।
+
+### 6. Table পড়ার চার উপায়
+
+Plan-এ সবচেয়ে বেশি দেখবে এই চারটা:
+
+| Node | কী করে | কখন বাছে |
+|---|---|---|
+| `Seq Scan` | পুরো table প্রথম থেকে শেষ, পরপর | কোনো index কাজে লাগে না, বা অনেক row মিলবে |
+| `Index Scan` | Index-এ নেমে প্রতিটা মেলানো entry-র row table থেকে আনে | অল্প row মিলবে |
+| `Index Only Scan` | শুধু index পড়ে, table-এ যায় না (covering index) | দরকারি সব column index-এ আছে |
+| `Bitmap Heap Scan` | আগে index থেকে মেলানো সব row-এর ঠিকানা জড়ো করে page-এর ক্রমে সাজায়, তারপর প্রতিটা page একবার পড়ে | মাঝারি সংখ্যক row; বা দুটো index-এর ফল মেলাতে (BitmapAnd, BitmapOr) |
+
+`Seq Scan` দেখলেই ঘাবড়াবে না। ছোট table-এ (কয়েক হাজার row) পুরোটা পড়া index-এর চেয়েও দ্রুত। আর অনেক row মিললে এলোমেলো page পড়ার চেয়ে পরপর পড়া সস্তা (আগের lesson-এর selectivity, আর হিসাব 4)। সমস্যা তখনই, যখন বড় table-এ অল্প row-এর জন্য `Seq Scan`।
+
+### 7. Join-এর তিন পদ্ধতি
+
+দুটো table join করতে planner তিনটার একটা বাছে:
+
+- **Nested Loop:** বাইরের table-এর প্রতিটা row-এর জন্য ভেতরের table-এ খোঁজো। ভেতরের table-এ join column-এ index থাকলে আর বাইরে অল্প row থাকলে সবচেয়ে দ্রুত: "1 জন user, তার order-গুলো index দিয়ে"। বাইরে হাজার হাজার row আর ভেতরে index না থাকলে ভয়ংকর ধীর।
+- **Hash Join:** ছোট table-টা পুরো পড়ে memory-তে একটা hash table বানাও, তারপর বড় table পরপর পড়ে প্রতিটা row hash table-এ মেলাও। দুই দিকেই অনেক row, join column-এ index নেই, এমন অবস্থায় ভালো।
+- **Merge Join:** দুই table-ই join column ধরে সাজানো থাকলে (বা সাজিয়ে নিয়ে) দুটো সাজানো তালিকা একসাথে হেঁটে মেলাও, merge sort-এর মতো। দুই দিক আগে থেকেই সাজানো থাকলে (যেমন দুটো index) ভালো।
+
+কোনটা ভালো, সেটা নির্ভর করে **কত row**-এর ওপর। তাই ভুল অনুমানে ভুল join বাছা খুব সাধারণ: planner ভাবল বাইরে 5,000 row, তাই hash join আর পুরো 10 লাখ order পড়া; আসলে বাইরে 1টা row, nested loop-এ 100টা order পড়লেই হতো। নিচের lab-এ statistics বন্ধ করে এটা নিজে দেখো।
+
+<PlannerLab />
+
+### 8. সাধারণ ধীর ধরন আর তাদের সমাধান
+
+**ক. Index নেই, বা ভুল index।** Plan-এ বড় table-এ `Seq Scan` অল্প row-এর জন্য, বা `Sort` যেটা index দিতে পারত। সমাধান আগের lesson-এর নিয়ম: equality, তারপর sort, তারপর range।
+
+**খ. Column-এর ওপর function।** `WHERE LOWER(email) = 'a@b.com'` বা `WHERE DATE(created_at) = '2026-12-25'`। Index আছে `email`-এ, কিন্তু query খুঁজছে `LOWER(email)`, যেটা index-এ সাজানো নেই। দুই সমাধান:
+
+- Query বদলাও যাতে column একা থাকে: `WHERE created_at >= '2026-12-25' AND created_at < '2026-12-26'`।
+- নয়তো সেই expression-এর ওপরই index বানাও: <Term name="Expression Index">একটা column-এর মান না, তার ওপর একটা হিসাবের ফলের ওপর বানানো index, যেমন LOWER(email); query-তে ঠিক একই expression থাকলে database এটা ব্যবহার করতে পারে।</Term>
+
+```sql
+CREATE INDEX users_email_lower ON users (LOWER(email));
+```
+
+Code sample 1-এর ধাপ 3-4 ঠিক এটা দেখায়: `email`-এ index থাকতেও `LOWER(email)`-এর query 1 লাখ order আর প্রতিটার user ছুঁয়েছে; expression index দেওয়ার পর 1টা user আর 5টা order।
+
+**গ. শুরুতে wildcard।** `WHERE name LIKE '%phone%'`। B-tree শুধু শুরু থেকে মেলাতে পারে (`LIKE 'phone%'`, আর PostgreSQL-এ সেটাও শুধু `C` collation বা `text_pattern_ops` index-এ)। মাঝের শব্দ খুঁজতে দরকার আলাদা index: PostgreSQL-এর `pg_trgm` (trigram) বা full-text search (<LessonLink id="m13-l04-inverted-index" />)।
+
+**ঘ. দরকারের বেশি column।** `SELECT *` সব column আনে: network-এ বেশি byte, আর covering index থাকলেও table-এ যেতে হয়। যা লাগে শুধু তা চাও।
+
+**ঙ. গভীর OFFSET।** `LIMIT 20 OFFSET 100000` মানে 1,00,020টা row পড়ে প্রথম 1 লাখ ফেলে দেওয়া। সমাধান cursor pagination (<LessonLink id="m03-l06-pagination" />)।
+
+**চ. পুরোনো statistics।** বড় import বা বড় delete-এর পর plan হঠাৎ খারাপ। `EXPLAIN ANALYZE`-এ অনুমান আর আসল rows-এ বিশাল ফারাক। সমাধান `ANALYZE orders;`।
+
+**ছ. ভুল type-এ তুলনা।** Text column-এ number দিয়ে তুলনা বা উল্টোটা করলে কিছু database প্রতিটা row-এর মান convert করে তুলনা করে, তখন index বাদ পড়ে (MySQL-এ এটা খুব সাধারণ)। Parameter-এর type column-এর type-এর সাথে মেলাও।
+
+**জ. N+1 query।** এটা এত সাধারণ যে আলাদা অংশ পাবে।
+
+### 9. N+1 query: একশো ছোট query, একটা বড় সমস্যা
+
+Order তালিকার page। Code-টা দেখতে নিরীহ:
+
+```ts
+const orders = await db.query('SELECT * FROM orders WHERE user_id = $1 LIMIT 50', [userId]);
+for (const order of orders.rows) {
+  // one more query for every order
+  const product = await db.query('SELECT name FROM products WHERE id = $1', [order.product_id]);
+  order.productName = product.rows[0].name;
+}
+```
+
+এর নাম <Term name="N+1 Query">একটা query দিয়ে N-টা row আনার পর প্রতিটা row-এর সম্পর্কিত data আনতে আরও N-টা আলাদা query চালানো; প্রতিটা query দ্রুত হলেও N-বার database-এ যাওয়া-আসার অপেক্ষা জমে page ধীর হয়।</Term> 50টা order মানে 1 + 50 = 51টা query।
+
+প্রতিটা query হয়তো 0.2 ms-এ database-এর কাজ শেষ করে। কিন্তু app আর database আলাদা server-এ; প্রতিটা query-তে network-এ যাওয়া-আসা প্রায় 0.5 থেকে 1 ms। 51 বার × 1 ms = 51 ms শুধু অপেক্ষা। এক page-এ 51টা query, 100 জন user একসাথে খুললে 5,100টা query।
+
+ORM-এ এটা আরও লুকিয়ে থাকে: `order.product` লিখলেই হয়তো পেছনে একটা query চলে যায়। তাই query log চালু করে প্রতিটা page-এ কয়টা query চলছে দেখো।
+
+দুই সমাধান:
+
+1. **JOIN:** একটা query-তেই order আর product: `SELECT o.*, p.name FROM orders o JOIN products p ON p.id = o.product_id WHERE o.user_id = $1`।
+2. **IN দিয়ে একসাথে:** আগে order-গুলো, তারপর সব product একবারে: `SELECT id, name FROM products WHERE id = ANY($1)` (MongoDB-তে `$in`), তারপর app-এ মেলাও। দুটো query, N যত বড়ই হোক। GraphQL-এর DataLoader ঠিক এই কাজ করে (<LessonLink id="m03-l02-graphql" />)।
+
+Code sample 2-এ তিনটা উপায় একই ফল দেয়, কিন্তু 51, 2 আর 1টা query।
+
+<NPlusOneLab />
+
+### 10. প্রক্রিয়া: একবারে একটা বদল
+
+1. **মাপো।** মোট সময় আর একবারের সময় ধরে সবচেয়ে খারাপ query বের করো।
+2. **`EXPLAIN (ANALYZE, BUFFERS)`** চালাও, production-এর মতো data-তে। 500 row-এর development database-এ plan সম্পূর্ণ আলাদা হয়।
+3. **সবচেয়ে দামি ধাপ খোঁজো:** কোথায় সবচেয়ে বেশি সময়, কোথায় অনুমান আর আসলে বিশাল ফারাক, কোথায় অপ্রয়োজনীয় `Sort` বা `Seq Scan`।
+4. **একটা জিনিস বদলাও:** index, query-র লেখা, বা `ANALYZE`।
+5. **আবার মাপো।** সত্যিই দ্রুত হলো? আর নতুন index লেখা কতটা ধীর করল?
+6. **অব্যবহৃত index সরাও।** PostgreSQL-এ `pg_stat_user_indexes`-এ `idx_scan = 0` মানে index কখনো ব্যবহার হয়নি; শুধু লেখা ধীর করছে।
+
+Query ঠিক করেও না চললে পরের ধাপ অন্য জায়গায়: ঘন ঘন পড়া জিনিস cache-এ রাখা (M06), বা পড়ার চাপ replica-তে পাঠানো (<LessonLink id="m05-l19-leader-follower-replication" />)। কিন্তু সেগুলো ধীর query লুকায়, ঠিক করে না। আগে query।
+
+## নিজে চালিয়ে দেখো
+
+1. Planner lab-এ সব index চালু আর statistics টাটকা রাখো। কোন plan বাছল, অনুমান আর আসল rows মেলে?
+2. Statistics বন্ধ করো। Planner কী বাছল? আসল সময় কত গুণ বাড়ল? কোন node-এ "অনুমান অনেক ভুল" দেখা গেল?
+3. orders-এর index "নেই" করো। কয়টা plan বাকি থাকল, কেন?
+4. orders-এ `(user_id, created_at)` আর user-এর order 20,000টা করো। Plan-এ `Sort` আছে? `(user_id)`-এ ফিরে গিয়ে তুলনা করো।
+5. users (email)-এর index বন্ধ করো। কোন ধাপ বদলাল, খরচ কত বাড়ল?
+6. N+1 lab-এ round trip 0.5 থেকে 5 ms করো (database অন্য region-এ)। N+1 আর JOIN-এর পার্থক্য কত গুণ হলো?
+7. Page-এ order 10 থেকে 200 করো। কোন উপায়ের সময় N-এর সাথে বাড়ে, কোনটার প্রায় বাড়ে না?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: কোন query আগে ঠিক করবে।** Code sample 3-এর দিনের হিসাব থেকে।
+
+<Calc
+  title="দুটো সম্ভাব্য উন্নতি, দিনে কত সময় বাঁচে"
+  steps={[
+    { label: 'Report query: 990 ms থেকে 100 ms (আগে থেকে হিসাব করা summary table দিয়ে)', expression: '204 × (990.2 − 100) ms', result: '≈ 1,81,600 ms ≈ 181.6 s' },
+    { label: 'Product query: 3 ms থেকে 1 ms (cache বা covering index)', expression: '17,968 × (3.0 − 1) ms', result: '≈ 35,936 ms ≈ 35.9 s' },
+    { label: 'দিনের মোট database সময়', expression: '300.5 s থেকে', result: '≈ 83 s (দুটোই করলে)' },
+  ]}
+/>
+
+Database-এর সময় বাঁচানোর হিসাবে report query আগে। কিন্তু user-এর অপেক্ষার হিসাবে product page প্রতিদিন হাজার হাজার user দেখে; সেখানে 2 ms কমানোও অনুভব করা যায়। দুটো সংখ্যাই দেখো, তারপর ঠিক করো।
+
+**হিসাব 2: N+1-এর আসল দাম।** Page-এ 50টা order, round trip 1 ms, একটা ছোট query-তে database-এর কাজ 0.2 ms, প্রতি row 0.01 ms।
+
+<Calc
+  title="N+1 বনাম JOIN"
+  steps={[
+    { label: 'প্রথম query (50 row)', expression: '1 + 0.2 + 50 × 0.01', result: '1.7 ms' },
+    { label: 'N+1: বাকি 50টা query', expression: '50 × (1 + 0.2 + 0.01)', result: '60.5 ms' },
+    { label: 'N+1 মোট', expression: '1.7 + 60.5', result: '62.2 ms, 51টা query' },
+    { label: 'JOIN', expression: '1.7 + 50 × 0.01', result: '2.2 ms, 1টা query' },
+    { label: 'প্রতি সেকেন্ডে 200টা page-এ query', expression: '51 × 200 বনাম 1 × 200', result: '10,200 বনাম 200' },
+  ]}
+/>
+
+প্রায় 28 গুণ ধীর page, আর database-এ 51 গুণ বেশি query। Connection আর CPU দুটোই এই অপ্রয়োজনীয় query-তে খরচ হয়।
+
+**হিসাব 3: পুরোনো statistics-এর দাম।** Planner lab-এর সংখ্যা: দুই index আছে, user-এর 100টা order।
+
+<Calc
+  title="ভুল অনুমানে ভুল plan"
+  steps={[
+    { label: 'Nested loop, আসল খরচ', expression: '16 + (12 + 100 × 4) + sort 13', result: '≈ 441 একক ≈ 4.4 ms' },
+    { label: 'Hash join, আসল খরচ', expression: '16 + 35,000 (পুরো orders) + sort 13', result: '≈ 35,029 একক ≈ 350 ms' },
+    { label: 'পুরোনো statistics-এ planner-এর অনুমান', expression: '5,000 user × 10 order', result: 'Nested loop ≈ 2,95,621, Hash ≈ 70,621 → Hash বাছে' },
+    { label: 'ফল', expression: '350 ÷ 4.4', result: 'প্রায় 79 গুণ ধীর' },
+  ]}
+/>
+
+কোনো code বদলায়নি, কোনো index হারায়নি। শুধু planner-এর তথ্য পুরোনো। `ANALYZE` চালালেই আবার 4.4 ms।
+
+**হিসাব 4: কখন index-এর চেয়ে পুরো table সস্তা।** 10 লাখ order, 25,000 page। PostgreSQL-এর default খরচ: পরপর page 1, এলোমেলো page 4, প্রতি row 0.01।
+
+<Calc
+  title="Index বনাম Seq Scan-এর সমান হওয়ার বিন্দু"
+  steps={[
+    { label: 'Seq Scan-এর খরচ', expression: '25,000 × 1 + 10,00,000 × 0.01', result: '35,000' },
+    { label: 'Index দিয়ে N row (প্রতিটা এলোমেলো page)', expression: '12 + N × 4', result: '' },
+    { label: 'সমান হয় যখন', expression: 'N = (35,000 − 12) ÷ 4', result: '≈ 8,747 row ≈ table-এর 0.87%' },
+    { label: 'SSD-তে random_page_cost = 1.1 করলে', expression: 'N = (35,000 − 3.3) ÷ 1.1', result: '≈ 31,815 row ≈ 3.2%' },
+  ]}
+/>
+
+তাই 1%-এর বেশি row মিললে planner প্রায়ই index ফেলে `Seq Scan` বাছে, আর সেটা ভুল না। SSD-তে `random_page_cost` কমালে সীমাটা সরে যায়।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. EXPLAIN: একটা join query, ধাপে ধাপে index"
+  code={explainCode}
+  input={explainInput}
+  output={explainOutput}
+  python={explainPython}
+>
+
+- **Input:** 10,000 user, 1,00,000 order; email দিয়ে user খুঁজে তার শেষ 20টা order, শর্তে `LOWER(u.email)`।
+- **ধাপ 1, কোনো index নেই:** `SCAN o`, প্রতিটা order-এর জন্য user খোঁজা: 1,00,000 order আর 1,00,000 বার user ছোঁয়া।
+- **ধাপ 2, orders-এ index:** কিছু বদলায়নি। কোন user সেটা না জেনে orders-এর index কাজে লাগে না; planner-কে আগে user বের করতে হবে।
+- **ধাপ 3, users (email)-এ index:** তবু কিছু বদলায়নি, কারণ query খুঁজছে `LOWER(email)`।
+- **ধাপ 4, `LOWER(email)`-এ expression index:** `SEARCH u USING INDEX users_email_lower`, তারপর orders-এর index: 1টা user, 5টা order।
+
+কোথায় লাগে: email দিয়ে login (case-insensitive), slug দিয়ে product: যেখানেই query-তে column-এর ওপর function, সেখানেই এই ফাঁদ।
+
+</CodeSample>
+
+<CodeSample
+  title="2. N+1 বনাম IN বনাম JOIN"
+  code={nplusoneCode}
+  input={nplusoneInput}
+  output={nplusoneOutput}
+  python={nplusonePython}
+>
+
+- **Input:** 1,000 product, একটা page-এ 50টা order; প্রতিটা order-এর পাশে product-এর নাম দেখাতে হবে।
+- **N+1:** 51টা query, network-এ অপেক্ষা ≈ 51 ms।
+- **IN batch:** 2টা query, ≈ 2 ms।
+- **JOIN:** 1টা query, ≈ 1 ms।
+- **তিনটার ফল হুবহু এক।**
+
+কোথায় লাগে: প্রতিটা তালিকা page আর প্রতিটা GraphQL resolver। ORM ব্যবহার করলে তার "eager loading" (relation আগে থেকে একসাথে আনা) কীভাবে কাজ করে জেনে নাও, আর query log দিয়ে নিশ্চিত হও।
+
+</CodeSample>
+
+<CodeSample
+  title="3. pg_stat_statements-এর মতো: query-কে shape-এ ভাগ করে মোট সময়"
+  code={topqueriesCode}
+  input={topqueriesInput}
+  output={topqueriesOutput}
+  python={topqueriesPython}
+>
+
+- **Input:** একদিনের 20,000 query-র log: 90% product খোঁজা (2-4 ms), 9% user-এর order (15-34 ms), 1% report (800-1,199 ms)।
+- **Normalize:** মানগুলো `$1`, `$2` দিয়ে বদলে 20,000 query থেকে 3টা shape।
+- **ফল (মোট সময় ধরে সাজানো):** report 202.0 s (67%), product 53.9 s (18%), user-এর order 44.6 s (15%)।
+
+কোথায় লাগে: production-এ "database ধীর" অভিযোগ এলে প্রথম কাজ: `SELECT query, calls, total_exec_time, mean_exec_time FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;`।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="ধীর query ঠিক করার উপায়"
+  rows={[
+    {
+      option: 'Index যোগ বা বদল',
+      benefits: 'প্রায়ই সবচেয়ে বড় উন্নতি, query না বদলেই; শত বা হাজার গুণ দ্রুত।',
+      costs: 'প্রতিটা লেখা ধীর, বাড়তি জায়গা; ভুল ক্রমের index কাজে লাগে না।',
+      chooseWhen: 'Plan-এ বড় table-এ অল্প row-এর জন্য Seq Scan, বা অপ্রয়োজনীয় Sort।',
+    },
+    {
+      option: 'Query নতুন করে লেখা',
+      benefits: 'Index ছাড়াই কাজ কমে: function সরানো, SELECT * বাদ, N+1 থেকে JOIN, OFFSET থেকে cursor।',
+      costs: 'Code বদল আর test লাগে; ORM-এ কখনো কঠিন।',
+      chooseWhen: 'Plan ঠিক থাকলেও কাজটাই অপ্রয়োজনীয়ভাবে বেশি।',
+    },
+    {
+      option: 'ANALYZE / statistics ঠিক করা',
+      benefits: 'কোনো code বা index বদল ছাড়াই planner ঠিক plan বাছে।',
+      costs: 'বড় table-এ কিছু সময় নেয়; দুই column-এর সম্পর্কের মতো জটিল ব্যাপার সাধারণ statistics ধরে না।',
+      chooseWhen: 'EXPLAIN ANALYZE-এ অনুমান আর আসল rows-এ দশ গুণের বেশি ফারাক।',
+    },
+    {
+      option: 'Cache বা আগে থেকে হিসাব করে রাখা',
+      benefits: 'বারবার একই ভারী কাজ না করা; report-এর মতো query মিলিসেকেন্ডে।',
+      costs: 'পুরোনো data দেখানোর ঝুঁকি; invalidation-এর জটিলতা।',
+      chooseWhen: 'Query ঠিক করার পরও ভারী, আর ফল একটু পুরোনো হলেও চলে।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **PostgreSQL:** `pg_stat_statements`, `log_min_duration_statement`, `EXPLAIN (ANALYZE, BUFFERS)`, `pg_stats`, `pg_stat_user_indexes`; auto_explain module ধীর query-র plan নিজে থেকে log করে।
+- **MySQL:** slow query log, `EXPLAIN` আর `EXPLAIN ANALYZE` (version 8.0.18 থেকে), `performance_schema`।
+- **MongoDB:** profiler, `explain('executionStats')`, Atlas-এর Performance Advisor।
+- **Node.js app:** ORM-এর query log, আর request প্রতি query গোনা। একটা request-এ 10টার বেশি query দেখলে সন্দেহ করো।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** হ্যাঁ, অল্প করে। Development-এ ORM-এর query log চালু রাখো, যাতে N+1 শুরুতেই চোখে পড়ে। Production database-এ `pg_stat_statements` (বা তোমার database-এর সমতুল্য) প্রথম দিনেই চালু করো; পরে সমস্যা এলে ইতিহাস হাতে থাকবে।
+
+## সাধারণ ভুল
+
+1. **আন্দাজে index দেওয়া।** না মেপে, `EXPLAIN` না দেখে। ফল: অপ্রয়োজনীয় index, লেখা ধীর, আসল সমস্যা যেমন ছিল তেমন।
+2. **ছোট development database-এ plan দেখা।** 500 row-এ সব query `Seq Scan`, আর সেটা ঠিকই। Production-এর মাপের data-তে plan সম্পূর্ণ আলাদা।
+3. **`EXPLAIN ANALYZE` দিয়ে `DELETE` চালানো, transaction ছাড়া।** Plan দেখতে গিয়ে data সত্যিই মুছে যায়।
+4. **শুধু সবচেয়ে ধীর query দেখা।** 3 ms-এর query দিনে লাখবার চললে মোট সময়ে সেটাই প্রথম হতে পারে।
+5. **N+1 না দেখা।** প্রতিটা query দ্রুত, তাই slow log-এ আসে না; কিন্তু page ধীর। Request প্রতি query গোনো।
+6. **Cache দিয়ে ধীর query ঢেকে রাখা।** Cache miss বা cache restart-এর দিন পুরো চাপ আবার database-এ, তখন একসাথে সব ভেঙে পড়ে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'আগে মাপো: pg_stat_statements, slow query log বা profiler দিয়ে মোট সময় আর একবারের সময় ধরে খারাপ query খোঁজো।',
+    'Planner statistics দিয়ে প্রতিটা ধাপের row অনুমান করে সবচেয়ে সস্তা plan বাছে; statistics পুরোনো হলে ভুল plan, তখন ANALYZE।',
+    'EXPLAIN plan দেখায়, EXPLAIN ANALYZE সত্যিই চালিয়ে আসল সময় আর rows দেখায়; অনুমান বনাম আসল rows-এর বড় ফারাকই প্রথম সূত্র।',
+    'Seq Scan সবসময় খারাপ না; অনেক row মিললে সেটাই সস্তা। Join: অল্প row আর index থাকলে nested loop, অনেক row-এ hash join।',
+    'সাধারণ ফাঁদ: column-এর ওপর function (expression index বা query বদলাও), শুরুতে wildcard, SELECT *, গভীর OFFSET, N+1 (JOIN বা IN দিয়ে একসাথে)।',
+  ]}
+/>
+
+## এরপর কী
+
+এতক্ষণ প্রতিটা query একা দেখেছি। কিন্তু checkout-এ একসাথে কয়েকটা কাজ: stock কমাও, order লেখো, payment record করো। মাঝপথে server crash করলে? Stock কমল কিন্তু order লেখা হলো না? আর একই শেষ product দুজন একসাথে কিনলে?
+
+কয়েকটা কাজকে "হয় সব, নয় কিছুই না" বানানো, আর একসাথে চলা অনেক কাজকে একে অপরের থেকে আলাদা রাখা: পরের lesson থেকে transaction শুরু।
+
+পরের lesson: <LessonLink id="m05-l12-transactions-acid" />।

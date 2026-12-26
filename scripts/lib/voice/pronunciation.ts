@@ -34,6 +34,12 @@ export const pronunciationMap: Readonly<Record<string, string>> = {
   'shop.example.com': 'শপ ডট এক্সাম্পল ডট কম',
   '/health': 'স্ল্যাশ হেলথ',
   SIGTERM: 'সিগ টার্ম',
+  SSTable: 'এস এস টেবিল',
+  memtable: 'মেমটেবিল',
+  WAL: 'ওয়াল',
+  LSM: 'এল এস এম',
+  'Bloom filter': 'ব্লুম ফিল্টার',
+  'B-tree': 'বি ট্রি',
 };
 
 function escapeRegExp(value: string): string {

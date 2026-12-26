@@ -1,0 +1,353 @@
+import { ReadCommittedLab } from './diagrams';
+import { walrcCode, walrcInput, walrcOutput, walrcPython, readlockCode, readlockInput, readlockOutput, readlockPython, deadlockCode, deadlockInput, deadlockOutput, deadlockPython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ দেখেছ, isolation-এর আদর্শ রূপ serializable: ফল এমন, যেন transaction-গুলো একটার পর একটা চলেছে। কিন্তু PostgreSQL-এর default level সেটা না, "read committed"। তাহলে তোমার app এখন আসলে কোন সুরক্ষা পাচ্ছে?
+
+দুটো ঘটনা ভাবো:
+
+- Admin সব phone-এর দাম 10% কমানোর একটা transaction চালাচ্ছে, 2,000 product, কয়েক সেকেন্ড লাগবে, আর শেষে হয়তো বাতিল করবে। ঠিক তখন একজন customer checkout করছে। সে কোন দাম দেখবে: পুরোনো, নতুন, নাকি অর্ধেক product-এ নতুন আর অর্ধেকে পুরোনো?
+- শেষ phone-টা Alice আর Bob একসাথে কিনছে। কেনা মানে দুটো লেখা: product-এ buyer-এর নাম, invoice-এ buyer-এর নাম। দুজনের লেখা মিশে গেলে product যাবে একজনের কাছে, invoice আরেকজনের কাছে?
+
+এই lesson-এ সবচেয়ে প্রাথমিক isolation level: কী আটকায়, ভেতরে কীভাবে কাজ করে, আর কী আটকায় **না**।
+
+## এক লাইনে উত্তর
+
+<Term name="Read Committed">সবচেয়ে প্রচলিত isolation level, যা দুটো জিনিস নিশ্চিত করে: পড়ার সময় শুধু commit হওয়া data দেখবে (dirty read নেই), আর লেখার সময় শুধু commit হওয়া data-র ওপর লিখবে (dirty write নেই)।</Term> Database এটা করে প্রতিটা বদলানো row-এ commit পর্যন্ত write lock রেখে, আর অন্যদের সেই row-এর পুরোনো commit হওয়া মান দেখিয়ে। কিন্তু lost update আর একই transaction-এ দুবার পড়ে আলাদা মান পাওয়া, এগুলো read committed আটকায় না।
+
+## সহজ উদাহরণ
+
+একটা অফিসের shared Google Sheet ভাবো, যেখানে "draft mode" আছে। তুমি কয়েকটা cell বদলাচ্ছ, কিন্তু "Publish" না চাপা পর্যন্ত অন্যরা পুরোনো মানই দেখে। Publish চাপলে সব বদল একসাথে দেখা যায়। আর তুমি যে cell draft-এ বদলাচ্ছ, সেটা অন্য কেউ ততক্ষণ বদলাতে পারে না, অপেক্ষা করতে হয়।
+
+- অন্যরা তোমার draft দেখে না: **dirty read নেই**।
+- তোমার draft করা cell-এ অন্য কেউ লিখতে পারে না: **dirty write নেই**।
+
+উদাহরণ কোথায় মেলে না: Sheet-এ কেউ একটা cell পড়ে মনে রেখে, পাঁচ মিনিট পর সেই মান থেকে হিসাব করে লিখলে, মাঝে অন্য কেউ publish করে থাকলে তার বদল মুছে যায়। Read committed-ও ঠিক এটা আটকায় না (lost update)। আর database-এ "draft" দেখা যায় না, অদৃশ্যভাবে চলে; অপেক্ষাও নিঃশব্দে হয়, কোনো warning ছাড়া।
+
+## ধাপে ধাপে
+
+### 1. Isolation level: কতটা সুরক্ষা, কত দামে
+
+<Term name="Isolation Level">একসাথে চলা transaction-গুলো একে অপরের কাজ কতটা দেখতে বা নষ্ট করতে পারবে তার নির্দিষ্ট মাত্রা; কড়া level বেশি সমস্যা আটকায়, কিন্তু বেশি অপেক্ষা বা abort ঘটায়।</Term>
+
+Serializable সব race আটকায়, কিন্তু খরচ আছে: বেশি অপেক্ষা, বেশি abort আর retry। তাই database-গুলো কয়েকটা দুর্বল level দেয়, প্রতিটা কিছু নির্দিষ্ট সমস্যা আটকায়, বাকিগুলো না। "ACID database ব্যবহার করছি, তাই নিরাপদ" কথাটা ভুল, কারণ বেশিরভাগ ACID database default-এ দুর্বল level-এ চলে। দুর্বল isolation-এর bug-এ বাস্তবে টাকা হারিয়েছে, customer data নষ্ট হয়েছে।
+
+তাই level-এর নাম না, কোন level কোন সমস্যা আটকায়, সেটা জানা দরকার। আজ প্রথম দুটো সমস্যা।
+
+### 2. Dirty read: অসমাপ্ত লেখা দেখে ফেলা
+
+<Term name="Dirty Read">একটা transaction আরেকটা transaction-এর এমন লেখা পড়ে ফেলে, যেটা এখনো commit হয়নি; পরে সেটা বাতিলও হতে পারে।</Term>
+
+দুটো কারণে এটা খারাপ:
+
+**ক. আংশিক অবস্থা দেখা।** Checkout transaction আগে `orders`-এ row লিখল, তারপর `users.order_count` বাড়াবে। মাঝখানে user-এর profile page খুলল। Dirty read চললে page দেখাবে "তোমার order: 3টা" (তালিকায় নতুনটা আছে) কিন্তু "মোট order: 2" (counter এখনো বাড়েনি)। User বিভ্রান্ত, আর আরও খারাপ: অন্য কোনো transaction এই অর্ধেক অবস্থা দেখে ভুল সিদ্ধান্ত নিতে পারে।
+
+**খ. যা কখনো ছিল না, তা দেখা।** Admin দাম 1,000 থেকে 900 করল, commit-এর আগে বাতিল করল। মাঝখানে একজন customer-এর checkout 900 দেখে order বানাল। এখন database-এ এমন দামে order আছে, যে দাম কোনোদিন commit হয়নি। এর পরিণতি নিয়ে যুক্তি করা প্রায় অসম্ভব।
+
+Read committed-এ নিয়ম: একটা transaction-এর লেখা অন্যরা দেখে **শুধু commit-এর পর**, আর তখন **সব লেখা একসাথে**।
+
+### 3. Dirty write: অসমাপ্ত লেখার ওপর লেখা
+
+দুটো transaction একই row-এ লিখলে সাধারণত পরেরটা আগেরটাকে মুছে দেয়। কিন্তু আগের লেখাটা যদি এখনো commit না হওয়া transaction-এর হয়?
+
+<Term name="Dirty Write">একটা transaction এমন row-এ লিখে ফেলে, যেখানে আরেকটা transaction-এর লেখা এখনো commit হয়নি; দুই transaction-এর কয়েকটা লেখা তখন মিশে যেতে পারে।</Term>
+
+Alice আর Bob-এর ঘটনা, lock ছাড়া:
+
+| ধাপ | Alice (T1) | Bob (T2) | product.buyer | invoice.name |
+|---|---|---|---|---|
+| 1 | buyer = Alice | | Alice | — |
+| 2 | | buyer = Bob | Bob | — |
+| 3 | | invoice = Bob | Bob | Bob |
+| 4 | invoice = Alice | | Bob | Alice |
+
+Product Bob-এর, invoice Alice-এর। দুটো transaction-ই নিজের দিক থেকে ঠিক, কিন্তু একসাথে ফল ভাঙা। Read committed এটা আটকায়: ধাপ 2-এ Bob-কে অপেক্ষা করতে হয় যতক্ষণ না Alice commit বা abort করে।
+
+খেয়াল করো, l12-এর counter-এর lost update dirty write **না**। সেখানে দ্বিতীয় লেখাটা আসে প্রথম transaction commit **হওয়ার পরে**। তাই read committed সেটা আটকায় না। ফল তবু ভুল, কিন্তু অন্য কারণে।
+
+### 4. ভেতরে কীভাবে: dirty write আটকানো
+
+প্রায় সব database একই কৌশল ব্যবহার করে: row-level lock। <Term name="Row Lock">একটা নির্দিষ্ট row-এর ওপর একটা transaction-এর দাবি; যতক্ষণ সে ধরে রাখে, অন্য transaction সেই row বদলাতে পারে না, অপেক্ষা করে।</Term>
+
+- কোনো transaction একটা row বদলাতে চাইলে আগে সেই row-এর write lock নেয়।
+- Lock ধরে রাখে **commit বা abort পর্যন্ত**, শুধু statement শেষ হওয়া পর্যন্ত না।
+- আরেকটা transaction একই row বদলাতে চাইলে অপেক্ষা করে।
+
+এটা database নিজেই করে, তুমি কিছু লেখো না। শুধু মনে রাখো, প্রতিটা `UPDATE` আর `DELETE` এভাবে lock নেয়, আর সেটা থাকে তোমার transaction শেষ না হওয়া পর্যন্ত।
+
+### 5. ভেতরে কীভাবে: dirty read আটকানো
+
+দুটো উপায় আছে।
+
+**উপায় ক: read lock।** পড়তে চাইলেও ওই একই lock এক মুহূর্তের জন্য নিতে হবে। কেউ row বদলাচ্ছে মানে lock তার হাতে, তাই পড়তে চাওয়া transaction অপেক্ষা করবে, আর কখনো অসমাপ্ত মান দেখবে না।
+
+সমস্যা: admin-এর দাম বদলের transaction 3 সেকেন্ড চললে, ওই সময়ে আসা সব product page 3 সেকেন্ড পর্যন্ত আটকে থাকে। একটা লম্বা লেখা পুরো site-এর পড়া থামিয়ে দেয়, এমন জায়গায় যার সাথে সেই লেখার কোনো সম্পর্কই নেই।
+
+**উপায় খ: পুরোনো মান রেখে দেওয়া।** প্রতিটা বদলানো row-এর জন্য database দুটো মান রাখে: শেষ commit হওয়া মান, আর lock ধরা transaction-এর নতুন মান। অন্য কেউ পড়লে পায় পুরোনো commit হওয়া মান, কোনো অপেক্ষা ছাড়া। Commit হলে সবাই নতুন মান পড়তে শুরু করে।
+
+PostgreSQL, Oracle, MySQL-সহ বেশিরভাগ database উপায় খ ব্যবহার করে। SQL Server-এর default (on-premise) এখনো উপায় ক, তবে `READ_COMMITTED_SNAPSHOT` setting চালু করলে উপায় খ-তে যায়। উপায় খ-এর পূর্ণ রূপ, যেখানে database একটা row-এর অনেকগুলো পুরোনো version রাখে, পরের lesson-এর বিষয় (<LessonLink id="m05-l14-snapshot-isolation" />)।
+
+### 6. PostgreSQL-এ read committed-এর দুটো খুঁটিনাটি
+
+**প্রতিটা statement নতুন করে দেখে।** Read committed-এ একটা `SELECT` দেখে সেই statement শুরুর মুহূর্তে commit হওয়া সব data। একই transaction-এর পরের `SELECT` আবার নতুন মুহূর্ত দেখে। মাঝে অন্য কেউ commit করলে দ্বিতীয় `SELECT` অন্য ফল দিতে পারে। এর ফল পরের অংশে।
+
+**অপেক্ষার পর UPDATE শর্ত আবার দেখে।** l12-এর atomic `UPDATE products SET stock = stock - 1 WHERE id = 7 AND stock > 0`: দ্বিতীয় transaction row-টার lock-এর জন্য অপেক্ষা করে। প্রথমজন commit করলে PostgreSQL দ্বিতীয়জনের জন্য row-এর **নতুন** মান নিয়ে `WHERE` শর্তটা আবার দেখে। Stock 0 হলে শর্ত মেলে না, 0 row বদলায়। এজন্যই read committed-এই atomic UPDATE নিরাপদ, অথচ পড়ো-হিসাব-লেখো নিরাপদ না: সেখানে পুরোনো মান app-এর memory-তে, database আবার দেখার সুযোগই পায় না।
+
+<ReadCommittedLab />
+
+### 7. Lock-এ অপেক্ষা: hot row
+
+Write lock থাকে commit পর্যন্ত। তাই একটা row-এ সব transaction একটার পর একটা চলে। Flash sale-এর একটা product row-এ হাজার জন একসাথে stock কমালে সবাই একই lock-এর লাইনে।
+
+লাইন কত দ্রুত এগোয়, সেটা নির্ভর করে প্রতিটা transaction lock কতক্ষণ ধরে রাখে তার ওপর (নিচে হিসাব 2)। তাই:
+
+- Lock নেওয়ার পর transaction যত দ্রুত সম্ভব শেষ করো।
+- Transaction-এর ভেতরে payment gateway বা অন্য service-এ HTTP call করো না।
+- PostgreSQL-এ `SET lock_timeout = '2s'` দিলে 2 সেকেন্ডের বেশি অপেক্ষা না করে error দেয়; চিরকাল অপেক্ষার চেয়ে দ্রুত ব্যর্থ হওয়া ভালো।
+
+Flash sale-এর মতো একটা row-এ খুব বেশি চাপ সামলানোর আরও কৌশল (stock ভাগ করে রাখা, queue) M09-এর lesson-গুলোতে আসবে।
+
+### 8. Deadlock: দুজন দুজনের জন্য অপেক্ষা
+
+l12-এ <Term name="Deadlock">দুটো transaction একে অপরের ধরে রাখা lock-এর জন্য অপেক্ষা করছে, কেউ এগোতে পারছে না; database একটাকে abort করে আরেকটাকে চলতে দেয়।</Term>-এর নাম শুনেছ। এখন দেখো এটা কীভাবে ঘটে।
+
+Cart 1-এ product 7 আর 9, cart 2-তে 9 আর 7। দুটো checkout একসাথে:
+
+1. T1 product 7-এর lock নিল।
+2. T2 product 9-এর lock নিল।
+3. T1 product 9 চায়: T2-এর হাতে, অপেক্ষা।
+4. T2 product 7 চায়: T1-এর হাতে, অপেক্ষা।
+
+কেউ কখনো ছাড়বে না। Database এটা ধরে একটা <Term name="Wait-for Graph">কোন transaction কোন transaction-এর lock-এর জন্য অপেক্ষা করছে তার তালিকা; এতে একটা চক্র (A অপেক্ষা করছে B-এর জন্য, B অপেক্ষা করছে A-এর জন্য) মানে deadlock।</Term> দিয়ে। চক্র পেলে একটা transaction abort করে (PostgreSQL-এ error `40P01`), তার lock ছেড়ে দেয়, অন্যটা এগোয়। PostgreSQL প্রতিটা অপেক্ষায় সাথে সাথে চক্র খোঁজে না; `deadlock_timeout` (default 1 সেকেন্ড) অপেক্ষার পর খোঁজে, কারণ বেশিরভাগ অপেক্ষা নিজে থেকেই শেষ হয়।
+
+এড়ানোর উপায়: **সবাই একই ক্রমে lock নাও।** লেখার আগে product id সাজিয়ে নাও (`ORDER BY id`, বা app-এ sort)। তখন দুজনেই আগে 7 চায়; একজন অপেক্ষা করে, কিন্তু চক্র তৈরি হয় না। তবু deadlock পুরো এড়ানো সবসময় সম্ভব না, তাই l12-এর নিয়ম মেনে `40P01`-এ retry রাখো।
+
+### 9. কোন database-এর default কী, আর কীভাবে বদলায়
+
+| Database | Default level | খেয়াল রাখো |
+|---|---|---|
+| PostgreSQL | Read committed | `READ UNCOMMITTED` চাইলেও read committed-এর মতো চলে; dirty read কখনো হয় না |
+| MySQL (InnoDB) | Repeatable read | `READ UNCOMMITTED`-এ সত্যিই dirty read হয় |
+| Oracle | Read committed | |
+| SQL Server | Read committed | Default-এ read lock (উপায় ক) |
+
+<Term name="Read Uncommitted">সবচেয়ে দুর্বল isolation level: lock দিয়ে dirty write আটকায়, কিন্তু অন্য transaction-এর commit না হওয়া লেখা পড়তে দেয় (dirty read হয়)।</Term> প্রায় কখনো ব্যবহার করা উচিত না।
+
+PostgreSQL-এ একটা transaction-এর level বদলাতে:
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+-- ...
+COMMIT;
+
+SHOW transaction_isolation;  -- current level
+```
+
+Node.js-এ `pg` দিয়ে: `await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ')`। Level বদলানোর কারণ আর দাম পরের lesson-গুলোতে।
+
+**MongoDB:** একটা multi-document transaction-এর লেখা commit-এর আগে বাইরের কেউ দেখে না। Transaction-এর বাইরে আলাদা প্রশ্ন আছে: default read concern `"local"`-এ তুমি এমন লেখা পড়তে পারো যেটা এখনো বেশিরভাগ replica-তে পৌঁছায়নি, আর primary মরে গেলে সেটা বাতিল হতে পারে। এটা transaction-এর dirty read না, replication-এর কারণে; জরুরি পড়ায় `readConcern: "majority"` দেয়। বিস্তারিত <LessonLink id="m05-l19-leader-follower-replication" />-এ।
+
+### 10. Read committed যা আটকায় না
+
+Read committed abort দেয়, অসমাপ্ত লেখা লুকায়, একসাথে লেখা মিশতে দেয় না। দেখে মনে হতে পারে যথেষ্ট। কিন্তু দুটো সমস্যা থেকে যায়:
+
+**Lost update।** Lab-এ "Lost update" বেছে "Read committed" চালাও: কোনো অপেক্ষা নেই, stock 5 থেকে দুটো order-এর পর 4। সমাধান l12-এর atomic UPDATE, বা lock আর compare-and-set (<LessonLink id="m05-l15-lost-updates-locking" />)।
+
+**একই transaction-এ দুবার পড়ে আলাদা ফল।** তোমার দুটো wallet, প্রতিটায় 500 টাকা। একটা transfer transaction এক wallet থেকে 100 টাকা আরেকটায় নিচ্ছে। ঠিক মাঝে তুমি balance page খুললে:
+
+- প্রথম `SELECT` wallet 1 পড়ল: 500 (transfer-এর আগের commit হওয়া মান)।
+- Transfer commit হলো: wallet 1 = 600, wallet 2 = 400।
+- দ্বিতীয় `SELECT` wallet 2 পড়ল: 400 (নতুন commit হওয়া মান)।
+
+তুমি দেখলে মোট 900। দুটো মানই commit হওয়া, তাই read committed-এর কোনো নিয়ম ভাঙেনি। কিন্তু 100 টাকা হাওয়া। Page reload করলে ঠিক হয়ে যায়, তাই এখানে বড় ক্ষতি নেই। কিন্তু backup বা report যদি এভাবে পড়ে? সেটাই পরের lesson।
+
+## নিজে চালিয়ে দেখো
+
+1. Lab-এ "Dirty read" আর "Read uncommitted" বেছে শেষ পর্যন্ত চালাও। T2 কোন দাম দেখল? T1-এর ROLLBACK-এর পর সেই দাম কোথায়?
+2. Level "Read committed" করো। T2 এবার কী দেখল? কোনো অপেক্ষা হলো?
+3. "Dirty write" আর "কোনো isolation নেই": শেষে product আর invoice কার কার? এবার "Read uncommitted" বা "Read committed": কোন ধাপে কে অপেক্ষা করল?
+4. "Lost update" তিনটা level-এ চালাও। কোনটায় ফল বদলায়? কেন?
+5. "Deadlock" আর "Read committed": কোন ধাপে চক্র তৈরি হলো, কে abort হলো? এবার "Product id সাজিয়ে" চালু করো। কয়টা অপেক্ষা, কয়টা abort?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: Read lock হলে site-এ কী হয়।** Admin-এর দাম বদলের transaction 3 সেকেন্ড চলে। সেই সময় product page-এ প্রতি সেকেন্ডে 200টা পড়া আসে। App-এর connection pool-এ 20টা connection।
+
+<Calc
+  title="উপায় ক (read lock): একটা লম্বা লেখা সব পড়া আটকায়"
+  steps={[
+    { label: '3 সেকেন্ডে আটকে পড়া পড়া', expression: '200 × 3', result: '600টা request' },
+    { label: 'গড় অপেক্ষা (সমানভাবে আসলে, 0 থেকে 3 s)', expression: '(3,000 + 0) ÷ 2', result: '≈ 1,500 ms' },
+    { label: 'Pool-এর 20টা connection কত দ্রুত আটকায়', expression: '20 ÷ 200 per s', result: '0.1 s' },
+    { label: 'উপায় খ (পুরোনো মান রাখা)', expression: 'অপেক্ষা', result: '0 ms, সবাই পুরোনো দাম দেখে' },
+  ]}
+/>
+
+0.1 সেকেন্ডের মধ্যে সব connection অপেক্ষায়, তারপর বাকি সব request, এমনকি যারা দাম পড়ছে না তারাও, connection-এর লাইনে। Code sample 2-এ 30 জন reader-এর গড় অপেক্ষা 1,550 ms এসেছে, কারণ সেখানে reader আসে 0 থেকে 2,900 ms-এ, 100 ms পর পর।
+
+**হিসাব 2: Hot row-এ কতগুলো transaction।** একটা flash-sale product-এর stock row। প্রতিটা checkout transaction সেই row-এর lock ধরে রাখে UPDATE থেকে COMMIT পর্যন্ত।
+
+<Calc
+  title="Lock যত লম্বা, লাইন তত ধীর"
+  steps={[
+    { label: 'Lock 5 ms ধরে রাখলে', expression: '1,000 ms ÷ 5 ms', result: '200 checkout/s, এই row-এ সর্বোচ্চ' },
+    { label: 'Transaction-এর ভেতরে 300 ms-এর payment call থাকলে', expression: '1,000 ÷ 305', result: '≈ 3.3 checkout/s' },
+    { label: '1,000 জন একসাথে এলে শেষজনের অপেক্ষা (5 ms lock)', expression: '1,000 × 5 ms', result: '5 s' },
+  ]}
+/>
+
+একটা HTTP call transaction-এর বাইরে সরালেই এই row-এর ক্ষমতা 60 গুণ বাড়ে।
+
+**হিসাব 3: Deadlock-এর দাম।** PostgreSQL-এ `deadlock_timeout` 1 সেকেন্ড, retry-এর আগে 50 ms backoff, transaction-এর নিজের কাজ 10 ms।
+
+<Calc
+  title="Deadlock হলে user কতক্ষণ অপেক্ষা করে"
+  steps={[
+    { label: 'চক্র ধরা পড়ার আগে অপেক্ষা', expression: 'deadlock_timeout', result: '≥ 1,000 ms' },
+    { label: 'Abort, backoff, আবার চালানো', expression: '1,000 + 50 + 10', result: '≈ 1,060 ms' },
+    { label: 'Deadlock না হলে', expression: 'শুধু কাজ', result: '10 ms' },
+  ]}
+/>
+
+প্রায় 100 গুণ ধীর একটা checkout। তাই একই ক্রমে lock নেওয়া শুধু ভুল এড়ানো না, latency-রও ব্যাপার।
+
+**হিসাব 4: পুরোনো মান রাখার জায়গা।** উপায় খ-এ প্রতিটা বদলানো row-এর পুরোনো আর নতুন দুটো মানই থাকে, যতক্ষণ transaction চলে। Row প্রতি 500 byte।
+
+<Calc
+  title="বাড়তি জায়গা, transaction-এর আকার অনুযায়ী"
+  steps={[
+    { label: '2,000 product-এর দাম বদল', expression: '2,000 × 500 B', result: '10,00,000 B ≈ 1 MB' },
+    { label: 'এক transaction-এ 1 কোটি row বদল', expression: '1,00,00,000 × 500 B', result: '5,00,00,00,000 B ≈ 5 GB' },
+  ]}
+/>
+
+ছোট transaction-এ এটা নগণ্য। বিশাল এক transaction-এ বাড়তি কয়েক GB, যতক্ষণ না commit বা abort। বড় data বদল ছোট ছোট batch-এ ভাগ করো (ধরো একবারে 10,000 row)।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. সত্যিকারের database-এ: দুই connection, SQLite WAL mode"
+  code={walrcCode}
+  input={walrcInput}
+  output={walrcOutput}
+  python={walrcPython}
+>
+
+- **Input:** একই database file-এ দুটো connection: A (admin), B (customer); product 7-এর দাম 1,000।
+- **A লিখল, commit করেনি:** A নিজে দেখে 900, B দেখে 1,000। Dirty read নেই।
+- **B একই সময়ে লিখতে চাইল:** `database is locked`। Dirty write নেই।
+- **A ROLLBACK:** B দেখে 1,000, যেন 900 কখনো ছিলই না।
+- **A COMMIT:** B-এর পরের statement 900 দেখে, আর এখন B লিখতে পারে।
+
+কোথায় লাগে: বোঝার জন্য যে তোমার প্রতিটা connection আলাদা transaction, আর অন্যের অসমাপ্ত কাজ তোমার কাছে অদৃশ্য। PostgreSQL-এ দুটো `psql` window খুলে একই পরীক্ষা করে দেখতে পারো।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Dirty read আটকানোর দুই উপায়: read lock বনাম পুরোনো মান"
+  code={readlockCode}
+  input={readlockInput}
+  output={readlockOutput}
+  python={readlockPython}
+>
+
+- **Input:** একটা writer 0 ms-এ দাম 900 লেখে, 3,000 ms-এ commit করে; 30 জন reader আসে 100 ms পর পর।
+- **Read lock:** গড় অপেক্ষা 1,550 ms, সবচেয়ে খারাপ 3,000 ms।
+- **পুরোনো মান রাখা:** অপেক্ষা 0, সবাই commit হওয়া 1,000 দেখে।
+- **Commit-এর পর:** নতুন reader দেখে 900।
+
+কোথায় লাগে: SQL Server ব্যবহার করলে জানা দরকার যে default-এ read-এ অপেক্ষা হয়; অন্য database-এ "পড়া লেখাকে আটকায় না, লেখা পড়াকে আটকায় না" কেন সত্যি, সেটা বোঝা।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Deadlock ধরা: wait-for graph, আর সাজানো ক্রমে এড়ানো"
+  code={deadlockCode}
+  input={deadlockInput}
+  output={deadlockOutput}
+  python={deadlockPython}
+>
+
+- **Input:** দুটো cart, একই দুটো product (p7, p9), উল্টো ক্রমে।
+- **উল্টো ক্রম:** T1 p7 পেল, T2 p9 পেল, T1 p9-এর জন্য অপেক্ষা, T2 p7 চাইতেই চক্র: T2 abort।
+- **সাজানো ক্রম:** T2-ও আগে p7 চায়, অপেক্ষা করে; T1 p9 পায়, শেষ করে। কোনো চক্র নেই।
+
+কোথায় লাগে: একসাথে কয়েকটা row বদলানো যেকোনো transaction-এ: cart-এর সব product-এর stock, দুই account-এর মধ্যে টাকা পাঠানো (সবসময় ছোট id-র account আগে lock করো)।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="দুর্বল level-গুলো, আর কখন কোনটা"
+  rows={[
+    {
+      option: 'Read uncommitted',
+      benefits: 'পড়ায় কোনো অপেক্ষা বা পুরোনো মান রাখার খরচ নেই।',
+      costs: 'Dirty read: আংশিক বা পরে বাতিল হওয়া data দেখা; ফলের ওপর ভরসা করা যায় না।',
+      chooseWhen: 'প্রায় কখনো না। খুব মোটা দাগের আনুমানিক হিসাব, যেখানে ভুল সংখ্যা চলে।',
+    },
+    {
+      option: 'Read committed, read lock দিয়ে',
+      benefits: 'Dirty read নেই; পুরোনো version রাখার জায়গা লাগে না।',
+      costs: 'লম্বা লেখা সব পড়া আটকায়, connection pool খালি হয়।',
+      chooseWhen: 'Database-এর default এটা হলে (SQL Server); সম্ভব হলে snapshot-ভিত্তিক বিকল্প চালু করো।',
+    },
+    {
+      option: 'Read committed, পুরোনো মান দিয়ে',
+      benefits: 'পড়া কখনো লেখার জন্য অপেক্ষা করে না; dirty read আর dirty write নেই।',
+      costs: 'Lost update আর read skew থেকে যায়; পুরোনো মান রাখার জায়গা।',
+      chooseWhen: 'বেশিরভাগ web app-এর সাধারণ কাজ, সাথে atomic UPDATE বা lock যেখানে race সম্ভব।',
+    },
+    {
+      option: 'আরও কড়া level (snapshot, serializable)',
+      benefits: 'Read skew, lost update, আরও জটিল race আটকায়।',
+      costs: 'বেশি abort আর retry, কিছু ক্ষেত্রে বেশি অপেক্ষা।',
+      chooseWhen: 'Report, backup, টাকার হিসাব: পরের lesson-গুলো।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **তোমার Node.js + PostgreSQL app:** কিছু না বদলালে প্রতিটা transaction read committed। Checkout, signup-এর মতো কাজে এটা ঠিক আছে, যদি stock-এর মতো জায়গায় atomic UPDATE ব্যবহার করো।
+- **Bulk update (দাম বদল, migration):** read committed-এর কারণে site পুরোনো দাম দেখতে থাকে, আটকায় না। কিন্তু প্রতিটা বদলানো row lock থাকে শেষ পর্যন্ত; সেই row-এ checkout অপেক্ষা করবে। তাই ছোট batch-এ ভাগ করো।
+- **Deadlock log:** PostgreSQL deadlock হলে কোন দুটো query জড়িত তা log-এ লেখে। Production-এ `40P01` বাড়তে দেখলে log দেখে lock-এর ক্রম ঠিক করো।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** Level বদলানোর দরকার নেই, default read committed রাখো। কিন্তু এখনই অভ্যাস করো: transaction ছোট রাখো, ভেতরে network call না, কয়েকটা row বদলালে id সাজিয়ে নাও, আর `40P01`-এ retry রাখো।
+
+## সাধারণ ভুল
+
+1. **"Transaction আছে, তাই অন্য কেউ মাঝে কিছু বদলাতে পারবে না" ভাবা।** Read committed-এ দুটো `SELECT`-এর মাঝে অন্যরা commit করতে পারে, আর তুমি দ্বিতীয়বার নতুন মান দেখবে।
+2. **পুরোনো মান app-এ রেখে লেখা।** Read committed lost update আটকায় না। হিসাব database-কে দিয়ে করাও (`stock = stock - 1`), বা lock নাও।
+3. **গতির আশায় MySQL-এ read uncommitted বেছে নেওয়া।** গতির লাভ সামান্য, ভুল data-র ঝুঁকি বড়।
+4. **উল্টোপাল্টা ক্রমে row বদলানো।** Cart-এর product যে ক্রমে আছে সেই ক্রমে update: deadlock-এর রেসিপি।
+5. **লম্বা transaction-এ lock ধরে রাখা।** Lock থাকে commit পর্যন্ত, statement শেষ হলে না। ভেতরে HTTP call বা user-এর input-এর অপেক্ষা পুরো সময় অন্যদের আটকে রাখে।
+6. **Deadlock error-কে bug ভেবে retry না রাখা।** কিছু deadlock সব সাবধানতার পরও ঘটে; abort হওয়া transaction নিরাপদে আবার চালানো যায়।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'Read committed দুটো জিনিস নিশ্চিত করে: dirty read নেই (শুধু commit হওয়া data দেখো), dirty write নেই (অসমাপ্ত লেখার ওপর লেখা যায় না)।',
+    'Dirty write আটকায় row-level write lock, commit বা abort পর্যন্ত। Dirty read আটকাতে বেশিরভাগ database পুরোনো commit হওয়া মান দেখায়, তাই পড়া লেখার জন্য অপেক্ষা করে না।',
+    'PostgreSQL-এ প্রতিটা statement নতুন করে commit হওয়া data দেখে, আর অপেক্ষার পর UPDATE তার শর্ত নতুন মানে আবার দেখে; এজন্যই atomic UPDATE নিরাপদ।',
+    'Lock-এর লাইন: transaction ছোট রাখো, ভেতরে network call না। Deadlock এড়াতে সবাই একই ক্রমে lock নাও, তবু 40P01-এ retry রাখো।',
+    'Read committed lost update আর read skew (একই transaction-এ দুবার পড়ে অমিল) আটকায় না।',
+  ]}
+/>
+
+## এরপর কী
+
+Wallet-এর উদাহরণে দুটো commit হওয়া মান মিলে একটা অসম্ভব অবস্থা দেখাল: মোট 900, অথচ কখনো 900 ছিল না। Balance page reload করলে ঠিক হয়। কিন্তু কয়েক ঘণ্টা ধরে চলা backup, বা পুরো database ঘুরে আসা একটা report, পুরো সময় এমন বদলে যাওয়া data পড়লে? দরকার এমন একটা উপায়, যাতে একটা transaction শুরু থেকে শেষ পর্যন্ত database-এর একটা স্থির ছবি দেখে, যদিও অন্যরা লিখেই চলেছে।
+
+পরের lesson: <LessonLink id="m05-l14-snapshot-isolation" />।

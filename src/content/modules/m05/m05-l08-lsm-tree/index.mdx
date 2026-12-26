@@ -1,0 +1,346 @@
+import { BloomLab, LsmLab } from './diagrams';
+import { bloomCode, bloomInput, bloomOutput, bloomPython, lsmCode, lsmInput, lsmOutput, lsmPython, sstableCode, sstableInput, sstableOutput, sstablePython } from './code';
+
+## আজকের সমস্যা
+
+আগের lesson-এ append-only log আর hash index দিয়ে একটা database বানিয়েছিলাম। লেখা দ্রুত, key দিয়ে পড়া একটা disk read। কিন্তু শেষে দুটো দেয়ালে ধাক্কা খেয়েছিলাম:
+
+1. **সব key memory-তে ধরতে হয়।** 50 কোটি key-তে hash map প্রায় 39 GB।
+2. **Range query চলে না।** "আজকের সব order" (`order:20261225:00001` থেকে `order:20261225:99999`) খুঁজতে hash map কোনো সাহায্য করে না।
+
+দুটোর মূল কারণ একটাই: segment-এর ভেতরে record যে যখন এসেছে সেই ক্রমে পড়ে আছে। কোনো সাজানো ব্যাপার নেই।
+
+প্রশ্ন: **লেখার গতি একটুও না হারিয়ে কি segment-এর ভেতরের record key ধরে সাজিয়ে রাখা যায়? আর সাজানো থাকলে কী কী লাভ?**
+
+## এক লাইনে উত্তর
+
+লেখা আগে memory-তে একটা সবসময় সাজানো গঠনে (memtable) জমাও, সাথে crash-এর জন্য একটা log-এ (WAL) লিখে রাখো। Memtable ভরলে পুরোটা একটানা disk-এ লেখো, key ধরে সাজানো একটা file হিসেবে (SSTable)। খুঁজতে নতুন থেকে পুরোনো file দেখো, আর Bloom filter দিয়ে যেখানে key নিশ্চিত নেই সেগুলো disk না পড়েই বাদ দাও। Background-এ file-গুলো merge sort-এর মতো মিলিয়ে ছোট রাখো। এই পুরো নকশার নাম **LSM-tree**: লেখা খুব দ্রুত, range query চলে, আর data memory-র চেয়ে অনেক বড় হলেও কাজ করে।
+
+## সহজ উদাহরণ
+
+পরীক্ষার হলে খাতা জমা হয় যে যখন শেষ করে সেই ক্রমে: roll 47, তারপর 12, তারপর 89। শিক্ষক টেবিলে একটা ছোট গাদায় খাতাগুলো roll ধরে সাজিয়ে রাখেন (memtable)। আর হারানোর ভয়ে একটা খাতায় লিখে রাখেন কে কখন জমা দিল (WAL)।
+
+গাদা 30টা হলে শিক্ষক পুরো সাজানো গাদাটা একটা বান্ডিল করে বেঁধে আলমারিতে রাখেন (SSTable)। বান্ডিলের গায়ে লেখা: "roll 1 থেকে শুরু, roll 41 মাঝখানে" (sparse index)। কেউ roll 47 খুঁজলে বান্ডিল খুলে 41-এর জায়গা থেকে কয়েকটা উল্টালেই পাওয়া যায়।
+
+দিনশেষে কয়েকটা বান্ডিল থেকে একটা বড় সাজানো বান্ডিল বানানো হয়: প্রতিটা বান্ডিলের ওপরের খাতা দেখো, সবচেয়ে ছোট roll-টা নতুন বান্ডিলে রাখো, আবার দেখো। এটাই merge sort, আর এটাই compaction।
+
+উদাহরণ কোথায় মেলে না: শিক্ষক দেখেই বলতে পারেন কোন বান্ডিলে roll 47 নেই। Computer-এর সেটা জানতে প্রতিটা file খুলতে হতো; এর জন্য আলাদা কৌশল লাগে (Bloom filter, অংশ 7)।
+
+## ধাপে ধাপে
+
+### 1. SSTable: segment, কিন্তু সাজানো
+
+আগের lesson-এর segment-এ একটাই নিয়ম বদলাও: **record-গুলো key ধরে সাজানো থাকবে, আর প্রতিটা key একবারই থাকবে।** এই format-এর নাম <Term name="SSTable">Sorted String Table: disk-এর একটা অপরিবর্তনীয় file, যার record-গুলো key ধরে সাজানো আর প্রতিটা key একবারই আছে; LSM-tree-র মূল উপাদান।</Term>
+
+শুনতে মনে হয় এতে পরপর লেখার সুবিধা হারাবে: নতুন record এলে তো মাঝখানে ঢোকাতে হবে। সেই সমস্যার সমাধান অংশ 5-এ। আগে দেখো সাজানো থাকলে কী তিনটা লাভ।
+
+### 2. লাভ 1: মেলানো সস্তা, file memory-র চেয়ে বড় হলেও
+
+কয়েকটা SSTable মেলাতে হলে সবগুলো পাশাপাশি খোলো। প্রতিটার প্রথম key দেখো, সবচেয়ে ছোটটা নতুন file-এ লেখো, সেই file-এ এক ধাপ এগোও, আবার দেখো। Merge sort-এর merge অংশ ঠিক এটাই। প্রতিটা file শুরু থেকে শেষ একবার পড়া হয়, পরপর; নতুন file-ও পরপর লেখা হয়। File 100 GB হলেও memory-তে রাখতে হয় শুধু প্রতিটা file-এর বর্তমান record।
+
+একই key কয়েকটা file-এ থাকলে? প্রতিটা SSTable একটা সময়ের লেখা ধরে, তাই নতুন file-এর মান পুরোনো file-এর মানের চেয়ে নতুন। নতুনটা রাখো, বাকিগুলো ফেলো।
+
+### 3. লাভ 2: সব key মনে রাখতে হয় না
+
+ধরো তুমি `product:042137` খুঁজছ, আর জানো `product:041980` কোন byte-এ আর `product:042290` কোন byte-এ শুরু। File সাজানো, তাই `product:042137` এই দুটোর মাঝেই থাকবে, যদি থাকে। `product:041980`-এর জায়গায় গিয়ে পড়তে শুরু করো, `product:042290`-এ পৌঁছানোর আগেই পেয়ে যাবে, নয়তো নিশ্চিত হবে যে নেই।
+
+তাই memory-তে রাখতে হয় <Term name="Sparse Index">প্রতিটা key না, শুধু কিছু দূরে দূরে key (যেমন প্রতি কয়েক KB-র block-এর প্রথম key) আর তাদের byte offset রাখা index; সাজানো file-এ বাকি key এদের মাঝে খুঁজে নেওয়া যায়।</Term> প্রতি 4 KB-তে একটা key যথেষ্ট, কারণ 4 KB পড়া খুব দ্রুত। Code sample 1-এ 1,00,000 record-এর SSTable-এ sparse index মাত্র 681টা entry, যেখানে hash index-এর লাগত 1,00,000টা। আর একটা খোঁজায় পড়তে হয়েছে একটা block, প্রায় 4 KB।
+
+Range query-ও এখন সরল: `product:010000` থেকে `product:010009` পাশাপাশি রাখা, তাই একবার গিয়ে 279 byte একটানা পড়লেই দশটাই।
+
+### 4. লাভ 3: block ধরে compress
+
+খোঁজায় একটা পুরো block পড়তেই হয়, তাই প্রতিটা block আলাদা করে compress করে রাখা যায়। Sparse index-এর প্রতিটা entry তখন একটা compressed block-এর শুরু দেখায়। Disk-এর জায়গা বাঁচে, আর disk থেকে কম byte পড়তে হয়। পাশাপাশি সাজানো key-গুলো দেখতে প্রায় একই রকম (`product:042137`, `product:042138`), তাই compression খুব ভালো কাজ করে।
+
+### 5. এলোমেলো লেখা থেকে সাজানো file: memtable
+
+লেখা আসে যেকোনো ক্রমে। Disk-এ একটা file সাজিয়ে রাখা সম্ভব (পরের lesson-এর B-tree সেটাই করে), কিন্তু memory-তে সাজিয়ে রাখা অনেক সরল: red-black tree, AVL tree বা skip list-এর মতো গঠনে যেকোনো ক্রমে ঢোকাও, সাজানো ক্রমে বের করো।
+
+তাই engine এভাবে চলে:
+
+1. **লেখা এলে** memory-র সাজানো গঠনে ঢোকাও। এর নাম <Term name="Memtable">LSM-tree-তে সাম্প্রতিক লেখাগুলো রাখার memory-র একটা সবসময় সাজানো গঠন (যেমন balanced tree বা skip list); ভরে গেলে পুরোটা একটা SSTable হিসেবে disk-এ লেখা হয়।</Term>
+2. **Memtable একটা সীমা পেরোলে** (সাধারণত কয়েক MB থেকে কয়েক দশ MB) পুরোটা disk-এ লেখো, একটা নতুন SSTable হিসেবে। Memtable আগেই সাজানো, তাই লেখাটা একটানা, শুরু থেকে শেষ। এর নাম flush। Flush চলার সময় নতুন লেখা যায় একটা নতুন memtable-এ।
+3. **পড়ার সময়** আগে memtable দেখো, তারপর সবচেয়ে নতুন SSTable, তারপর তার আগেরটা, এভাবে।
+4. **মাঝে মাঝে** background-এ SSTable-গুলো মিলিয়ে compaction করো, বাতিল আর মুছে ফেলা মান ফেলে দাও।
+
+মোছার জন্য আগের lesson-এর tombstone-ই: memtable-এ একটা "মুছে ফেলা" চিহ্ন, যা flush হয়ে SSTable-এ যায়, আর compaction-এ পুরোনো মান সহ বাদ পড়ে।
+
+### 6. Crash হলে memtable-এর কী হবে: WAL
+
+এই নকশার একটাই বড় ফাঁক: memtable memory-তে। Flush-এর আগে server বন্ধ হলে সাম্প্রতিক সব লেখা হারাবে।
+
+সমাধান আগের lesson-এর সেই append-only log: প্রতিটা লেখা memtable-এ ঢোকানোর **আগে** disk-এর একটা আলাদা file-এর শেষে যোগ করো। এর নাম <Term name="Write-Ahead Log">Data-র আসল জায়গায় কোনো বদল করার আগে সেই বদলের কথা disk-এর একটা append-only file-এ লিখে রাখা; crash-এর পর এই log আবার চালিয়ে হারানো কাজ ফিরিয়ে আনা যায়। সংক্ষেপে WAL।</Term> এই log সাজানো না, আসার ক্রমে; তাতে কিছু যায় আসে না, কারণ এর একমাত্র কাজ crash-এর পর memtable আবার বানানো। Memtable flush হয়ে SSTable হয়ে গেলে তার WAL ফেলে দেওয়া যায়।
+
+Code sample 2-এ crash-এর পর WAL-এর 5,675টা লেখা আবার চালিয়ে memtable-এর 4,934টা key হুবহু ফিরে এসেছে (একই key কয়েকবার লেখা হয়েছিল বলে লেখার সংখ্যা বেশি)।
+
+### 7. খোঁজা দ্রুত রাখা: Bloom filter
+
+একটা সমস্যা রয়ে গেছে। যে key database-এ **নেই**, তার জন্য memtable, তারপর প্রতিটা SSTable খুলতে হবে, সবচেয়ে পুরোনোটা পর্যন্ত, তবেই নিশ্চিত হওয়া যাবে যে নেই। দশটা SSTable মানে দশটা disk read, প্রতিটা "না"-র জন্য।
+
+এর সমাধান <Term name="Bloom Filter">অল্প memory-তে একটা set-এর আনুমানিক ছবি: একটা bit array আর কয়েকটা hash function; কোনো key-র জন্য "নিশ্চিত নেই" বা "হয়তো আছে" বলে। "নেই" সবসময় ঠিক, "হয়তো" মাঝে মাঝে ভুল।</Term> কীভাবে কাজ করে:
+
+1. শুরুতে m-টা bit, সব 0।
+2. প্রতিটা key ঢোকানোর সময় k-টা hash function দিয়ে k-টা জায়গা বের করো, সেই bit-গুলো 1 করো।
+3. খোঁজার সময় একই k-টা জায়গা দেখো। একটাও 0 হলে key **নিশ্চিত নেই** (থাকলে ওই bit 1 হতো)। সবগুলো 1 হলে **হয়তো আছে**: অন্য key-গুলোও হয়তো কাকতালীয়ভাবে ওই bit-গুলো 1 করেছে।
+
+প্রতিটা SSTable তৈরির সময় তার সব key দিয়ে একটা Bloom filter বানানো হয়, আর সেটা memory-তে থাকে। খোঁজার সময় আগে filter: "নেই" বললে সেই SSTable disk থেকে পড়াই হয় না। প্রতি key-তে প্রায় 10 bit দিলে ভুল "হয়তো" মোটামুটি 1%-এর নিচে (হিসাব 3)। Code sample 2-এ 2,000টা না-থাকা key খুঁজতে Bloom ছাড়া 12,000টা SSTable খুলতে হয়েছে, Bloom দিয়ে মাত্র 66টা।
+
+Bloom filter নিজেই একটা বড় বিষয়; এর গাণিতিক দিক আর অন্য ব্যবহার (যেমন web crawler-এ দেখা URL) <LessonLink id="m10-l18-bloom-filter" />-এ।
+
+### 8. LSM-tree: নাম আর পরিবার
+
+Memtable, WAL, সাজানো SSTable-এর সারি আর background compaction: এই পুরো নকশার নাম <Term name="LSM-Tree">Log-Structured Merge-Tree: লেখা memory-তে সাজানো রেখে ভরলে সাজানো file (SSTable) হিসেবে disk-এ একটানা লেখা, আর background-এ সেই file-গুলো মিলিয়ে ছোট রাখার storage engine নকশা।</Term> ধারণাটা 1996 সালের একটা গবেষণাপত্রে এই নামে বর্ণনা করা হয়, আর SSTable ও memtable শব্দ দুটো এসেছে Google-এর Bigtable থেকে।
+
+কারা ব্যবহার করে:
+
+- **LevelDB আর RocksDB:** অন্য software-এর ভেতরে বসানোর মতো key-value engine। RocksDB অনেক বড় system-এর ভেতরের storage।
+- **Cassandra, ScyllaDB, HBase:** আগের lesson-গুলোর wide-column database; তাদের দ্রুত লেখার রহস্য এটাই।
+- **Elasticsearch আর Solr-এর ভেতরের Lucene:** search-এর শব্দ থেকে document-এর তালিকা সাজানো file-এ রাখে, background-এ মেলায় (<LessonLink id="m13-l04-inverted-index" />)।
+
+### 9. Compaction কখন, কীভাবে: size-tiered আর leveled
+
+SSTable কোন ক্রমে আর কখন মেলানো হবে, তার দুটো প্রচলিত কৌশল:
+
+- **Size-tiered:** কাছাকাছি মাপের কয়েকটা ছোট SSTable জমলে মিলিয়ে একটা বড়; বড়গুলো জমলে আরও বড়। লেখা সস্তা। কিন্তু বড় merge-এর সময় সাময়িকভাবে অনেক বাড়তি disk লাগে (পুরোনো আর নতুন দুটোই একসাথে থাকে), আর একই key অনেকগুলো file-এ ছড়িয়ে থাকতে পারে, তাই পড়া বেশি file ছোঁয়। HBase এটা ব্যবহার করে।
+- **Leveled:** data কয়েকটা স্তরে (level), প্রতিটা স্তর আগেরটার মোটামুটি দশ গুণ, আর প্রতিটা স্তরে key-র range ছোট ছোট SSTable-এ ভাগ করা, একটার সাথে আরেকটার range মেলে না। Compaction একটু একটু করে চলে, বাড়তি disk কম লাগে, আর একটা key খুঁজতে প্রতি স্তরে বড়জোর একটা file। দাম: একই data বেশি বার নতুন করে লেখা হয়। LevelDB আর RocksDB এটা ব্যবহার করে (নামটাই এখান থেকে); Cassandra দুটোই দেয়।
+
+### 10. পুরো পথ এক জায়গায়: লেখা আর পড়া
+
+**লেখার পথ** (Cassandra-র মতো database-এ):
+
+1. লেখা আগে commit log-এ (WAL)।
+2. তারপর memtable-এ।
+3. Memtable ভরলে flush: নতুন SSTable।
+
+**পড়ার পথ:**
+
+1. Memtable-এ আছে? থাকলে উত্তর।
+2. না থাকলে নতুন থেকে পুরোনো SSTable-এর Bloom filter: "নেই" বললে বাদ।
+3. "হয়তো" বললে sparse index দিয়ে একটা block পড়ো।
+4. পেলে উত্তর; tombstone পেলে "নেই"।
+
+নিচের video-তে পুরো পথটা চলতে দেখো, তারপর lab-এ নিজে চালাও।
+
+<LessonVideo title="Video: SSTable থেকে LSM-tree" />
+
+<LsmLab />
+
+### 11. শক্তি আর দুর্বলতা
+
+**শক্তি:**
+
+- **লেখা খুব দ্রুত।** Disk-এ সবকিছু পরপর লেখা: WAL-এর শেষে, flush-এ একটানা, merge-এ একটানা। কোনো এলোমেলো লেখা নেই।
+- **Range query চলে**, কারণ সব file সাজানো।
+- **Data memory-র চেয়ে অনেক বড় হলেও চলে**: memory-তে শুধু memtable, sparse index আর Bloom filter।
+- **জায়গা কম লাগে**: block compression, আর compaction নিয়মিত বাতিল মান ফেলে।
+
+**দুর্বলতা:**
+
+- **পড়া একাধিক জায়গা ছুঁতে পারে**: memtable আর কয়েকটা SSTable। Bloom filter আর compaction এটা কমায়, পুরো সরায় না।
+- **Compaction disk-এর গতি ভাগ করে নেয়।** ব্যস্ত সময়ে background compaction চললে সাধারণ লেখা-পড়া ধীর হতে পারে। আর লেখার গতি যদি compaction-এর গতির চেয়ে বেশি হয়, না-মেলানো SSTable জমতেই থাকে, পড়া ধীর হতে থাকে, disk ভরতে থাকে।
+- **একই data কয়েকবার লেখা হয়** (WAL, flush, প্রতিটা compaction)। এই বাড়তি লেখা আর B-tree-র সাথে বিস্তারিত তুলনা <LessonLink id="m05-l10-index-types" />-এ।
+
+নিচের lab-এ Bloom filter-এর হিসাব নিজে বদলে দেখো।
+
+<BloomLab />
+
+## নিজে চালিয়ে দেখো
+
+উপরে একটা video আর দুটো lab।
+
+1. LSM lab-এ p7 দুবার লেখো। Memtable আর WAL-এ কী দেখলে? WAL-এ কয়টা entry, memtable-এ কয়টা?
+2. আরও লিখে memtable ভরাও। Flush-এর পর WAL-এর কী হলো, নতুন SSTable-এর record-গুলো কোন ক্রমে?
+3. p0 খোঁজো (কখনো লেখা হয়নি)। কয়টা SSTable-এ disk read হলো? কোনো SSTable-এ "হয়তো" এসে পরে না পাওয়া গেলে সেটা কী?
+4. একটা key মুছে দিয়ে খোঁজো, তারপর Compact চাপো। Tombstone কোথায় গেল?
+5. কিছু লিখে Crash চাপো, তারপর ওই key খোঁজো। তারপর Recover। কী ফিরল, আর কোথা থেকে?
+6. Bloom lab-এ 10 bit আর k = 7 থেকে k = 2 আর k = 14 করো। ভুলের হার কোন দিকে যায়?
+7. প্রতি key-তে bit 5 থেকে 10 আর 15 করো। ভুল কত গুণ কমে, memory কত গুণ বাড়ে?
+
+## হিসাব করে দেখি
+
+**হিসাব 1: sparse index বনাম hash index-এর memory।** 1 কোটি key, প্রতিটা record 100 byte, block 4 KB (4,096 byte)। প্রতিটা index entry-তে 20 byte key + 8 byte offset + প্রায় 50 byte খরচ (আগের lesson-এর অনুমান)।
+
+<Calc
+  title="প্রতিটা key বনাম প্রতি block-এ একটা key"
+  steps={[
+    { label: 'মোট data', expression: '1,00,00,000 × 100 byte', result: '1,00,00,00,000 byte = 1 GB' },
+    { label: 'Block-এর সংখ্যা', expression: '1,00,00,00,000 ÷ 4,096', result: '≈ 2,44,141টা' },
+    { label: 'Sparse index', expression: '2,44,141 × 78 byte', result: '≈ 1,90,43,000 byte ≈ 19 MB' },
+    { label: 'Hash index (প্রতিটা key)', expression: '1,00,00,000 × 78 byte', result: '78,00,00,000 byte = 780 MB' },
+    { label: 'অনুপাত', expression: '780 ÷ 19', result: 'প্রায় 41 গুণ কম' },
+  ]}
+/>
+
+50 কোটি key-তেও sparse index প্রায় 950 MB, যেখানে hash index লাগত 39 GB।
+
+**হিসাব 2: flush কেন দ্রুত।** 64 MB-র একটা memtable, প্রতিটা record 100 byte, hard disk: পরপর লেখা প্রায় 150 MB প্রতি সেকেন্ড, এলোমেলো জায়গায় যাওয়া প্রায় 10 ms (দুটোই অনুমান, M01-এর ladder-এর সাথে মিলিয়ে)।
+
+<Calc
+  title="64 MB: একটানা বনাম প্রতিটা record আলাদা জায়গায়"
+  steps={[
+    { label: 'Record-এর সংখ্যা', expression: '64 × 1,048,576 ÷ 100', result: '≈ 6,71,089টা' },
+    { label: 'একটানা flush', expression: '64 MB ÷ 150 MB প্রতি সেকেন্ড', result: '≈ 0.43 সেকেন্ড' },
+    { label: 'প্রতিটা record এলোমেলো জায়গায়', expression: '6,71,089 × 10 ms', result: '≈ 6,710.9 সেকেন্ড ≈ 1.9 ঘণ্টা' },
+  ]}
+/>
+
+একই data, এক সেকেন্ডের কম বনাম প্রায় দুই ঘণ্টা। LSM-tree-র লেখার গতির পুরো রহস্য এখানে।
+
+**হিসাব 3: Bloom filter কতটা বাঁচায়।** 1 কোটি key, 10টা SSTable, প্রতি key-তে 10 bit, k = 7। SSD-তে একটা এলোমেলো read প্রায় 100 µs।
+
+<Calc
+  title="না-থাকা key খুঁজতে disk read"
+  steps={[
+    { label: 'ভুল "হয়তো"-র হার', expression: '(1 − e^(−7 × 1/10))^7 = (1 − 0.4966)^7', result: '≈ 0.0082 = 0.82%' },
+    { label: 'Filter ছাড়া', expression: '10টা SSTable × 1 read', result: '10 read = 1,000 µs = 1 ms' },
+    { label: 'Filter দিয়ে', expression: '10 × 0.0082', result: '0.082 read ≈ 8.2 µs' },
+    { label: 'Filter-এর memory', expression: '1,00,00,000 × 10 bit ÷ 8', result: '1,25,00,000 byte = 12.5 MB' },
+  ]}
+/>
+
+12.5 MB memory দিয়ে প্রতিটা "নেই"-এর খরচ 1 ms থেকে প্রায় 8 µs: প্রায় 120 গুণ কম।
+
+**হিসাব 4: size-tiered compaction-এর বাড়তি জায়গা।** চারটা 25 GB-র SSTable মিলিয়ে একটা বানানো হচ্ছে, আর ধরো খুব কম key মুছে ফেলা বা বদলানো।
+
+<Calc
+  title="বড় merge চলার সময় disk"
+  steps={[
+    { label: 'পুরোনো file', expression: '4 × 25 GB', result: '100 GB' },
+    { label: 'নতুন file (প্রায় একই মাপ)', expression: '≈ 100 GB', result: '100 GB' },
+    { label: 'Merge শেষ হওয়ার মুহূর্তে মোট', expression: '100 + 100', result: '≈ 200 GB' },
+  ]}
+/>
+
+পুরোনো file-গুলো merge শেষ না হওয়া পর্যন্ত মোছা যায় না। তাই size-tiered-এ disk অর্ধেকের বেশি ভরলেই বড় compaction আটকে যেতে পারে। Leveled-এ প্রতিবার ছোট ছোট অংশ মেলানো হয়, বাড়তি জায়গা অনেক কম লাগে।
+
+## কোডে কেমন দেখায়
+
+<CodeSample
+  title="1. SSTable: সাজানো block আর sparse index"
+  code={sstableCode}
+  input={sstableInput}
+  output={sstableOutput}
+  python={sstablePython}
+>
+
+- **Input:** 1,00,000 product, এলোমেলো ক্রমে আসা (প্রথম তিনটা `product:064732`, `071657`, `052180`)।
+- **Flush:** key ধরে সাজিয়ে 4 KB-র block; 2,789,691 byte-এর file, sparse index-এ মাত্র 681টা entry।
+- **খোঁজা:** binary search দিয়ে block বের করে শুধু সেই block (4,106 byte) পড়া; না-থাকা key-র জন্যও একটা block পড়েই নিশ্চিত।
+- **Range:** দশটা পাশাপাশি key একবারে 279 byte পড়ে।
+
+কোথায় লাগে: RocksDB, Cassandra-র SSTable ঠিক এই ধারণায়, সাথে block compression আর checksum। নিজের app-এ: বড় সাজানো file থেকে দ্রুত খোঁজার যেকোনো কাজ (যেমন একটা বড় CSV আগে sort করে রাখা)।
+
+</CodeSample>
+
+<CodeSample
+  title="2. Mini LSM-tree: WAL, memtable, flush, Bloom, crash, compaction"
+  code={lsmCode}
+  input={lsmInput}
+  output={lsmOutput}
+  python={lsmPython}
+>
+
+- **Input:** 20,000 product-এ 40,000টা লেখা, প্রতি বিশটায় প্রায় একটা মুছে ফেলা; memtable 5,000 key-তে ভরে।
+- **ফল:** 6টা SSTable, প্রতিটা 5,000 record; memtable-এ 4,934 key, WAL-এ 5,675টা লেখা।
+- **Bloom:** 2,000 থাকা key-তে 5,075 থেকে 1,308টা SSTable খোলা; 2,000 না-থাকা key-তে 12,000 থেকে মাত্র 66টা।
+- **Crash:** memtable মুছে WAL আবার চালালে হুবহু একই।
+- **Compaction:** 30,000 record থেকে 15,585 (বাতিল মান আর tombstone বাদ), আর সব উত্তর আগের মতোই।
+
+কোথায় লাগে: সরাসরি নিজে লিখবে না, কিন্তু Cassandra বা RocksDB-র tuning-এ এই সংখ্যাগুলোই দেখবে: memtable-এর মাপ, SSTable-এর সংখ্যা, Bloom filter-এর bit, compaction-এর পিছিয়ে থাকা।
+
+</CodeSample>
+
+<CodeSample
+  title="3. Bloom filter: bit বাড়ালে ভুল কমে"
+  code={bloomCode}
+  input={bloomInput}
+  output={bloomOutput}
+  python={bloomPython}
+>
+
+- **Input:** 10,000 key রাখা, তারপর 1,00,000টা না-থাকা key দিয়ে পরীক্ষা।
+- **ফল:** প্রতি key-তে 4 bit-এ প্রায় 10% ভুল "হয়তো", 10 bit-এ 0.55%, 16 bit-এ 0.03%; formula-র হিসাবও একই দিকে।
+- **কখনো ভুল "নেই" না:** রাখা কোনো key-কে filter একবারও "নেই" বলেনি।
+- **Memory:** 10 bit-এ 10,000 key-র জন্য 12.2 KB।
+
+কোথায় লাগে: LSM database-এর ভেতরে, Redis-এর Bloom filter module-এ, আর app-এ "এই username আগে নেওয়া হয়েছে কি না" বা "এই URL আগে দেখা কি না"-র মতো দ্রুত প্রাথমিক বাছাইয়ে।
+
+</CodeSample>
+
+## Trade-off
+
+<TradeoffTable
+  caption="Storage engine-এর নকশা"
+  rows={[
+    {
+      option: 'Log + hash index (আগের lesson)',
+      benefits: 'লেখা append; key দিয়ে পড়া একটা read; সরল।',
+      costs: 'সব key memory-তে; range query নেই।',
+      chooseWhen: 'Key কম, প্রতিটা ঘন ঘন বদলায়, range লাগে না।',
+    },
+    {
+      option: 'LSM-tree, size-tiered compaction',
+      benefits: 'লেখা সবচেয়ে দ্রুত; range চলে; data memory-র চেয়ে বড় হলেও চলে।',
+      costs: 'পড়া কয়েকটা file ছোঁয়; বড় merge-এ অনেক বাড়তি disk; compaction পিছিয়ে পড়তে পারে।',
+      chooseWhen: 'লেখা খুব বেশি, পড়া কম বা সাম্প্রতিক data-র: log, event, metric।',
+    },
+    {
+      option: 'LSM-tree, leveled compaction',
+      benefits: 'প্রতি স্তরে বড়জোর একটা file, তাই পড়া ভালো; বাড়তি disk কম।',
+      costs: 'একই data বেশিবার নতুন করে লেখা; compaction-এ বেশি disk কাজ।',
+      chooseWhen: 'লেখা আর পড়া দুটোই বেশি, disk-এর জায়গা দামি।',
+    },
+    {
+      option: 'B-tree (পরের lesson)',
+      benefits: 'প্রতিটা key একটাই জায়গায়, পড়া অনুমানযোগ্য; transaction আর lock-এর জন্য সুবিধাজনক।',
+      costs: 'প্রতিটা লেখা এলোমেলো জায়গায় page বদলায়।',
+      chooseWhen: 'পড়া বেশি, সাধারণ OLTP: PostgreSQL, MySQL-এর ডিফল্ট।',
+    },
+  ]}
+/>
+
+## বাস্তবে কোথায় লাগে
+
+- **Cassandra আর ScyllaDB:** লেখার পথ হুবহু commit log → memtable → SSTable; পড়ায় Bloom filter; table প্রতি compaction কৌশল বাছা যায়।
+- **RocksDB:** অনেক database আর system-এর ভেতরের engine; Kafka Streams-এর state store-ও RocksDB-তে।
+- **Elasticsearch:** নতুন document আগে memory-তে, তারপর ছোট ছোট অপরিবর্তনীয় segment, background-এ merge: একই ধারণা।
+- **Time-series database:** আগের lesson-এর InfluxDB-র মতো engine-এও লেখা-ভারী কাজের জন্য LSM-ধাঁচের নকশা।
+
+**তোমার ছোট app-এ কি এখনই লাগবে?** নিজে LSM-tree বানাবে না, আর PostgreSQL বা MongoDB-র ডিফল্ট engine B-tree-ভিত্তিক। কিন্তু যেদিন Cassandra, ScyllaDB বা RocksDB-ভিত্তিক কিছু ব্যবহার করবে, এই lesson ছাড়া তার metric (SSTable count, pending compaction, Bloom false positive) বোঝা যাবে না। আর interview-তে "কেন Cassandra-য় লেখা এত দ্রুত" প্রশ্নের উত্তর এটাই।
+
+## সাধারণ ভুল
+
+1. **"LSM-এ লেখা সাথে সাথে SSTable-এ যায়" ভাবা।** লেখা যায় WAL আর memtable-এ; SSTable হয় flush-এর সময়।
+2. **WAL বন্ধ করে লেখা দ্রুত করা।** Crash-এ memtable-এর সব সাম্প্রতিক লেখা হারাবে।
+3. **Bloom filter-কে "আছে" প্রমাণ ভাবা।** "হয়তো" মানে file খুলে দেখতে হবে; শুধু "নেই" নিশ্চিত।
+4. **Compaction-এর পিছিয়ে থাকা না দেখা।** SSTable জমতে থাকলে পড়া ধীর আর disk ভরে; এটা monitor করো।
+5. **Size-tiered-এ disk প্রায় ভরা রাখা।** বড় merge-এর জন্য বাড়তি জায়গা না থাকলে compaction আটকে যায়।
+6. **প্রচুর delete-এর পর জায়গা না ফেরায় অবাক হওয়া।** Tombstone আর পুরোনো মান compaction পর্যন্ত থাকে।
+
+## Interview প্রশ্ন
+
+<InterviewQuestions />
+
+## Quiz
+
+<LessonQuiz />
+
+## মনে রাখো
+
+<Recap
+  points={[
+    'SSTable = key ধরে সাজানো অপরিবর্তনীয় file: merge সস্তা, sparse index যথেষ্ট, block ধরে compress, range query চলে।',
+    'লেখা: আগে WAL-এর শেষে, তারপর memtable-এ (memory-তে সাজানো); ভরলে একটানা flush হয়ে নতুন SSTable, তারপর WAL ফেলা যায়।',
+    'পড়া: memtable, তারপর নতুন থেকে পুরোনো SSTable; Bloom filter "নিশ্চিত নেই" বললে disk না পড়েই বাদ।',
+    'Compaction background-এ merge sort-এর মতো file মেলায়, নতুন মান রাখে, tombstone বাদ দেয়; size-tiered লেখায় সস্তা, leveled পড়া আর জায়গায় ভালো।',
+    'শক্তি: খুব দ্রুত লেখা, data memory-র চেয়ে বড় হলেও চলে। দুর্বলতা: পড়া কয়েক file ছোঁয়, compaction disk-এর গতি খায়।',
+  ]}
+/>
+
+## এরপর কী
+
+LSM-tree-তে কোনো file কখনো বদলায় না; সব কিছু নতুন file লিখে আর পুরোনো মিলিয়ে। কিন্তু সবচেয়ে প্রচলিত index এর ঠিক উল্টো দর্শনে চলে: disk-কে ছোট ছোট নির্দিষ্ট মাপের page-এ ভাগ করে, আর key-র মান বদলালে **ঠিক সেই page-টাই জায়গায় বদলায়**। PostgreSQL, MySQL, MongoDB: প্রায় সব database-এর ডিফল্ট index এটাই।
+
+সেটা কীভাবে কোটি key-এর মধ্যে মাত্র তিন-চারটা page পড়ে যেকোনো key খুঁজে পায়, আর জায়গায় বদলানোর ঝুঁকি (মাঝপথে crash) কীভাবে সামলায়: পরের lesson-এ, B-tree।
+
+পরের lesson: <LessonLink id="m05-l09-btree-index" />।
